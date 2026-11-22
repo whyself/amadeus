@@ -10,7 +10,8 @@ import {
   createToolTruncationHook,
   estimateMessageTokens,
   estimateTokens,
-  freezeSessionPrefix,
+  formatIsoDate,
+  freezePrefix,
   HookRunner,
   JsonlSessionStore,
   PluginHost,
@@ -61,50 +62,48 @@ describe("estimateTokens & 安全边界切片", () => {
   });
 });
 
-describe("freezeSessionPrefix & assemblePrompt", () => {
-  test("工具按字典序稳定排序并产出确定性 prefixHash，跨天仅在抽屉 4 尾消息附加 current_date", () => {
+describe("freezePrefix & assemblePrompt", () => {
+  test("工具按字典序深冻结并产出确定性 prefixHash，支持外层重冻换血与尾消息元信息附加", () => {
     const toolsA = [
       { name: "z_tool", description: "z", inputSchema: { type: "object" } },
       { name: "a_tool", description: "a", inputSchema: { type: "object" } },
     ];
     const toolsB = [...toolsA].reverse();
-    const fixedNow = () => new Date(2026, 10, 21, 23, 30, 0);
+    const systemBlocks = [
+      { text: "You are Amadeus.", cacheControl: "ephemeral" as const },
+      { text: "Snapshot v1", cacheControl: "ephemeral" as const },
+    ];
 
-    const p1 = freezeSessionPrefix({
-      coreSystemPrompt: "You are Amadeus.",
-      tools: toolsA,
-      memorySnapshot: "User likes Bun.",
-      now: fixedNow,
-    });
-    const p2 = freezeSessionPrefix({
-      coreSystemPrompt: "You are Amadeus.",
-      tools: toolsB,
-      memorySnapshot: "User likes Bun.",
-      now: fixedNow,
-    });
+    const p1 = freezePrefix({ systemBlocks, tools: toolsA });
+    const p2 = freezePrefix({ systemBlocks, tools: toolsB });
 
     expect(p1.prefixHash).toBe(p2.prefixHash);
     expect(p1.stableTools.map((t) => t.name)).toEqual(["a_tool", "z_tool"]);
-    expect(p1.sessionStartedDate).toBe("2026-11-21");
-    expect(p1.frozenMemorySnapshot).toContain("session_started_date: 2026-11-21");
-    expect(p1.frozenMemorySnapshot).not.toContain("23:30");
+    expect(formatIsoDate(new Date(2026, 10, 21, 23, 30, 0))).toBe("2026-11-21");
 
-    const sameDay = assemblePrompt(p1, [{ role: "user", content: "早安" }], {
-      currentDate: "2026-11-21",
-    });
-    expect(sameDay.messages[0]).toEqual({ role: "user", content: "早安" });
-    expect(sameDay.system[0]?.cacheControl).toBe("ephemeral");
-    expect(sameDay.system[1]?.cacheControl).toBe("ephemeral");
+    const plain = assemblePrompt(p1, [{ role: "user", content: "早安" }]);
+    expect(plain.messages[0]).toEqual({ role: "user", content: "早安" });
+    expect(plain.system[0]?.cacheControl).toBe("ephemeral");
+    expect(plain.system[1]?.cacheControl).toBe("ephemeral");
 
-    const nextDay = assemblePrompt(p1, [{ role: "user", content: "今天有啥 DDL" }], {
-      currentDate: "2026-11-22",
-      lastTurnDate: "2026-11-21",
+    const withMeta = assemblePrompt(p1, [{ role: "user", content: "今天有啥 DDL" }], {
+      turnMetaLines: ["current_date: 2026-11-22", "  "],
     });
-    expect(nextDay.messages[0]).toEqual({
+    expect(withMeta.messages[0]).toEqual({
       role: "user",
       content: "<turn_meta>\ncurrent_date: 2026-11-22\n</turn_meta>\n今天有啥 DDL",
     });
-    expect(p1.frozenMemorySnapshot).toContain("session_started_date: 2026-11-21");
+
+    const refreshed = freezePrefix({
+      systemBlocks: [
+        { text: "You are Amadeus.", cacheControl: "ephemeral" as const },
+        { text: "Snapshot v2 (refreshed after compaction)", cacheControl: "ephemeral" as const },
+      ],
+      tools: toolsA,
+    });
+    expect(refreshed.prefixHash).not.toBe(p1.prefixHash);
+    expect(p1.systemBlocks[1]?.text).toBe("Snapshot v1");
+    expect(refreshed.systemBlocks[1]?.text).toBe("Snapshot v2 (refreshed after compaction)");
   });
 });
 
@@ -381,8 +380,8 @@ describe("单水位两段递进减压（Tool Clearing -> Compaction）", () => {
 
   test("深冻结嵌套 ToolSchema、拒绝非七段摘要与拒绝膨胀已清理投影", async () => {
     const nested = { type: "string" };
-    const frozen = freezeSessionPrefix({
-      coreSystemPrompt: "sys",
+    const frozen = freezePrefix({
+      systemBlocks: [{ text: "sys", cacheControl: "ephemeral" }],
       tools: [{ name: "lookup", description: "lookup", inputSchema: { properties: { q: nested } } }],
     });
     nested.type = "number";

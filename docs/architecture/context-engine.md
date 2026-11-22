@@ -17,7 +17,7 @@ Amadeus 的上下文组装与防爆窗管理层，围绕单模型 Prompt Caching
 ### 模块分工
 
 - `src/context/tokens.ts`：中英区分 `estimateTokens` / `estimateMessageTokens` / `estimateEventTokens` 与代理对/换行对齐安全切片。
-- `src/context/prefix.ts`：`freezeSessionPrefix` 四抽屉静态前缀冻结、`prefixHash` 计算与 `assemblePrompt` 跨天尾注。
+- `src/context/prefix.ts`：`freezePrefix` 静态前缀深冻结、`prefixHash` 计算与 `assemblePrompt` 尾部元信息组装。
 - `src/context/truncation.ts`：`createToolTruncationHook`（`post_tool_use` 超长落盘 + 头尾预览，跳过 `read_file`）。
 - `src/context/compaction.ts`：单水位两段递进减压（`planToolClearing`、`selectCompactionSplit`、热缓存复用 `runCompactionSummary` 与 `relieveContextPressure`）。
 - `src/context/plugin.ts`：`createContextEnginePlugin` 插件封装。
@@ -28,13 +28,13 @@ Amadeus 的上下文组装与防爆窗管理层，围绕单模型 Prompt Caching
    - 窗口总水位与减压触发判定永远以大模型 API 返回的真实 `LlmUsage` 总输入（`uncachedInputTokens + cacheReadTokens + cacheWriteTokens`）为唯一权威真值。
    - 局部切分与预算控制统一使用中英区分的零依赖估算函数 `estimateTokens(text)`：CJK 字符按 `1.2` Token/字保守估算、ASCII 按 `0.25` Token/字符、其余非 ASCII 按 `1.0` Token/字符，杜绝 `chars / 4` 在中文场景下 3~4 倍低估。
 
-2. **四抽屉静态前缀冻结（`freezeSessionPrefix` / `assemblePrompt`）**
-   - 按变更频率从极静到极动分层组装发往模型的请求，全部参数显式传入、无全局状态：
-     - **抽屉 1（核心系统指令）**：人设、安全红线与输出规范，标记 `cacheControl: "ephemeral"`；
-     - **抽屉 2（稳定工具 Schema）**：由 `ToolRegistry.getSchemas()` 按名称字典序冻结，单会话期间不动态增删；
-     - **抽屉 3（会话级冻结快照）**：会话启动时读取的长期记忆快照与环境元信息（记录 `session_started_date: YYYY-MM-DD` 起始日期，严禁含秒级时间），标记 `cacheControl: "ephemeral"`；
-     - **抽屉 4（尾部只追加对话流）**：由事件流投影的历史消息与最新输入；隔夜跨天时仅在跨天后首条新 `user` 消息前自动附加 `<turn_meta>current_date: YYYY-MM-DD</turn_meta>`（其余临时动态提醒同理只挂尾消息），严禁回写抽屉 1~3。
-   - 启动冻结时计算抽屉 1~3 的 SHA-256 截断哈希 `prefixHash`（12 位十六进制），供观测层检测单会话内前缀漂移。
+2. **四抽屉静态前缀冻结与外部换血（`freezePrefix` / `assemblePrompt`）**
+   - 内核保持完全领域无关，不内置记忆概念、会话生命周期或时钟假设，只提供静态块与工具列表的深冻结与组装原语；何时冻结、注入哪些外部快照以及何时替换重冻（例如在 Compaction 后或外层 No-Session 外壳切新段时顺手换入最新外部记忆），完全由外层宿主决定：
+     - **抽屉 1（核心系统指令）**：由外层作为带 `cacheControl: "ephemeral"` 的 `SystemBlock` 传入；
+     - **抽屉 2（稳定工具 Schema）**：由 `freezePrefix` 将 `ToolRegistry.getSchemas()` 按名称字典序排序并深冻结，活跃段内不动态增删；
+     - **抽屉 3（外层冻结快照块）**：由外层按需传入的环境信息或外部记忆快照等 `SystemBlock`（可附 `cacheControl: "ephemeral"`，严禁含秒级动态时间），随外层重新调用 `freezePrefix` 原子换血；
+     - **抽屉 4（尾部只追加对话流）**：由事件流投影的历史消息与最新输入；跨天日期或临时动态提醒经 `turnMetaLines` 以 `<turn_meta>...</turn_meta>` 仅挂在尾部最新 `user` 消息前，严禁回写抽屉 1~3。
+   - 冻结时计算 `systemBlocks` 与 `stableTools` 的 SHA-256 截断哈希 `prefixHash`（12 位十六进制），供外层与观测层检测活跃段内的前缀漂移。
 
 3. **写入时超长工具输出落盘截断（`post_tool_use` Hook）**
    - 默认阈值 **`maxInlineTokens: 4_000`**；超限时先将完整原始输出无损落盘至注入的 `offloadDir`（文件名含工具名、调用 ID 与内容短哈希），再按 **头部 `2_500` tokens + 尾部 `1_000` tokens** 截断（剩余预算留给省略提示与落盘路径，供模型按需调用 `read_file(startLine, endLine)` 精读中间段）。
@@ -45,7 +45,7 @@ Amadeus 的上下文组装与防爆窗管理层，围绕单模型 Prompt Caching
    - **未达压力水位前（0% ~ 触发线）**：历史一字不动，全程死守热 Prompt Cache。
    - **触达水位后，按顺序执行两段递进**：
      - **阶段 A（零模型成本 Tool Clearing）**：
-       - 保留最近 3 个完整用户回合、短于 300 估算 Token 的工具输出以及受保护记忆工具（默认 `memory_search`、`memory_read`）；
+       - 保留最近 3 个完整用户回合、短于 300 估算 Token 的工具输出以及外层显式注入的受保护工具列表（默认为空，由外层或记忆插件按需配置 `protectedTools`）；
        - 扫描可折叠旧工具输出并计算预计释放后的水位：若存在可清理项且清理后水位降至释放目标线（55%）以下，则向 `session.jsonl` 追加 `tool_cleared_checkpoint`（原地将旧工具输出折叠为 1 行占位文本并卸载旧图片）并直接跳过阶段 B，下一轮起前缀重新冻结恢复缓存命中；
        - 若清理后仍高于释放目标线（空间不足），则直接进入阶段 B，避免在 70% 边缘反复触发无效清理。
      - **阶段 B（热缓存复用 Compaction）**：

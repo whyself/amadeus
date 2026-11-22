@@ -162,11 +162,11 @@ export type {
 } from "./context/compaction.ts";
 export { createContextEnginePlugin } from "./context/plugin.ts";
 export type { ContextEnginePluginOptions } from "./context/plugin.ts";
-export { assemblePrompt, formatIsoDate, freezeSessionPrefix } from "./context/prefix.ts";
+export { assemblePrompt, formatIsoDate, freezePrefix } from "./context/prefix.ts";
 export type {
   AssemblePromptOptions,
-  FreezeSessionPrefixInput,
-  FrozenSessionPrefix,
+  FreezePrefixInput,
+  FrozenPrefix,
 } from "./context/prefix.ts";
 export {
   estimateEventTokens,

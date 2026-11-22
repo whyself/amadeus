@@ -8,7 +8,7 @@ import {
   createModelProvider,
   createRuntimeBridge,
   formatIsoDate,
-  freezeSessionPrefix,
+  freezePrefix,
   HookRunner,
   JsonlSessionStore,
   PermissionGate,
@@ -24,7 +24,7 @@ import {
 import type {
   AgentLoopEvent,
   ApprovalHandler,
-  FrozenSessionPrefix,
+  FrozenPrefix,
   LlmUsage,
   ModelProvider,
   ModelProviderConfig,
@@ -266,7 +266,7 @@ function createSessionRuntime(
     },
   });
 
-  let frozenPrefix: FrozenSessionPrefix | null = null;
+  let frozenPrefix: FrozenPrefix | null = null;
   let lastActualInputTokens = 0;
   let lastTurnDate = formatIsoDate(new Date());
 
@@ -312,15 +312,24 @@ function createSessionRuntime(
       }
     }
 
-    frozenPrefix = freezeSessionPrefix({
-      coreSystemPrompt: CORE_SYSTEM_PROMPT,
-      tools: tools.getSchemas(),
-      environmentLines: [
-        `os: ${process.platform}`,
-        `workspace: ${env.workspaceDir}`,
+    const startedDate = formatIsoDate(new Date());
+    frozenPrefix = freezePrefix({
+      systemBlocks: [
+        { text: CORE_SYSTEM_PROMPT, cacheControl: "ephemeral" },
+        {
+          text: [
+            "<session_environment>",
+            `session_started_date: ${startedDate}`,
+            `os: ${process.platform}`,
+            `workspace: ${env.workspaceDir}`,
+            "</session_environment>",
+          ].join("\n"),
+          cacheControl: "ephemeral",
+        },
       ],
+      tools: tools.getSchemas(),
     });
-    lastTurnDate = frozenPrefix.sessionStartedDate;
+    lastTurnDate = startedDate;
     return loaded.events.length;
   };
 
@@ -452,10 +461,8 @@ function createSessionRuntime(
 
       const events = await store.loadAll();
       const projected = await projectToLlmMessagesWithImages(events, sessionDir);
-      return assemblePrompt(frozenPrefix, projected, {
-        currentDate: today,
-        lastTurnDate: turnDateBaseline,
-      });
+      const turnMetaLines = today !== turnDateBaseline ? [`current_date: ${today}`] : [];
+      return assemblePrompt(frozenPrefix, projected, { turnMetaLines });
     });
 
     await runAgentLoop({

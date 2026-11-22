@@ -1,26 +1,19 @@
 import type { AgentLoopContext } from "../core/agent-loop.ts";
 import type { LlmMessage, SystemBlock, ToolSchema } from "../core/types.ts";
 
-export interface FreezeSessionPrefixInput {
-  readonly coreSystemPrompt: string;
+export interface FreezePrefixInput {
+  readonly systemBlocks: readonly SystemBlock[];
   readonly tools: readonly ToolSchema[];
-  readonly memorySnapshot?: string;
-  readonly environmentLines?: readonly string[];
-  readonly now?: () => Date;
 }
 
-export interface FrozenSessionPrefix {
-  readonly coreSystemPrompt: string;
+export interface FrozenPrefix {
+  readonly systemBlocks: readonly SystemBlock[];
   readonly stableTools: readonly ToolSchema[];
-  readonly frozenMemorySnapshot: string;
-  readonly sessionStartedDate: string;
   readonly prefixHash: string;
 }
 
 export interface AssemblePromptOptions {
-  readonly currentDate?: string;
-  readonly lastTurnDate?: string;
-  readonly turnVolatileNote?: string;
+  readonly turnMetaLines?: readonly string[];
 }
 
 export function formatIsoDate(date: Date): string {
@@ -38,30 +31,17 @@ function deepFreeze<T>(value: T): T {
   return Object.freeze(value);
 }
 
-export function freezeSessionPrefix(input: FreezeSessionPrefixInput): FrozenSessionPrefix {
+export function freezePrefix(input: FreezePrefixInput): FrozenPrefix {
+  const frozenSystem = input.systemBlocks
+    .filter((block) => block.text.length > 0)
+    .map((block) => deepFreeze(structuredClone(block)));
   const sortedTools = [...input.tools]
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     .map((tool) => deepFreeze(structuredClone(tool)));
-  const sessionStartedDate = formatIsoDate((input.now ?? (() => new Date()))());
 
-  const envLines = [
-    `session_started_date: ${sessionStartedDate}`,
-    ...(input.environmentLines ?? []),
-  ];
-
-  const snapshotParts: string[] = [
-    `<session_environment>\n${envLines.join("\n")}\n</session_environment>`,
-  ];
-  const trimmedMemory = input.memorySnapshot?.trim() ?? "";
-  if (trimmedMemory.length > 0) {
-    snapshotParts.push(`<user_memory_snapshot>\n${trimmedMemory}\n</user_memory_snapshot>`);
-  }
-
-  const frozenMemorySnapshot = snapshotParts.join("\n\n");
   const canonical = JSON.stringify({
-    s: input.coreSystemPrompt,
+    s: frozenSystem,
     t: sortedTools,
-    m: frozenMemorySnapshot,
   });
   const prefixHash = new Bun.CryptoHasher("sha256")
     .update(canonical)
@@ -69,30 +49,21 @@ export function freezeSessionPrefix(input: FreezeSessionPrefixInput): FrozenSess
     .slice(0, 12);
 
   return Object.freeze({
-    coreSystemPrompt: input.coreSystemPrompt,
+    systemBlocks: Object.freeze(frozenSystem),
     stableTools: Object.freeze(sortedTools),
-    frozenMemorySnapshot,
-    sessionStartedDate,
     prefixHash,
   });
 }
 
 export function assemblePrompt(
-  prefix: FrozenSessionPrefix,
+  prefix: FrozenPrefix,
   projectedMessages: readonly LlmMessage[],
   options?: AssemblePromptOptions,
 ): AgentLoopContext {
   const messages: LlmMessage[] = [...projectedMessages];
-  const metaParts: string[] = [];
-
-  const baselineDate = options?.lastTurnDate ?? prefix.sessionStartedDate;
-  if (options?.currentDate && options.currentDate !== baselineDate) {
-    metaParts.push(`current_date: ${options.currentDate}`);
-  }
-  const extraNote = options?.turnVolatileNote?.trim();
-  if (extraNote && extraNote.length > 0) {
-    metaParts.push(extraNote);
-  }
+  const metaParts = (options?.turnMetaLines ?? [])
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
 
   if (metaParts.length > 0 && messages.length > 0) {
     const lastIdx = messages.length - 1;
@@ -105,16 +76,8 @@ export function assemblePrompt(
     }
   }
 
-  const system: SystemBlock[] = [];
-  if (prefix.coreSystemPrompt.length > 0) {
-    system.push({ text: prefix.coreSystemPrompt, cacheControl: "ephemeral" });
-  }
-  if (prefix.frozenMemorySnapshot.length > 0) {
-    system.push({ text: prefix.frozenMemorySnapshot, cacheControl: "ephemeral" });
-  }
-
   return {
-    system,
+    system: prefix.systemBlocks,
     tools: prefix.stableTools,
     messages,
   };

@@ -88,7 +88,7 @@ export const DEFAULT_RETAIN_RATIO = 0.16;
 export const DEFAULT_OUTPUT_RESERVE_BUFFER = 16_000;
 export const DEFAULT_KEEP_RECENT_TURNS = 3;
 export const DEFAULT_MIN_TOKENS_TO_CLEAR = 300;
-export const DEFAULT_PROTECTED_TOOLS: readonly string[] = ["memory_search", "memory_read"];
+export const DEFAULT_PROTECTED_TOOLS: readonly string[] = [];
 
 export function computePressureBudgets(config: ContextPressureConfig): ResolvedPressureBudgets {
   const maxOutputTokens = config.maxOutputTokens ?? 4_096;
