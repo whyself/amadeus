@@ -1,0 +1,18 @@
+pre-commit:
+  parallel: true
+  commands:
+    arch-docs:
+      run: bun run check:arch-docs
+    arch-code:
+      run: bun run check:arch
+    lint:
+      glob: "*.{ts,tsx}"
+      run: bunx oxlint {staged_files}
+
+pre-push:
+  parallel: true
+  commands:
+    typecheck:
+      run: bun run typecheck
+    test:
+      run: bun test

@@ -1,0 +1,23 @@
+{
+  "name": "amadeus",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "prepare": "lefthook install",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint src scripts tests",
+    "check:arch": "bun run scripts/verify-arch.ts",
+    "check:arch-docs": "bun run scripts/verify-arch-docs.ts",
+    "chat": "bun run scripts/chat.ts",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "lefthook": "^2.2.2",
+    "oxc-parser": "^0.159.0",
+    "oxlint": "^1.94.0",
+    "oxlint-tsgolint": "^7.0.2007",
+    "typescript": "^7.0.2"
+  }
+}

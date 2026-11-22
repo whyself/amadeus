@@ -1,0 +1,208 @@
+import { realpathSync } from "node:fs";
+import path from "node:path";
+import type { PathPolicyConfig, PermissionDecision } from "./types.ts";
+
+const SENSITIVE_BASENAMES = new Set([
+  ".env",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  "credentials",
+  "credentials.json",
+  "login data",
+  "cookies",
+  "web data",
+  "local state",
+]);
+
+const SENSITIVE_EXTENSIONS = new Set([".pem", ".key", ".p12", ".pfx", ".kdbx"]);
+
+const SENSITIVE_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".kube"]);
+
+function getSystemProtectedRoots(): readonly string[] {
+  const roots = new Set([
+    "c:\\windows",
+    "c:\\program files",
+    "c:\\program files (x86)",
+    "c:\\programdata",
+  ]);
+  for (const key of ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"]) {
+    const value = process.env[key];
+    if (value && value.trim().length > 0) {
+      roots.add(value.trim());
+    }
+  }
+  return [...roots];
+}
+
+function normalizeForComparison(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function resolveRealTarget(filePath: string): string | null {
+  const resolved = path.resolve(filePath);
+  const trailing: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    try {
+      const realBase = realpathSync(cursor);
+      const realFull = trailing.length > 0 ? path.join(realBase, ...trailing.reverse()) : realBase;
+      return normalizeForComparison(realFull);
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return null;
+      trailing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function getCandidatePaths(filePath: string): readonly string[] {
+  const lexical = normalizeForComparison(filePath);
+  const real = resolveRealTarget(filePath);
+  return real && real !== lexical ? [lexical, real] : [lexical];
+}
+
+function isInsideRoot(targetNormalized: string, rootRaw: string): boolean {
+  const rootCandidates = getCandidatePaths(rootRaw);
+  for (const rootNormalized of rootCandidates) {
+    const rel = path.relative(rootNormalized, targetNormalized);
+    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function overlapsPath(candidates: readonly string[], rootRaw: string): boolean {
+  const rootCandidates = getCandidatePaths(rootRaw);
+  for (const candidate of candidates) {
+    for (const rootNormalized of rootCandidates) {
+      const relA = path.relative(rootNormalized, candidate);
+      if (relA === "" || (!relA.startsWith("..") && !path.isAbsolute(relA))) {
+        return true;
+      }
+      const relB = path.relative(candidate, rootNormalized);
+      if (relB === "" || (!relB.startsWith("..") && !path.isAbsolute(relB))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isBrowserCredentialPath(normalizedPath: string): boolean {
+  const forward = normalizedPath.replaceAll("\\", "/").toLowerCase();
+  return (
+    forward.includes("/google/chrome/user data") ||
+    forward.includes("/microsoft/edge/user data") ||
+    forward.includes("/bravesoftware/brave-browser/user data") ||
+    forward.includes("/mozilla/firefox/profiles")
+  );
+}
+
+function checkNormalizedSensitivePath(normalized: string): string | null {
+  const lower = normalized.toLowerCase();
+  const base = path.basename(lower);
+
+  if (base === ".env" || base.startsWith(".env.")) {
+    return `Access to environment secret file "${base}" is denied.`;
+  }
+  if (SENSITIVE_BASENAMES.has(base)) {
+    return `Access to sensitive credential file "${base}" is denied.`;
+  }
+  const ext = path.extname(base);
+  if (SENSITIVE_EXTENSIONS.has(ext)) {
+    return `Access to key/certificate file "${base}" is denied.`;
+  }
+
+  const segments = lower.split(/[\\/]+/).filter(Boolean);
+  for (const segment of segments) {
+    if (SENSITIVE_SEGMENTS.has(segment)) {
+      return `Access inside sensitive directory "${segment}" is denied.`;
+    }
+  }
+
+  if (isBrowserCredentialPath(normalized)) {
+    return "Access to browser credential profile directory is denied.";
+  }
+
+  if (process.platform === "win32") {
+    for (const root of getSystemProtectedRoots()) {
+      if (isInsideRoot(normalized, root)) {
+        return `Access inside protected system directory "${root}" is denied.`;
+      }
+    }
+  }
+
+  return null;
+}
+
+export function isSensitivePath(filePath: string): string | null {
+  for (const candidate of getCandidatePaths(filePath)) {
+    const reason = checkNormalizedSensitivePath(candidate);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+export function evaluatePathAccess(
+  targetPath: string,
+  operation: "read" | "write",
+  config: PathPolicyConfig = {},
+): PermissionDecision {
+  if (targetPath.trim().length === 0) {
+    return { decision: "deny", reason: "File path must not be empty." };
+  }
+
+  const sensitiveReason = isSensitivePath(targetPath);
+  if (sensitiveReason) {
+    return { decision: "deny", reason: sensitiveReason };
+  }
+
+  const candidates = getCandidatePaths(targetPath);
+
+  if (config.extraDenyPaths) {
+    for (const denied of config.extraDenyPaths) {
+      const blocked =
+        operation === "write"
+          ? overlapsPath(candidates, denied)
+          : candidates.some((candidate) => isInsideRoot(candidate, denied));
+      if (blocked) {
+        return {
+          decision: "deny",
+          reason: `Access to denied path "${denied}" is forbidden.`,
+        };
+      }
+    }
+  }
+
+  if (operation === "write" && config.protectedWritePaths) {
+    for (const protectedPath of config.protectedWritePaths) {
+      if (overlapsPath(candidates, protectedPath)) {
+        return {
+          decision: "deny",
+          reason: `Write access to protected read-only path "${protectedPath}" is forbidden.`,
+        };
+      }
+    }
+  }
+
+  if (config.allowedRoots && config.allowedRoots.length > 0) {
+    const allInside = candidates.every((candidate) =>
+      config.allowedRoots!.some((root) => isInsideRoot(candidate, root)),
+    );
+    if (allInside) {
+      return { decision: "allow" };
+    }
+    return {
+      decision: "ask",
+      promptTitle: `Allow ${operation} outside configured directories?`,
+      riskDetail: `${operation === "write" ? "Write" : "Read"} operation targets "${path.resolve(targetPath)}" outside allowedRoots.`,
+    };
+  }
+
+  return { decision: "allow" };
+}
