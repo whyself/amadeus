@@ -47,6 +47,16 @@ export interface ExecuteToolCallsParams {
   readonly signal: AbortSignal;
 }
 
+function skippedAbortedResult(call: ToolCallIntent): ToolResultRecord {
+  return {
+    callId: call.id,
+    name: call.name,
+    output: `Error: tool "${call.name}" skipped because the operation was aborted.`,
+    isError: true,
+    durationMs: 0,
+  };
+}
+
 async function runSingleToolSafely(
   call: ToolCallIntent,
   stopReason: LlmStopReason,
@@ -56,13 +66,7 @@ async function runSingleToolSafely(
   const startedAt = performance.now();
 
   if (signal.aborted) {
-    return {
-      callId: call.id,
-      name: call.name,
-      output: `Error: tool "${call.name}" skipped because the operation was aborted.`,
-      isError: true,
-      durationMs: Math.round(performance.now() - startedAt),
-    };
+    return skippedAbortedResult(call);
   }
 
   if (call.name.trim().length === 0) {
@@ -119,6 +123,13 @@ export async function executeToolCalls(
   const allResults: ToolResultRecord[] = [];
 
   for (const batch of batches) {
+    if (params.signal.aborted) {
+      for (const call of batch.calls) {
+        allResults.push(skippedAbortedResult(call));
+      }
+      continue;
+    }
+
     if (batch.concurrent && batch.calls.length > 1) {
       for (const call of batch.calls) {
         await params.onEvent({ type: "tool_exec_start", call });

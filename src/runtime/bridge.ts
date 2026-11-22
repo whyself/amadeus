@@ -70,6 +70,12 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopB
       });
 
       if (!auth.allowed) {
+        if (signal.aborted && auth.hookName === "user_approval") {
+          return {
+            output: `Error: tool "${call.name}" skipped because the operation was aborted.`,
+            isError: true,
+          };
+        }
         await options.onBlocked?.({
           hookName: auth.hookName,
           toolName: call.name,

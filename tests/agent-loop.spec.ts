@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {
+  JsonlSessionStore,
   parseToolArguments,
   partitionToolCalls,
+  projectToLlmMessages,
   runAgentLoop,
   StreamAccumulator,
   totalInputTokens,
@@ -536,5 +541,90 @@ describe("runAgentLoop", () => {
       reason: "provider_error",
       message: "upstream reset",
     });
+  });
+
+  test("工具执行中途 abort 保留已启动批次完整上文、跳过后续未启动批次并无损落盘可续聊", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-abort-tool-"));
+    try {
+      const store = new JsonlSessionStore(path.join(tmpDir, "session.jsonl"));
+      await store.append({ type: "session_created", model: "test-single-model", workspace: tmpDir });
+      await store.append({ type: "user_message", content: "先读再写", channel: "cli" });
+
+      const controller = new AbortController();
+      const executed: string[] = [];
+      const startedEvents: string[] = [];
+      const events: AgentLoopEvent[] = [];
+
+      const provider1 = createScriptedProvider([
+        [
+          { type: "text_delta", text: "开始执行" },
+          { type: "tool_call_delta", index: 0, id: "c1", name: "read_a", argumentsDelta: "{}" },
+          { type: "tool_call_delta", index: 1, id: "c2", name: "write_b", argumentsDelta: "{}" },
+          { type: "finish", stopReason: "tool_use" },
+        ],
+      ]);
+
+      await runAgentLoop({
+        provider: provider1,
+        getContext: async () => ({
+          system: [],
+          tools: [],
+          messages: projectToLlmMessages(await store.loadAll()),
+        }),
+        isConcurrencySafe: (name) => name === "read_a",
+        executeTool: async (call) => {
+          executed.push(call.id);
+          if (call.id === "c1") {
+            controller.abort();
+            return { output: "file-content-a", isError: false };
+          }
+          return { output: "should-not-run", isError: false };
+        },
+        onEvent: (event) => {
+          events.push(event);
+          if (event.type === "tool_exec_start") startedEvents.push(event.call.id);
+        },
+        appendTurn: async (turn) => {
+          await store.appendTurn(turn);
+        },
+        guard: DEFAULT_GUARD,
+        signal: controller.signal,
+      });
+
+      expect(executed).toEqual(["c1"]);
+      expect(startedEvents).toEqual(["c1"]);
+      expect(events.at(-1)).toEqual({ type: "loop_aborted", reason: "user_abort" });
+
+      await store.append({ type: "user_message", content: "不用写了，直接总结刚才读到的内容", channel: "cli" });
+      const projectedBeforeFollowUp = projectToLlmMessages(await store.loadAll());
+      expect(projectedBeforeFollowUp).toEqual([
+        { role: "user", content: "先读再写" },
+        {
+          role: "assistant",
+          content: "开始执行",
+          toolCalls: [
+            { id: "c1", name: "read_a", argumentsJson: "{}" },
+            { id: "c2", name: "write_b", argumentsJson: "{}" },
+          ],
+        },
+        {
+          role: "tool",
+          callId: "c1",
+          toolName: "read_a",
+          content: "file-content-a",
+          isError: false,
+        },
+        {
+          role: "tool",
+          callId: "c2",
+          toolName: "write_b",
+          content: 'Error: tool "write_b" skipped because the operation was aborted.',
+          isError: true,
+        },
+        { role: "user", content: "不用写了，直接总结刚才读到的内容" },
+      ]);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
