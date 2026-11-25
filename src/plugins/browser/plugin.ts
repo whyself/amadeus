@@ -1,5 +1,6 @@
 import type { HostExtensionApi, HostPlugin } from "../../host/types.ts";
 import type { PermissionDecision, ToolDefinition, ToolRichOutput } from "../../runtime/types.ts";
+import { EmbeddedCdpBackend } from "./embedded-cdp-backend.ts";
 import { PlaywrightCdpBackend } from "./playwright-cdp-backend.ts";
 import {
   evaluateBrowserClickPolicy,
@@ -321,18 +322,29 @@ async function evaluateBrowserToolPreUse(
 }
 
 export function createBrowserPluginWithHandle(options: BrowserPluginOptions): BrowserPluginHandle {
-  const policy: BrowserPolicyConfig = options.policy ?? options.cdp?.policy ?? {};
+  const configuredCount =
+    Number(options.backend !== undefined) +
+    Number(options.cdp !== undefined) +
+    Number(options.embedded !== undefined);
+  if (configuredCount !== 1) {
+    throw new Error(
+      'BrowserPluginOptions requires exactly one of "cdp", "embedded", or "backend".',
+    );
+  }
+
+  const policy: BrowserPolicyConfig =
+    options.policy ?? options.cdp?.policy ?? options.embedded?.policy ?? {};
   const backend: BrowserBackend =
     options.backend ??
-    (() => {
-      if (!options.cdp) {
-        throw new Error('BrowserPluginOptions requires either "cdp" or "backend".');
-      }
-      return new PlaywrightCdpBackend({
-        ...options.cdp,
-        policy,
-      });
-    })();
+    (options.embedded
+      ? new EmbeddedCdpBackend({
+          ...options.embedded,
+          policy,
+        })
+      : new PlaywrightCdpBackend({
+          ...options.cdp!,
+          policy,
+        }));
 
   let hostApi: HostExtensionApi | null = null;
 

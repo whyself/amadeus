@@ -232,8 +232,46 @@ export interface BrowserBackend {
   dispose(): Promise<void>;
 }
 
+export interface CdpSessionLike {
+  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  on?(event: string, listener: (payload: unknown) => void): void;
+  off?(event: string, listener: (payload: unknown) => void): void;
+  detach(): Promise<void>;
+}
+
+export interface EmbeddedBrowserTabAdapter {
+  readonly tabId: string;
+  getUrl(): string;
+  getTitle(): string;
+  isClosed(): boolean;
+  focus(): Promise<void>;
+  close(): Promise<void>;
+  getCdpSession(): Promise<CdpSessionLike>;
+}
+
+export interface EmbeddedBrowserHostAdapter {
+  readonly name?: string;
+  readonly profileDir?: string;
+  listTabs(): readonly EmbeddedBrowserTabAdapter[];
+  createTab(url?: string): Promise<EmbeddedBrowserTabAdapter>;
+  setPanelVisible?(visible: boolean): Promise<void>;
+  isPanelVisible?(): boolean;
+  onTabCreated?(listener: (tab: EmbeddedBrowserTabAdapter) => void): () => void;
+  onTabClosed?(listener: (tabId: string) => void): () => void;
+  dispose?(): Promise<void>;
+}
+
+export interface EmbeddedCdpConfig {
+  readonly hostAdapter: EmbeddedBrowserHostAdapter;
+  readonly actionTimeoutMs?: number;
+  readonly maxImageBytes?: number;
+  readonly maxSnapshotChars?: number;
+  readonly policy?: BrowserPolicyConfig;
+}
+
 export interface BrowserPluginOptions {
   readonly cdp?: ChromeCdpConfig;
+  readonly embedded?: EmbeddedCdpConfig;
   readonly backend?: BrowserBackend;
   readonly policy?: BrowserPolicyConfig;
   readonly onError?: (source: string, error: unknown) => void;

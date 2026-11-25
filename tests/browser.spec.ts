@@ -19,7 +19,9 @@ import {
   DEFAULT_TAB_GROUP_COLOR,
   DEFAULT_TAB_GROUP_TITLE,
   detectAuthSuspectedExpired,
+  EmbeddedCdpBackend,
   evaluateBrowserUrlPolicy,
+  formatAxTreeSnapshot,
   reconstructRequestAtWithImages,
   resolveBuiltinExtensionDir,
   sanitizeTerminalAndMetaText,
@@ -47,9 +49,12 @@ import type {
   BrowserSnapshotResult,
   BrowserStatusView,
   BrowserTabSummary,
+  CdpAxNodeLike,
   CdpBrowserLike,
   CdpSessionLike,
   DomExtractFilter,
+  EmbeddedBrowserHostAdapter,
+  EmbeddedBrowserTabAdapter,
   FilteredExtractResult,
   HostEvent,
   LlmStreamChunk,
@@ -987,5 +992,583 @@ describe("Browser HostPlugin 与 SessionHost 全链路集成", () => {
     } finally {
       await rm(tmpRoot, { recursive: true, force: true });
     }
+  });
+});
+
+interface FakeEmbeddedTabHarness {
+  readonly adapter: EmbeddedBrowserTabAdapter;
+  readonly sentCommands: Array<{ readonly method: string; readonly params?: Record<string, unknown> }>;
+  setUrl(url: string, title?: string): void;
+  emitCdp(event: string, payload: unknown): void;
+  setAxNodes(nodes: readonly CdpAxNodeLike[]): void;
+  setActiveIsPassword(flag: boolean): void;
+  setPasswordBackendNodeId(nodeId: number | null): void;
+  setNavHistory(currentIndex: number, entries: readonly { readonly id: number; readonly url: string }[]): void;
+  setExtractItems(items: readonly string[]): void;
+  readonly focusedCount: () => number;
+}
+
+function createFakeEmbeddedTab(tabId: string): FakeEmbeddedTabHarness {
+  let url = "about:blank";
+  let title = "";
+  let closed = false;
+  let focusHits = 0;
+  let activeIsPassword = false;
+  let passwordNodeId: number | null = 202;
+  let navHistory: { currentIndex: number; entries: readonly { readonly id: number; readonly url: string }[] } = {
+    currentIndex: 0,
+    entries: [{ id: 1, url: "about:blank" }],
+  };
+  let extractItems: readonly string[] = ["Notice A", "Notice B"];
+  let axNodes: readonly CdpAxNodeLike[] = [
+    { nodeId: "n0", role: { value: "RootWebArea" }, childIds: ["n1", "n2", "n3", "n4"] },
+    { nodeId: "n1", role: { value: "heading" }, name: { value: "Portal Home" } },
+    { nodeId: "n2", role: { value: "button" }, name: { value: "Search" }, backendDOMNodeId: 101 },
+    { nodeId: "n3", role: { value: "textbox" }, name: { value: "Password" }, backendDOMNodeId: 202 },
+    { nodeId: "n4", role: { value: "textbox" }, name: { value: "Keyword" }, backendDOMNodeId: 303 },
+  ];
+
+  const listeners = new Map<string, Set<(payload: unknown) => void>>();
+  const sentCommands: Array<{ readonly method: string; readonly params?: Record<string, unknown> }> = [];
+  const objectIdToBackend = new Map<string, number>();
+
+  const emitCdp = (event: string, payload: unknown): void => {
+    for (const fn of listeners.get(event) ?? []) {
+      fn(payload);
+    }
+  };
+
+  const cdpSession: CdpSessionLike = {
+    on(event, fn) {
+      let set = listeners.get(event);
+      if (!set) {
+        set = new Set();
+        listeners.set(event, set);
+      }
+      set.add(fn);
+    },
+    off(event, fn) {
+      listeners.get(event)?.delete(fn);
+    },
+    async send(method, params) {
+      sentCommands.push({ method, ...(params !== undefined ? { params } : {}) });
+      switch (method) {
+        case "Page.enable":
+        case "Fetch.enable":
+        case "Fetch.continueRequest":
+        case "Fetch.failRequest":
+        case "DOM.scrollIntoViewIfNeeded":
+        case "Input.dispatchMouseEvent":
+        case "Input.dispatchKeyEvent":
+        case "Input.insertText":
+        case "Runtime.releaseObject":
+          return {};
+        case "Page.navigate": {
+          const nextUrl = typeof params?.["url"] === "string" ? params["url"] : "";
+          url = nextUrl;
+          title = `Title:${nextUrl}`;
+          queueMicrotask(() => {
+            emitCdp("Page.frameNavigated", { frame: { id: "main", url: nextUrl } });
+            emitCdp("Page.domContentEventFired", {});
+            emitCdp("Page.loadEventFired", {});
+          });
+          return { frameId: "main" };
+        }
+        case "Page.reload":
+          queueMicrotask(() => {
+            emitCdp("Page.domContentEventFired", {});
+            emitCdp("Page.loadEventFired", {});
+          });
+          return {};
+        case "Page.getNavigationHistory":
+          return navHistory;
+        case "Page.navigateToHistoryEntry": {
+          const id = typeof params?.["entryId"] === "number" ? params["entryId"] : -1;
+          const idx = navHistory.entries.findIndex((e) => e.id === id);
+          if (idx >= 0) {
+            navHistory = { ...navHistory, currentIndex: idx };
+            url = navHistory.entries[idx]!.url;
+          }
+          queueMicrotask(() => {
+            emitCdp("Page.frameNavigated", { frame: { id: "main", url } });
+            emitCdp("Page.domContentEventFired", {});
+          });
+          return {};
+        }
+        case "Accessibility.getFullAXTree":
+          return { nodes: axNodes };
+        case "DOM.resolveNode": {
+          const backendNodeId = typeof params?.["backendNodeId"] === "number" ? params["backendNodeId"] : 0;
+          const objectId = `obj-${backendNodeId}`;
+          objectIdToBackend.set(objectId, backendNodeId);
+          return { object: { objectId } };
+        }
+        case "DOM.getBoxModel":
+          return { model: { content: [10, 20, 110, 20, 110, 60, 10, 60] } };
+        case "Runtime.callFunctionOn": {
+          const oid = typeof params?.["objectId"] === "string" ? params["objectId"] : "";
+          const fnDecl = typeof params?.["functionDeclaration"] === "string" ? params["functionDeclaration"] : "";
+          const backendNodeId = objectIdToBackend.get(oid) ?? 0;
+          if (fnDecl.includes("getBoundingClientRect")) {
+            return { result: { value: { x: 10, y: 20, width: 100, height: 40 } } };
+          }
+          if (backendNodeId === passwordNodeId) {
+            return { result: { value: { ok: false, reason: "password" } } };
+          }
+          return { result: { value: { ok: true, mode: "text" } } };
+        }
+        case "Runtime.evaluate": {
+          const expr = typeof params?.["expression"] === "string" ? params["expression"] : "";
+          if (expr.includes("isActiveElementPasswordInPage") || expr.includes("activeElement")) {
+            return { result: { value: activeIsPassword } };
+          }
+          if (expr.includes("querySelectorAll") && expr.includes("budgetExceeded")) {
+            return { result: { value: { items: extractItems, budgetExceeded: false } } };
+          }
+          if (expr.includes("innerText") && expr.includes(".slice(0,")) {
+            return { result: { value: "Welcome dashboard content" } };
+          }
+          return { result: { value: { items: extractItems, budgetExceeded: false } } };
+        }
+        case "Page.captureScreenshot":
+          return { data: VALID_PNG_BASE64 };
+        default:
+          return {};
+      }
+    },
+    async detach() {
+      listeners.clear();
+    },
+  };
+
+  const adapter: EmbeddedBrowserTabAdapter = {
+    tabId,
+    getUrl: () => url,
+    getTitle: () => title,
+    isClosed: () => closed,
+    async focus() {
+      focusHits++;
+    },
+    async close() {
+      closed = true;
+    },
+    getCdpSession: async () => cdpSession,
+  };
+
+  return {
+    adapter,
+    sentCommands,
+    setUrl(nextUrl, nextTitle) {
+      url = nextUrl;
+      if (nextTitle !== undefined) title = nextTitle;
+    },
+    emitCdp,
+    setAxNodes(nodes) {
+      axNodes = nodes;
+    },
+    setActiveIsPassword(flag) {
+      activeIsPassword = flag;
+    },
+    setPasswordBackendNodeId(nodeId) {
+      passwordNodeId = nodeId;
+    },
+    setNavHistory(currentIndex, entries) {
+      navHistory = { currentIndex, entries };
+    },
+    setExtractItems(items) {
+      extractItems = items;
+    },
+    focusedCount: () => focusHits,
+  };
+}
+
+async function expectReject(promise: Promise<unknown>, pattern: RegExp): Promise<void> {
+  let caught: unknown = null;
+  try {
+    await promise;
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(Error);
+  expect(caught instanceof Error ? caught.message : String(caught)).toMatch(pattern);
+}
+
+describe("EmbeddedCdpBackend（Desktop 原生内嵌路径）", () => {
+  test("formatAxTreeSnapshot 折叠 AXTree 为 gN_eM 锚点、绑定 backendDOMNodeId 并按预算裁剪", () => {
+    const nodes: readonly CdpAxNodeLike[] = [
+      { nodeId: "r", role: { value: "RootWebArea" }, childIds: ["ign", "btn2"] },
+      { nodeId: "ign", ignored: true, role: { value: "generic" }, childIds: ["h1", "btn1"] },
+      { nodeId: "h1", role: { value: "heading" }, name: { value: "Course List" } },
+      { nodeId: "btn1", role: { value: "button" }, name: { value: "Open" }, backendDOMNodeId: 11 },
+      { nodeId: "btn2", role: { value: "link" }, name: { value: "Very Long Action Link" }, backendDOMNodeId: 22 },
+    ];
+
+    const full = formatAxTreeSnapshot(nodes, 10_000, 2);
+    expect(full.truncated).toBe(false);
+    expect(full.refs.size).toBe(2);
+    expect(full.refs.get("g2_e1")?.backendDOMNodeId).toBe(11);
+    expect(full.refs.get("g2_e2")?.backendDOMNodeId).toBe(22);
+    expect(full.treeText).toContain('- heading "Course List"');
+    expect(full.treeText).toContain('- button "Open" [ref=g2_e1]');
+
+    const clipped = formatAxTreeSnapshot(nodes, 55, 5);
+    expect(clipped.truncated).toBe(true);
+    expect(clipped.refs.has("g5_e2")).toBe(false);
+    expect(clipped.treeText).toContain("snapshot truncated");
+  });
+
+  test("拒绝无事件监听的 CDP 会话，覆盖 Fetch 发包前拦截、导航失效 ref、密码框拦截、面板显隐与人工认证", async () => {
+    const noEventAdapter: EmbeddedBrowserHostAdapter = {
+      listTabs: () => [],
+      createTab: async () => ({
+        tabId: "bad-1",
+        getUrl: () => "about:blank",
+        getTitle: () => "",
+        isClosed: () => false,
+        focus: async () => {},
+        close: async () => {},
+        getCdpSession: async () => ({
+          send: async () => ({}),
+          detach: async () => {},
+        }),
+      }),
+    };
+    const badBackend = new EmbeddedCdpBackend({ hostAdapter: noEventAdapter });
+    await expectReject(badBackend.ensureRunning("headless"), /event listeners/);
+
+    const tabHarnesses: FakeEmbeddedTabHarness[] = [];
+    let panelVisible = false;
+    let disposedHost = false;
+
+    const hostAdapter: EmbeddedBrowserHostAdapter = {
+      name: "electron-webcontents",
+      profileDir: "persist:amadeus-browser",
+      listTabs: () => tabHarnesses.map((t) => t.adapter),
+      createTab: async () => {
+        const harness = createFakeEmbeddedTab(`emb-${tabHarnesses.length + 1}`);
+        tabHarnesses.push(harness);
+        return harness.adapter;
+      },
+      setPanelVisible: async (visible) => {
+        panelVisible = visible;
+      },
+      isPanelVisible: () => panelVisible,
+      dispose: async () => {
+        disposedHost = true;
+      },
+    };
+
+    const backend = new EmbeddedCdpBackend({
+      hostAdapter,
+      policy: { allowedDomains: ["canvas.example.edu"] },
+    });
+
+    const st0 = await backend.ensureRunning("headless");
+    expect(st0.running).toBe(true);
+    expect(st0.backendName).toBe("electron-webcontents");
+    expect(st0.mode).toBe("headless");
+    expect(st0.tabGroupStatus).toBe("disabled");
+    expect(st0.profileDir).toBe("persist:amadeus-browser");
+
+    const tab1 = tabHarnesses[0]!;
+    tab1.emitCdp("Fetch.requestPaused", {
+      requestId: "req-deny",
+      request: { url: "http://169.254.169.254/latest/meta-data" },
+    });
+    tab1.emitCdp("Fetch.requestPaused", {
+      requestId: "req-ok",
+      request: { url: "https://canvas.example.edu/home" },
+    });
+    await new Promise<void>((r) => setTimeout(r, 10));
+    expect(
+      tab1.sentCommands.some(
+        (c) => c.method === "Fetch.failRequest" && c.params?.["requestId"] === "req-deny",
+      ),
+    ).toBe(true);
+    expect(
+      tab1.sentCommands.some(
+        (c) => c.method === "Fetch.continueRequest" && c.params?.["requestId"] === "req-ok",
+      ),
+    ).toBe(true);
+
+    const created = await backend.newTab("https://canvas.example.edu/courses");
+    const tab2 = tabHarnesses[1]!;
+    const fetchIdx = tab2.sentCommands.findIndex((c) => c.method === "Fetch.enable");
+    const navIdx = tab2.sentCommands.findIndex((c) => c.method === "Page.navigate");
+    expect(fetchIdx).toBeGreaterThanOrEqual(0);
+    expect(navIdx).toBeGreaterThan(fetchIdx);
+
+    const snap = await backend.snapshot(created.tabId);
+    expect(snap.refCount).toBe(3);
+    expect(snap.treeText).toContain('button "Search" [ref=g');
+    const searchRef = /button "Search" \[ref=(g\d+_e\d+)\]/.exec(snap.treeText)?.[1];
+    const pwRef = /textbox "Password" \[ref=(g\d+_e\d+)\]/.exec(snap.treeText)?.[1];
+    const kwRef = /textbox "Keyword" \[ref=(g\d+_e\d+)\]/.exec(snap.treeText)?.[1];
+    expect(searchRef).toBeDefined();
+    expect(pwRef).toBeDefined();
+    expect(kwRef).toBeDefined();
+
+    await backend.clickByRef({ ref: searchRef!, tabId: created.tabId });
+    expect(tab2.sentCommands.some((c) => c.method === "Input.dispatchMouseEvent" && c.params?.["type"] === "mousePressed")).toBe(true);
+    expect(tab2.sentCommands.some((c) => c.method === "Runtime.releaseObject")).toBe(true);
+
+    await expectReject(
+      backend.fillByRef({ ref: pwRef!, value: "hunter2", tabId: created.tabId }),
+      /Refused to fill password/,
+    );
+
+    await backend.fillByRef({ ref: kwRef!, value: "OS Lab", pressEnter: true, tabId: created.tabId });
+    expect(tab2.sentCommands.some((c) => c.method === "Input.insertText" && c.params?.["text"] === "OS Lab")).toBe(true);
+
+    tab2.setActiveIsPassword(true);
+    await expectReject(
+      backend.pressKeyOrScroll({ key: "a", tabId: created.tabId }),
+      /password field is focused/,
+    );
+    tab2.setActiveIsPassword(false);
+    await backend.pressKeyOrScroll({ key: "Enter", deltaY: 200, tabId: created.tabId });
+
+    const shot = await backend.screenshot({ ref: searchRef!, tabId: created.tabId });
+    expect(shot.image.mediaType).toBe("image/png");
+    expect(shot.byteLength).toBeGreaterThan(0);
+
+    const ext = await backend.extractFiltered({ tabId: created.tabId, regex: "Notice B" });
+    expect(ext.items).toEqual(["Notice B"]);
+
+    tab2.setNavHistory(1, [
+      { id: 10, url: "http://10.0.0.5/admin" },
+      { id: 11, url: "https://canvas.example.edu/courses" },
+    ]);
+    expect(await backend.getNavigationTargetUrl("back", created.tabId)).toBe("http://10.0.0.5/admin");
+    expect(await backend.getNavigationTargetUrl("forward", created.tabId)).toBeNull();
+
+    tab2.emitCdp("Page.frameNavigated", { frame: { id: "main", url: "https://canvas.example.edu/next" } });
+    await expectReject(backend.clickByRef({ ref: searchRef!, tabId: created.tabId }), /expired/);
+
+    const authPromise = backend.requestHumanAuth(
+      { loginUrl: "https://canvas.example.edu/login", timeoutMs: 5_000 },
+      () => {
+        setTimeout(() => {
+          tab2.setUrl("https://canvas.example.edu/dashboard", "Dashboard");
+        }, 100);
+      },
+    );
+    const authRes = await authPromise;
+    expect(panelVisible).toBe(true);
+    expect(authRes.authenticated).toBe(true);
+    expect(authRes.currentUrl).toBe("https://canvas.example.edu/dashboard");
+    expect(tab2.focusedCount()).toBeGreaterThan(0);
+
+    await backend.dispose();
+    expect(disposedHost).toBe(true);
+  });
+
+  test("createBrowserPluginWithHandle 校验互斥配置并通过 embedded 路径完成 SessionHost 端到端闭环", async () => {
+    expect(() => createBrowserPluginWithHandle({})).toThrow(/exactly one/);
+    const dummyAdapter: EmbeddedBrowserHostAdapter = {
+      listTabs: () => [],
+      createTab: async () => createFakeEmbeddedTab("t1").adapter,
+    };
+    expect(() =>
+      createBrowserPluginWithHandle({
+        cdp: { profileDir: "/tmp/p" },
+        embedded: { hostAdapter: dummyAdapter },
+      }),
+    ).toThrow(/exactly one/);
+
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "amadeus-browser-emb-"));
+    try {
+      const harnesses: FakeEmbeddedTabHarness[] = [];
+      let visible = false;
+      const hostAdapter: EmbeddedBrowserHostAdapter = {
+        name: "electrobun-cef",
+        profileDir: "persist:desktop",
+        listTabs: () => harnesses.map((h) => h.adapter),
+        createTab: async () => {
+          const h = createFakeEmbeddedTab(`d${harnesses.length + 1}`);
+          harnesses.push(h);
+          return h.adapter;
+        },
+        setPanelVisible: async (v) => {
+          visible = v;
+        },
+        isPanelVisible: () => visible,
+      };
+
+      const { plugin } = createBrowserPluginWithHandle({
+        embedded: { hostAdapter },
+        policy: { allowedDomains: ["canvas.example.edu"] },
+      });
+
+      const { provider, calls } = createScriptedProvider([
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "c_emb_nav",
+              name: BROWSER_NAVIGATE_TOOL_NAME,
+              argumentsDelta: JSON.stringify({ url: "https://canvas.example.edu/syllabus" }),
+            },
+            {
+              type: "tool_call_delta",
+              index: 1,
+              id: "c_emb_snap",
+              name: BROWSER_SNAPSHOT_TOOL_NAME,
+              argumentsDelta: "{}",
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () =>
+          yieldChunks([
+            { type: "text_delta", text: "embedded ok" },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "stop" },
+          ]),
+      ]);
+
+      const host = createDefaultSessionHost({
+        sessionId: "browser-embedded",
+        sessionDir: path.join(tmpRoot, "session"),
+        workspaceDir: path.join(tmpRoot, "workspace"),
+        provider,
+        prefixProvider: () => [{ text: "CORE", cacheControl: "ephemeral" }],
+        permissionPolicy: { mode: "default", deny: [], ask: [], allow: [] },
+        contextPressure: { contextWindow: 100_000, maxOutputTokens: 4_000, outputReserveBuffer: 4_000 },
+        loopGuard: { maxIterations: 4, maxTotalTokens: 100_000, maxConsecutiveDuplicates: 3, turnTimeoutMs: 15_000 },
+        plugins: [plugin],
+      });
+
+      const tracker = collectTurnEvents(host);
+      await host.start();
+
+      const headedCmd = await host.runCommand("browser", "headed", { channel: "cli" });
+      expect(headedCmd.ok).toBe(true);
+      expect(visible).toBe(true);
+      expect(headedCmd.output).toContain("backend: electrobun-cef");
+
+      const t1 = await host.sendMessage({ text: "check syllabus" });
+      const f1 = await tracker.waitTurn(t1.turnId);
+      expect(f1.outcome).toBe("completed");
+
+      const snapMsg = calls[1]?.messages.find((m) => m.role === "tool" && m.callId === "c_emb_snap");
+      expect(snapMsg?.role === "tool" && snapMsg.content).toContain("<untrusted_content ");
+      expect(snapMsg?.role === "tool" && snapMsg.content).toContain("Portal Home");
+
+      const headlessCmd = await host.runCommand("browser", "headless", { channel: "cli" });
+      expect(headlessCmd.ok).toBe(true);
+      expect(visible).toBe(false);
+
+      await host.stop();
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("EmbeddedCdpBackend 防止并发 CDP 初始化竞态、导航超时如实抛错且 close 后解除建页订阅", async () => {
+    let getCdpCalls = 0;
+    let fetchEnabled = false;
+    let navHappenedBeforeFetch = false;
+    const createdHooks: Array<(tab: EmbeddedBrowserTabAdapter) => void> = [];
+    let suppressLoadEvent = false;
+    const listeners = new Map<string, Set<(payload: unknown) => void>>();
+
+    const delayedCdp: CdpSessionLike = {
+      on(ev, fn) {
+        let set = listeners.get(ev);
+        if (!set) {
+          set = new Set();
+          listeners.set(ev, set);
+        }
+        set.add(fn);
+      },
+      off(ev, fn) {
+        listeners.get(ev)?.delete(fn);
+      },
+      async send(method) {
+        if (method === "Fetch.enable") {
+          await new Promise<void>((r) => setTimeout(r, 40));
+          fetchEnabled = true;
+          return {};
+        }
+        if (method === "Page.navigate") {
+          if (!fetchEnabled) navHappenedBeforeFetch = true;
+          if (!suppressLoadEvent) {
+            queueMicrotask(() => {
+              for (const fn of listeners.get("Page.domContentEventFired") ?? []) fn({});
+            });
+          }
+          return { frameId: "main" };
+        }
+        return {};
+      },
+      async detach() {
+        listeners.clear();
+      },
+    };
+
+    const tab1: EmbeddedBrowserTabAdapter = {
+      tabId: "race-1",
+      getUrl: () => "https://canvas.example.edu/ok",
+      getTitle: () => "OK",
+      isClosed: () => false,
+      focus: async () => {},
+      close: async () => {},
+      getCdpSession: async () => {
+        getCdpCalls++;
+        return delayedCdp;
+      },
+    };
+
+    let extraCdpCalls = 0;
+    const extraTab: EmbeddedBrowserTabAdapter = {
+      tabId: "race-2",
+      getUrl: () => "https://canvas.example.edu/ok",
+      getTitle: () => "OK2",
+      isClosed: () => false,
+      focus: async () => {},
+      close: async () => {},
+      getCdpSession: async () => {
+        extraCdpCalls++;
+        return delayedCdp;
+      },
+    };
+
+    const hostAdapter: EmbeddedBrowserHostAdapter = {
+      listTabs: () => [tab1],
+      createTab: async () => tab1,
+      onTabCreated: (fn) => {
+        createdHooks.push(fn);
+        return () => {
+          const idx = createdHooks.indexOf(fn);
+          if (idx >= 0) createdHooks.splice(idx, 1);
+        };
+      },
+    };
+
+    const backend = new EmbeddedCdpBackend({
+      hostAdapter,
+      actionTimeoutMs: 250,
+    });
+
+    await backend.ensureRunning("headless");
+    expect(getCdpCalls).toBe(1);
+
+    fetchEnabled = false;
+    for (const fn of [...createdHooks]) fn(extraTab);
+    await backend.navigate({ url: "https://canvas.example.edu/ok", tabId: "race-2" });
+    expect(extraCdpCalls).toBe(1);
+    expect(navHappenedBeforeFetch).toBe(false);
+
+    suppressLoadEvent = true;
+    await expectReject(
+      backend.navigate({ url: "https://canvas.example.edu/slow", tabId: "race-1", timeoutMs: 80 }),
+      /Timed out waiting for Page\.domContentEventFired/,
+    );
+
+    await backend.close();
+    expect(createdHooks.length).toBe(0);
+    await backend.dispose();
   });
 });

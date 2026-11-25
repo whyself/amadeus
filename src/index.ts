@@ -383,6 +383,15 @@ export {
   detectBrowserExecutablePath,
 } from "./plugins/browser/chrome-launcher.ts";
 export {
+  EmbeddedCdpBackend,
+  formatAxTreeSnapshot,
+} from "./plugins/browser/embedded-cdp-backend.ts";
+export type {
+  CdpAxNodeLike,
+  EmbeddedAxRefTarget,
+  FormattedAxSnapshot,
+} from "./plugins/browser/embedded-cdp-backend.ts";
+export {
   annotateAriaSnapshot,
   DEFAULT_AUTH_WAIT_TIMEOUT_MS,
   DEFAULT_BROWSER_ACTION_TIMEOUT_MS,
@@ -468,5 +477,8 @@ export type {
   BrowserWaitUntil,
   ChromeCdpConfig,
   DomExtractFilter,
+  EmbeddedBrowserHostAdapter,
+  EmbeddedBrowserTabAdapter,
+  EmbeddedCdpConfig,
   FilteredExtractResult,
 } from "./plugins/browser/types.ts";

@@ -1,14 +1,14 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { BrowserTabGroupColor, BrowserTabGroupConfig, BrowserTabGroupStatus } from "./types.ts";
+import type {
+  BrowserTabGroupColor,
+  BrowserTabGroupConfig,
+  BrowserTabGroupStatus,
+  CdpSessionLike,
+} from "./types.ts";
 
-export interface CdpSessionLike {
-  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
-  on?(event: string, listener: (payload: unknown) => void): void;
-  off?(event: string, listener: (payload: unknown) => void): void;
-  detach(): Promise<void>;
-}
+export type { CdpSessionLike };
 
 export interface CdpBrowserLike {
   newBrowserCDPSession(): Promise<CdpSessionLike>;
