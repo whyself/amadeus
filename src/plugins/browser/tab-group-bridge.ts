@@ -37,7 +37,7 @@ export function resolveBuiltinExtensionDir(overrideDir?: string): string {
     return path.resolve(overrideDir.trim());
   }
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(currentDir, "..", "..", "assets", "browser-extension");
+  return path.resolve(currentDir, "..", "..", "..", "assets", "browser-extension");
 }
 
 function readStringProp(obj: unknown, key: string): string | null {

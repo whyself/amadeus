@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import type { Browser, BrowserContext, CDPSession, Locator, Page } from "playwright-core";
-import { DEFAULT_MAX_IMAGE_BYTES, validateImageBytes } from "../runtime/image-validation.ts";
+import { DEFAULT_MAX_IMAGE_BYTES, validateImageBytes } from "../../runtime/image-validation.ts";
 import {
   buildPersistentLaunchArgs,
   DEFAULT_BROWSER_LAUNCH_TIMEOUT_MS,

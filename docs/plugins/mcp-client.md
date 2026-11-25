@@ -1,13 +1,13 @@
 ---
 date: 2026-11-25
 code:
-  - src/mcp/types.ts
-  - src/mcp/naming.ts
-  - src/mcp/oauth.ts
-  - src/mcp/result-adapter.ts
-  - src/mcp/manager.ts
-  - src/mcp/plugin.ts
-  - src/mcp/config.ts
+  - src/plugins/mcp/types.ts
+  - src/plugins/mcp/naming.ts
+  - src/plugins/mcp/oauth.ts
+  - src/plugins/mcp/result-adapter.ts
+  - src/plugins/mcp/manager.ts
+  - src/plugins/mcp/plugin.ts
+  - src/plugins/mcp/config.ts
 ---
 
 # Mcp Client
@@ -49,13 +49,13 @@ flowchart TB
 
 ### 模块分工
 
-- `src/mcp/types.ts`：传输配置、鉴权配置、独立凭据存储接口 `McpTokenStore`、OAuth 绑定记录 `StoredOAuthBinding`、OAuth 交互回调 `McpOAuthInteraction`、含连接代次与 Schema 摘要的工具索引和运行态视图契约。
-- `src/mcp/naming.ts`：`serverId` 校验、确定性三段命名归一化 `publicToolName`、资源合成权限名 `mcpResourcePolicyName`、HTTP 端点安全校验 `assertSafeHttpEndpoint`、不可信内容防逃逸包裹 `wrapUntrustedMcpContent`、子进程环境变量最小白名单清洗 `scrubSubprocessEnv` 与密钥脱敏器 `SecretRedactor`。
-- `src/mcp/oauth.ts`：OAuth 2.1 元数据发现（RFC 9728 `resource` 校验、RFC 8414 `issuer` 校验与禁止自动重定向）、PKCE (`S256`) + 环回 IP 回调（校验 `GET`/`Host`/`state`/RFC 9207 `iss`，非法回调不中断等待）+ RFC 7591 DCR 校验、Device Flow 轮询、按 token 版本比对的并发单飞 Refresh、`authGeneration` 注销协调与跨进程加锁原子落盘的 `FileMcpTokenStore`。
-- `src/mcp/result-adapter.ts`：`CallToolResult` 到 Amadeus `ToolReturnValue` 的规范转换（base64 解码前字节与总量预检、复用 [image-validation.ts](../../src/runtime/image-validation.ts) 的图片校验、按块流式截断上限、密钥脱敏与 `<untrusted_content>` 包裹）。
-- `src/mcp/manager.ts`：`McpClientManager` 单 Server 串行状态机、每代独立 `AbortController`、握手瞬态快速重试、跨 Server 全局工具唯一性与分页预算校验、版本化 `refreshTools`、有界超时关闭、按目录版本缓存的 BM25 检索与派发前目标快照强核验。
-- `src/mcp/plugin.ts`：`createMcpPlugin` / `createMcpPluginWithHandle` 标准 `HostPlugin` 适配层，每次 `setup` 创建独立运行实例支持热开关重激活，通过 `resolvePolicyTarget` 将工具调用与资源访问统一交由宿主 `PermissionGate` 裁决。
-- `src/mcp/config.ts`：声明式配置解析、显式拒绝未开放的 `alwaysLoad: true`、带凭据端点 HTTPS 约束与精细化 `${env:VAR}` 模板脱敏展开。
+- `src/plugins/mcp/types.ts`：传输配置、鉴权配置、独立凭据存储接口 `McpTokenStore`、OAuth 绑定记录 `StoredOAuthBinding`、OAuth 交互回调 `McpOAuthInteraction`、含连接代次与 Schema 摘要的工具索引和运行态视图契约。
+- `src/plugins/mcp/naming.ts`：`serverId` 校验、确定性三段命名归一化 `publicToolName`、资源合成权限名 `mcpResourcePolicyName`、HTTP 端点安全校验 `assertSafeHttpEndpoint`、不可信内容防逃逸包裹 `wrapUntrustedMcpContent`、子进程环境变量最小白名单清洗 `scrubSubprocessEnv` 与密钥脱敏器 `SecretRedactor`。
+- `src/plugins/mcp/oauth.ts`：OAuth 2.1 元数据发现（RFC 9728 `resource` 校验、RFC 8414 `issuer` 校验与禁止自动重定向）、PKCE (`S256`) + 环回 IP 回调（校验 `GET`/`Host`/`state`/RFC 9207 `iss`，非法回调不中断等待）+ RFC 7591 DCR 校验、Device Flow 轮询、按 token 版本比对的并发单飞 Refresh、`authGeneration` 注销协调与跨进程加锁原子落盘的 `FileMcpTokenStore`。
+- `src/plugins/mcp/result-adapter.ts`：`CallToolResult` 到 Amadeus `ToolReturnValue` 的规范转换（base64 解码前字节与总量预检、复用 [image-validation.ts](../../src/runtime/image-validation.ts) 的图片校验、按块流式截断上限、密钥脱敏与 `<untrusted_content>` 包裹）。
+- `src/plugins/mcp/manager.ts`：`McpClientManager` 单 Server 串行状态机、每代独立 `AbortController`、握手瞬态快速重试、跨 Server 全局工具唯一性与分页预算校验、版本化 `refreshTools`、有界超时关闭、按目录版本缓存的 BM25 检索与派发前目标快照强核验。
+- `src/plugins/mcp/plugin.ts`：`createMcpPlugin` / `createMcpPluginWithHandle` 标准 `HostPlugin` 适配层，每次 `setup` 创建独立运行实例支持热开关重激活，通过 `resolvePolicyTarget` 将工具调用与资源访问统一交由宿主 `PermissionGate` 裁决。
+- `src/plugins/mcp/config.ts`：声明式配置解析、显式拒绝未开放的 `alwaysLoad: true`、带凭据端点 HTTPS 约束与精细化 `${env:VAR}` 模板脱敏展开。
 
 ### 核心设计约束与不变量
 

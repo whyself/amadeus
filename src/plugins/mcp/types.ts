@@ -1,7 +1,7 @@
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { JsonSchemaObject } from "../core/types.ts";
-import type { FetchLike } from "../providers/types.ts";
-import type { PermissionPolicyConfig } from "../runtime/types.ts";
+import type { JsonSchemaObject } from "../../core/types.ts";
+import type { FetchLike } from "../../providers/types.ts";
+import type { PermissionPolicyConfig } from "../../runtime/types.ts";
 
 export type McpServerDefaultPolicy = "allow" | "ask" | "deny";
 

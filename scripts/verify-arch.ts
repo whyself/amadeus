@@ -30,6 +30,43 @@ const SPAWN_CALLEES = new Set([
   "execFileSync",
 ]);
 
+const CORE_MODULE_DIRS = new Set([
+  "core",
+  "session",
+  "providers",
+  "runtime",
+  "context",
+  "host",
+]);
+
+function getCoreModuleDir(relPath: string): string | null {
+  const match = /^src\/([^/]+)\//.exec(relPath);
+  const dir = match?.[1];
+  return dir && CORE_MODULE_DIRS.has(dir) ? dir : null;
+}
+
+function isInsidePlugins(relPath: string): boolean {
+  return relPath === "src/plugins" || relPath.startsWith("src/plugins/");
+}
+
+function isRootBarrel(relPath: string): boolean {
+  return relPath === "src/index.ts" || relPath === "src/index" || relPath === "src";
+}
+
+function getPluginDirectory(relPath: string): string | null {
+  const nestedMatch = /^src\/plugins\/([^/]+)\//.exec(relPath);
+  if (nestedMatch?.[1]) return nestedMatch[1];
+  const bareMatch = /^src\/plugins\/([^/.]+)$/.exec(relPath);
+  return bareMatch?.[1] ?? null;
+}
+
+function resolveRelativeTarget(sourceRelPath: string, rawSpecifier: string): string | null {
+  const specifier = rawSpecifier.replaceAll("\\", "/");
+  if (!specifier.startsWith(".")) return null;
+  const sourceDir = path.posix.dirname(sourceRelPath);
+  return path.posix.normalize(path.posix.join(sourceDir, specifier));
+}
+
 function isForbiddenShell(raw: string): boolean {
   const firstToken = raw.trim().split(/\s+/)[0] ?? "";
   const base = firstToken.split(/[/\\]/).pop()?.toLowerCase() ?? "";
@@ -84,7 +121,70 @@ export function checkSourceArchitecture(
     });
   };
 
+  const sourceCoreDir = getCoreModuleDir(normalized);
+  const sourcePluginDir = /^src\/plugins\/([^/]+)\//.exec(normalized)?.[1] ?? null;
+
+  const checkDependencyBoundary = (offset: number, specifier: string): void => {
+    const targetPath = resolveRelativeTarget(normalized, specifier);
+    if (!targetPath) return;
+
+    if (sourceCoreDir) {
+      if (isInsidePlugins(targetPath)) {
+        report(
+          offset,
+          "no-core-import-plugin",
+          `核心模块 "src/${sourceCoreDir}/" 严禁反向导入插件 "${targetPath}"；请通过 SessionHost 抽象接口倒置依赖。`,
+        );
+        return;
+      }
+      if (isRootBarrel(targetPath)) {
+        report(
+          offset,
+          "no-core-import-plugin",
+          `核心模块 "src/${sourceCoreDir}/" 严禁导入顶层聚合出口 "${targetPath}"，以免间接引入插件实现。`,
+        );
+        return;
+      }
+    }
+
+    if (sourcePluginDir) {
+      const targetPluginDir = getPluginDirectory(targetPath);
+      if (targetPluginDir && targetPluginDir !== sourcePluginDir) {
+        report(
+          offset,
+          "no-cross-plugin-import",
+          `插件 "${sourcePluginDir}" 严禁直接导入另一插件 "${targetPluginDir}"（"${targetPath}"）；跨插件协作请通过 SessionHost 的 plugin_event 与 listPlugins() 完成。`,
+        );
+        return;
+      }
+      if (isRootBarrel(targetPath)) {
+        report(
+          offset,
+          "no-cross-plugin-import",
+          `插件 "${sourcePluginDir}" 严禁导入顶层聚合出口 "${targetPath}"，以免绕过跨插件隔离边界。`,
+        );
+      }
+    }
+  };
+
   const visitor = new Visitor({
+    ImportDeclaration(node) {
+      checkDependencyBoundary(node.source.start, node.source.value);
+    },
+    ExportNamedDeclaration(node) {
+      if (node.source) {
+        checkDependencyBoundary(node.source.start, node.source.value);
+      }
+    },
+    ExportAllDeclaration(node) {
+      checkDependencyBoundary(node.source.start, node.source.value);
+    },
+    ImportExpression(node) {
+      const specifier = getStaticString(node.source);
+      if (specifier) {
+        checkDependencyBoundary(node.source.start, specifier);
+      }
+    },
     TSAsExpression(node) {
       if (node.typeAnnotation.type === "TSUnknownKeyword") {
         report(
@@ -122,6 +222,13 @@ export function checkSourceArchitecture(
       const callee = getCalleeName(node.callee);
       const arg0 = node.arguments[0];
       if (!callee || !arg0) return;
+
+      if (callee === "require") {
+        const specifier = getStaticString(arg0);
+        if (specifier) {
+          checkDependencyBoundary(arg0.start, specifier);
+        }
+      }
 
       if (SPAWN_CALLEES.has(callee)) {
         const targetNode = arg0.type === "ArrayExpression" ? arg0.elements[0] : arg0;

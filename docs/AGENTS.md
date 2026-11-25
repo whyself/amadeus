@@ -2,7 +2,7 @@
 
 ## 目录
 - `docs/architecture/`：记录项目核心架构文档，按模块或核心机制拆分为独立 `.md` 文件。
-- `docs/plugins/`：与 `docs/architecture/` 同级，记录挂载于 `SessionHost` 的扩展插件架构文档（如 MCP 客户端等），遵循与 `docs/architecture/` 相同的文档规范并纳入 `bun run check:arch-docs` 校验。
+- `docs/plugins/`：与 `docs/architecture/` 同级，记录挂载于 `SessionHost` 的扩展插件架构文档（对应 `src/plugins/`，如 MCP 客户端、浏览器外设等），遵循与 `docs/architecture/` 相同的文档规范并纳入 `bun run check:arch-docs` 校验。
 
 ## 文档规范
 

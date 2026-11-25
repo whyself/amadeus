@@ -14,8 +14,8 @@ import {
 import type { LlmStreamChunk, ModelProvider, ModelStreamParams } from "../src/core/types.ts";
 import { createDefaultSessionHost } from "../src/host/session-host.ts";
 import type { HostEvent, HostPlugin } from "../src/host/types.ts";
-import { parseMcpConfigObject } from "../src/mcp/config.ts";
-import { McpClientManager } from "../src/mcp/manager.ts";
+import { parseMcpConfigObject } from "../src/plugins/mcp/config.ts";
+import { McpClientManager } from "../src/plugins/mcp/manager.ts";
 import {
   mcpResourcePolicyName,
   publicToolName,
@@ -23,7 +23,7 @@ import {
   SecretRedactor,
   validateServerId,
   wrapUntrustedMcpContent,
-} from "../src/mcp/naming.ts";
+} from "../src/plugins/mcp/naming.ts";
 import {
   buildAuthorizationServerMetadataCandidates,
   createPkcePair,
@@ -33,7 +33,7 @@ import {
   McpOAuthController,
   MemoryMcpTokenStore,
   parseResourceMetadataHeader,
-} from "../src/mcp/oauth.ts";
+} from "../src/plugins/mcp/oauth.ts";
 import {
   createMcpPlugin,
   createMcpPluginWithHandle,
@@ -41,8 +41,8 @@ import {
   MCP_LIST_RESOURCES_NAME,
   MCP_READ_RESOURCE_NAME,
   MCP_TOOL_SEARCH_NAME,
-} from "../src/mcp/plugin.ts";
-import { adaptCallToolResult } from "../src/mcp/result-adapter.ts";
+} from "../src/plugins/mcp/plugin.ts";
+import { adaptCallToolResult } from "../src/plugins/mcp/result-adapter.ts";
 import type { FetchLike } from "../src/providers/types.ts";
 import { evaluatePathAccess, isSensitivePath } from "../src/runtime/path-policy.ts";
 import type { PermissionPolicyConfig } from "../src/runtime/types.ts";

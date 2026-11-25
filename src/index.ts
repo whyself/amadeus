@@ -298,10 +298,10 @@ export type {
   UserAttachment,
 } from "./host/types.ts";
 
-export { loadMcpConfigFile, parseMcpConfigObject } from "./mcp/config.ts";
-export type { LoadedMcpConfig } from "./mcp/config.ts";
-export { McpClientManager } from "./mcp/manager.ts";
-export type { ExpectedMcpToolTarget } from "./mcp/manager.ts";
+export { loadMcpConfigFile, parseMcpConfigObject } from "./plugins/mcp/config.ts";
+export type { LoadedMcpConfig } from "./plugins/mcp/config.ts";
+export { McpClientManager } from "./plugins/mcp/manager.ts";
+export type { ExpectedMcpToolTarget } from "./plugins/mcp/manager.ts";
 export {
   assertSafeHttpEndpoint,
   formatMcpError,
@@ -314,7 +314,7 @@ export {
   SecretRedactor,
   validateServerId,
   wrapUntrustedMcpContent,
-} from "./mcp/naming.ts";
+} from "./plugins/mcp/naming.ts";
 export {
   buildAuthorizationServerMetadataCandidates,
   createPkcePair,
@@ -324,13 +324,13 @@ export {
   McpOAuthController,
   MemoryMcpTokenStore,
   parseResourceMetadataHeader,
-} from "./mcp/oauth.ts";
+} from "./plugins/mcp/oauth.ts";
 export type {
   AuthorizationServerMetadata,
   DiscoveredOAuthMetadata,
   McpOAuthControllerOptions,
   ProtectedResourceMetadata,
-} from "./mcp/oauth.ts";
+} from "./plugins/mcp/oauth.ts";
 export {
   createMcpPlugin,
   createMcpPluginWithHandle,
@@ -338,13 +338,13 @@ export {
   MCP_LIST_RESOURCES_NAME,
   MCP_READ_RESOURCE_NAME,
   MCP_TOOL_SEARCH_NAME,
-} from "./mcp/plugin.ts";
-export type { McpPluginHandle } from "./mcp/plugin.ts";
+} from "./plugins/mcp/plugin.ts";
+export type { McpPluginHandle } from "./plugins/mcp/plugin.ts";
 export {
   adaptCallToolResult,
   DEFAULT_MAX_RAW_MCP_OUTPUT_CHARS,
-} from "./mcp/result-adapter.ts";
-export type { AdaptCallToolResultOptions } from "./mcp/result-adapter.ts";
+} from "./plugins/mcp/result-adapter.ts";
+export type { AdaptCallToolResultOptions } from "./plugins/mcp/result-adapter.ts";
 export type {
   IndexedMcpTool,
   McpConfigFile,
@@ -375,13 +375,13 @@ export type {
   StoredOAuthClientRegistration,
   StoredOAuthTokens,
   StoredServerAuthRecord,
-} from "./mcp/types.ts";
+} from "./plugins/mcp/types.ts";
 
 export {
   buildPersistentLaunchArgs,
   DEFAULT_BROWSER_LAUNCH_TIMEOUT_MS,
   detectBrowserExecutablePath,
-} from "./browser/chrome-launcher.ts";
+} from "./plugins/browser/chrome-launcher.ts";
 export {
   annotateAriaSnapshot,
   DEFAULT_AUTH_WAIT_TIMEOUT_MS,
@@ -394,12 +394,12 @@ export {
   MAX_EXTRACT_TABLE_CELLS_PER_ROW,
   MAX_EXTRACT_TOTAL_CHARS,
   PlaywrightCdpBackend,
-} from "./browser/playwright-cdp-backend.ts";
+} from "./plugins/browser/playwright-cdp-backend.ts";
 export type {
   AnnotatedAriaSnapshot,
   AriaRefTarget,
   InteractiveAriaRole,
-} from "./browser/playwright-cdp-backend.ts";
+} from "./plugins/browser/playwright-cdp-backend.ts";
 export {
   BROWSER_CLICK_TOOL_NAME,
   BROWSER_EXTRACT_TOOL_NAME,
@@ -412,7 +412,7 @@ export {
   BROWSER_TABS_TOOL_NAME,
   createBrowserPlugin,
   createBrowserPluginWithHandle,
-} from "./browser/plugin.ts";
+} from "./plugins/browser/plugin.ts";
 export {
   DEFAULT_BROWSER_MAX_REGEX_LENGTH,
   detectAuthSuspectedExpired,
@@ -425,18 +425,18 @@ export {
   sanitizeUrlForDisplay,
   validateSafeRegexPattern,
   wrapUntrustedBrowserOutput,
-} from "./browser/policy.ts";
+} from "./plugins/browser/policy.ts";
 export {
   DEFAULT_TAB_GROUP_COLOR,
   DEFAULT_TAB_GROUP_TITLE,
   resolveBuiltinExtensionDir,
   TabGroupBridge,
-} from "./browser/tab-group-bridge.ts";
+} from "./plugins/browser/tab-group-bridge.ts";
 export type {
   CdpBrowserLike,
   CdpSessionLike,
   TabGroupBridgeState,
-} from "./browser/tab-group-bridge.ts";
+} from "./plugins/browser/tab-group-bridge.ts";
 export type {
   BrowserBackend,
   BrowserClickIntent,
@@ -469,4 +469,4 @@ export type {
   ChromeCdpConfig,
   DomExtractFilter,
   FilteredExtractResult,
-} from "./browser/types.ts";
+} from "./plugins/browser/types.ts";

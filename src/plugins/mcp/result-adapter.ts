@@ -1,9 +1,9 @@
-import type { ImageInput, ImageMediaType } from "../core/types.ts";
+import type { ImageInput, ImageMediaType } from "../../core/types.ts";
 import {
   DEFAULT_MAX_IMAGE_BYTES,
   validateImageBytes,
-} from "../runtime/image-validation.ts";
-import type { ToolReturnValue } from "../runtime/types.ts";
+} from "../../runtime/image-validation.ts";
+import type { ToolReturnValue } from "../../runtime/types.ts";
 import { wrapUntrustedMcpContent } from "./naming.ts";
 import type { SecretRedactor } from "./naming.ts";
 

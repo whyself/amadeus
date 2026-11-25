@@ -1,4 +1,4 @@
-import type { PermissionDecision } from "../runtime/types.ts";
+import type { PermissionDecision } from "../../runtime/types.ts";
 import type { BrowserClickIntent, BrowserPolicyConfig } from "./types.ts";
 
 const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);

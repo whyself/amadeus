@@ -1,5 +1,5 @@
-import type { ImageInput } from "../core/types.ts";
-import type { HostPlugin } from "../host/types.ts";
+import type { ImageInput } from "../../core/types.ts";
+import type { HostPlugin } from "../../host/types.ts";
 
 export type BrowserLaunchMode = "headless" | "headed";
 

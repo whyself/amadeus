@@ -1,5 +1,5 @@
-import type { HostExtensionApi, HostPlugin } from "../host/types.ts";
-import type { PermissionDecision, ToolDefinition, ToolRichOutput } from "../runtime/types.ts";
+import type { HostExtensionApi, HostPlugin } from "../../host/types.ts";
+import type { PermissionDecision, ToolDefinition, ToolRichOutput } from "../../runtime/types.ts";
 import { PlaywrightCdpBackend } from "./playwright-cdp-backend.ts";
 import {
   evaluateBrowserClickPolicy,

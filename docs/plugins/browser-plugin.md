@@ -1,12 +1,12 @@
 ---
 date: 2026-11-25
 code:
-  - src/browser/types.ts
-  - src/browser/policy.ts
-  - src/browser/chrome-launcher.ts
-  - src/browser/tab-group-bridge.ts
-  - src/browser/playwright-cdp-backend.ts
-  - src/browser/plugin.ts
+  - src/plugins/browser/types.ts
+  - src/plugins/browser/policy.ts
+  - src/plugins/browser/chrome-launcher.ts
+  - src/plugins/browser/tab-group-bridge.ts
+  - src/plugins/browser/playwright-cdp-backend.ts
+  - src/plugins/browser/plugin.ts
   - assets/browser-extension/manifest.json
   - assets/browser-extension/background.js
 ---
@@ -15,7 +15,7 @@ code:
 
 ## 是什么
 
-Amadeus 基于 [Session Host](../architecture/session-host.md) 的本地浏览器外设插件（`src/browser/`）：与 [Mcp Client](./mcp-client.md) 并列为无通用 Shell 架构的两大外部能力双翼，面向无公开 API 且依赖真实 SSO、扫码或验证码登录态的网页场景。
+Amadeus 基于 [Session Host](../architecture/session-host.md) 的本地浏览器外设插件（`src/plugins/browser/`）：与 [Mcp Client](./mcp-client.md) 并列为无通用 Shell 架构的两大外部能力双翼，面向无公开 API 且依赖真实 SSO、扫码或验证码登录态的网页场景。
 
 插件采用双层解耦结构：上层 `BrowserPlugin` 面向极简接口 `BrowserBackend`，负责固定静态工具注册、读写分离安全门、不可信内容边界包裹、静态前缀规程、动态页态快照与 `/browser` 控制指令；生产后端 `PlaywrightCdpBackend` 通过 `playwright-core` 原生持久化上下文（pipe 传输，无 TCP 端口监听）作为宿主子进程独占单会话持久化 Profile（默认 `%USERPROFILE%\.amadeus\browser-profile`），并经内置极薄伴生扩展将托管标签页聚合至原生紫色（`purple`）`Amadeus` 标签组。用户在 `headed` 可见窗口模式下可直接操作浏览器完成扫码或登录，未来桌面端亦可复用同一托管子进程或注入内嵌视图 `BrowserBackend`。
 
@@ -52,17 +52,17 @@ flowchart TB
 
 ### 模块分工
 
-- `src/browser/types.ts`：插件配置、安全策略配置、`BrowserBackend` 契约、快照/提取/标签页数据结构与运行态视图类型。
-- `src/browser/policy.ts`：URL 协议、IDNA 与 IPv4/IPv6（含 IPv4-mapped IPv6）网段分类、读写策略裁决、登录过期启发式探测、受限正则安全子集校验、防伪造 `<untrusted_content>` 包裹与展示/终端文本清洗。
-- `src/browser/chrome-launcher.ts`：本机 Chrome / Edge 可执行路径探测与持久化启动参数构建。
-- `src/browser/tab-group-bridge.ts`：经 CDP `Extensions.loadUnpacked` 动态加载内置伴生扩展，要求事件通道可用并通过 `getGroupState` 健康探测后置 `active`，串行同步紫色 `Amadeus` 标签组并等待内层真实回执；Worker 失效时先分离旧会话再重连一次，不可用时如实转入 `degraded`。
+- `src/plugins/browser/types.ts`：插件配置、安全策略配置、`BrowserBackend` 契约、快照/提取/标签页数据结构与运行态视图类型。
+- `src/plugins/browser/policy.ts`：URL 协议、IDNA 与 IPv4/IPv6（含 IPv4-mapped IPv6）网段分类、读写策略裁决、登录过期启发式探测、受限正则安全子集校验、防伪造 `<untrusted_content>` 包裹与展示/终端文本清洗。
+- `src/plugins/browser/chrome-launcher.ts`：本机 Chrome / Edge 可执行路径探测与持久化启动参数构建。
+- `src/plugins/browser/tab-group-bridge.ts`：经 CDP `Extensions.loadUnpacked` 动态加载内置伴生扩展，要求事件通道可用并通过 `getGroupState` 健康探测后置 `active`，串行同步紫色 `Amadeus` 标签组并等待内层真实回执；Worker 失效时先分离旧会话再重连一次，不可用时如实转入 `degraded`。
 - `assets/browser-extension/manifest.json`、`assets/browser-extension/background.js`：极薄 MV3 伴生扩展，仅声明 `tabs` 与 `tabGroups` 权限（零 host 权限、零网页注入、零外网），按窗口记忆自身创建的 `groupId` 归组独占浏览器内的非扩展标签页。
-- `src/browser/playwright-cdp-backend.ts`：`BrowserBackend` 生产实现，封装统一串行操作队列、独占持久化子进程生命周期、Browser 级 CDP `Fetch` 文档导航拦截（覆盖主文档、3xx 重定向、跨进程子框架与弹窗首跳）、`Page.getNavigationHistory` 历史目标探测、读/写前实际页面 URL 复检、`g<gen>_e<seq>` 代次无障碍树快照、有界页面侧只读提取、经共享帧校验的多模态截图、密码框（含同源 `iframe` 与开放 `shadowRoot` 焦点）硬拦截与稳定人工认证等待。
-- `src/browser/plugin.ts`：`createBrowserPlugin` / `createBrowserPluginWithHandle` 标准 `HostPlugin` 工厂，组装 9 个固定工具、安全钩子、抽屉 3 静态前缀、抽屉 4 动态页态、`/browser` 指令与停机清理。
+- `src/plugins/browser/playwright-cdp-backend.ts`：`BrowserBackend` 生产实现，封装统一串行操作队列、独占持久化子进程生命周期、Browser 级 CDP `Fetch` 文档导航拦截（覆盖主文档、3xx 重定向、跨进程子框架与弹窗首跳）、`Page.getNavigationHistory` 历史目标探测、读/写前实际页面 URL 复检、`g<gen>_e<seq>` 代次无障碍树快照、有界页面侧只读提取、经共享帧校验的多模态截图、密码框（含同源 `iframe` 与开放 `shadowRoot` 焦点）硬拦截与稳定人工认证等待。
+- `src/plugins/browser/plugin.ts`：`createBrowserPlugin` / `createBrowserPluginWithHandle` 标准 `HostPlugin` 工厂，组装 9 个固定工具、安全钩子、抽屉 3 静态前缀、抽屉 4 动态页态、`/browser` 指令与停机清理。
 
 ### 核心能力与工具分层（抽屉 2 静态直挂）
 
-9 个固定原语全部静态直挂至 `ToolRegistry`（工具具体 Schema、风险等级与并发标记见 [plugin.ts](../../src/browser/plugin.ts)），激活期间工具定义与页态解耦、零动态增删：
+9 个固定原语全部静态直挂至 `ToolRegistry`（工具具体 Schema、风险等级与并发标记见 [plugin.ts](../../src/plugins/browser/plugin.ts)），激活期间工具定义与页态解耦、零动态增删：
 
 - **观察与提取原语**：`browser_navigate`（导航、`back` / `forward` / `reload`）、`browser_snapshot`（紧凑无障碍树与 `[ref=gN_eM]` 锚点及按标签页独立的登录过期信号）、`browser_extract`（CSS / XPath 页面侧有界提取 + 受限安全正则 + `text_lines` / `table_rows` / `links` + 扫描节点数/单项字符/总回传字符硬预算与游标分页）、`browser_screenshot`（视口或元素截图，经共享 [image-validation.ts](../../src/runtime/image-validation.ts) 校验后通过 `ToolRichOutput.images` 外置 Blob）。
 - **标签与交互原语**：`browser_tabs`（`list` / `new` / `switch` / `close`，其中 `close` 在 `pre_tool_use` 收紧为 `ask`）、`browser_click`（按代次 `ref` 点击或悬停并标注 `intent`）、`browser_fill`（文本填充或原生 `<select>` 选择，硬拦截密码框）、`browser_press_key`（按键与滚轮，焦点穿透同源 `iframe` 与开放 `shadowRoot` 命中密码框时硬拦截）。

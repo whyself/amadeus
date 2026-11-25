@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import type { FetchLike } from "../providers/types.ts";
+import type { FetchLike } from "../../providers/types.ts";
 import {
   assertSafeHttpEndpoint,
   isLoopbackHost,

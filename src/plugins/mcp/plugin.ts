@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import type { HostExtensionApi, HostPlugin } from "../host/types.ts";
+import type { HostExtensionApi, HostPlugin } from "../../host/types.ts";
 import type {
   PermissionDecision,
   PolicyTargetResolution,
   ToolRiskLevel,
-} from "../runtime/types.ts";
+} from "../../runtime/types.ts";
 import { McpClientManager } from "./manager.ts";
 import type { ExpectedMcpToolTarget } from "./manager.ts";
 import { mcpResourcePolicyName, wrapUntrustedMcpContent } from "./naming.ts";

@@ -7,8 +7,8 @@ import {
   StreamableHTTPError,
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { FetchLike } from "../providers/types.ts";
-import type { ToolReturnValue } from "../runtime/types.ts";
+import type { FetchLike } from "../../providers/types.ts";
+import type { ToolReturnValue } from "../../runtime/types.ts";
 import {
   assertSafeHttpEndpoint,
   formatMcpError,

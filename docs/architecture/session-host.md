@@ -152,7 +152,7 @@ stateDiagram-v2
 
 6. **插件事务生命周期、静默事件协作与跨段只读观察**
    - 扩展接口定义见 [types.ts](../../src/host/types.ts) 中的 `HostPlugin` 与 `HostExtensionApi`。其中 `readEvents()` 读取当前活跃段，`readSegments(options)` 按已提交段链只读返回分段流并支持 `sealedOnly` / `afterSegment` / `limit` 游标分页（供离线记忆提炼做至少一次增量消费）；`listPlugins()` 只读返回当前已登记插件元数据；上述只读入口均受插件激活代数与撤权守卫，撤销后返回空数组。
-   - **静默插件事件通道与可选依赖降级**：插件可通过 `emitPluginEvent(topic, payload)` 发布领域无关的静默事件（与面向用户界面的 `notify` 严格分离，界面通道默认忽略）。宿主强制校验 `topic` 格式（`^[a-z][a-z0-9._:-]{0,127}$`）、校验并深冻结纯 JSON `payload`（拒绝访问器属性与非纯 JSON 对象）、自动注入发送方 `source: pluginName`，并经因果有序事件总线投递给订阅方 `onHostEvent`。`listPlugins()` 返回外层与条目均冻结的只读快照：启动期先预登记全部配置插件（`enabled` 反映配置意图，`active` 反映是否已完成激活），消费者可在 `setup()` 中依据 `enabled` 判断依赖是否已配置，在 `state_changed(ready)` 后重查 `listPlugins()` 确认依赖 `active === true`，并在运行期结合 `plugin_changed` 与 `active` 跟随热启停；依赖缺失或禁用时对应协作子功能保持未启用。
+   - **静默插件事件通道与可选依赖降级**：插件可通过 `emitPluginEvent(topic, payload)` 发布领域无关的静默事件（与面向用户界面的 `notify` 严格分离，界面通道默认忽略）。宿主强制校验 `topic` 格式（`^[a-z][a-z0-9._:-]{0,127}$`）、校验并深冻结纯 JSON `payload`（拒绝访问器属性与非纯 JSON 对象）、自动注入发送方 `source: pluginName`，并经因果有序事件总线投递给订阅方 `onHostEvent`。`listPlugins()` 返回外层与条目均冻结的只读快照：启动期先预登记全部配置插件（`enabled` 反映配置意图，`active` 反映是否已完成激活），消费者可在 `setup()` 中依据 `enabled` 判断依赖是否已配置，在 `state_changed(ready)` 后重查 `listPlugins()` 确认依赖 `active === true`，并在运行期结合 `plugin_changed` 与 `active` 跟随热启停；依赖缺失或禁用时对应协作子功能保持未启用。扩展插件源码统一归档于 `src/plugins/<name>/`（与 `docs/plugins/` 一一对应），由 `bun run check:arch` 静态强制核心模块禁止反向导入插件、插件间禁止直接互相导入的单向依赖边界。
    - **激活暂存提交与注册窗口收口**：`setup()` 期间全部槽位注册、提醒、静默插件事件与前缀失效请求写入激活实例专属暂存区，仅在 `setup()` 正常返回且未取消时复检冲突并一次性同步提交，随后立即关闭槽位注册窗口并按发生顺序广播暂存事件（启动期延后至 `ready` 广播，确保全部初始插件完成订阅）；任一步失败或取消时清空暂存区并 LIFO 执行外部 `onDispose`；卸载、禁用或停机撤权后 `notify` 与 `emitPluginEvent` 均静默忽略。
    - **热切换与在途指令协同**：配置期通过 `disabledPlugins` 预登记暂不激活的插件（插件名与禁用清单统一拒绝首尾空白与保留名 `host`，未知禁用项经 `onError` 诊断）；运行期热加载、热卸载与热开关均排入单会话串行调度器。卸载或禁用时同步撤权并摘除全部槽位、立即取消该插件命令尚未出队的派生任务、中止并等待该插件在途控制指令退出后再 LIFO 执行外部 `onDispose`。安全钩子与被保护工具同属同一插件以保证同生共死；跨插件强制拒绝归属宿主权限门。插件的长期禁用期望状态由外层应用配置持久化，宿主通过 `plugin_changed` 事件通知状态变更。
 
@@ -169,6 +169,7 @@ stateDiagram-v2
 - **[Tool Permission Hook Plugin](./tool-permission-hook-plugin.md)**：基座复用工具注册、钩子管道、权限门（含非可信通道禁用 `full_access` 放行与单回合强制 `turnPolicy`）与共享图片帧校验，向外桥接不可变审批 DTO。
 - **[Model Provider](./model-provider.md)**：基座显式注入单一主力 `ModelProvider` 实例，消费归一化后的已提交普通推理用量驱动水位判定。
 - **[Mcp Client](../plugins/mcp-client.md)**：以标准 `HostPlugin` 挂载于基座扩展口，复用激活期静态工具注册、`pre_tool_use` 穿透裁决、`registerPrefixProvider`、`registerTurnMetaProvider` 缓存安全快照、`/mcp` 控制指令、`notify` 与 `onDispose`。
+- **[Browser Plugin](../plugins/browser-plugin.md)**：以标准 `HostPlugin` 挂载于基座扩展口，复用静态工具注册、读写分离安全钩子、抽屉 3/4 分工、`/browser` 控制指令、`notify` 与 `onDispose`。
 
 ## 曾经否决的方案
 
