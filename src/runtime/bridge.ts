@@ -3,7 +3,12 @@ import type { AgentLoopEvent, ToolCallIntent, ToolExecutionOutcome } from "../co
 import type { HookRunner } from "./hooks.ts";
 import type { PermissionGate } from "./permission.ts";
 import type { ToolRegistry } from "./tool-registry.ts";
-import type { ApprovalHandler, HookBlockedRecord, TurnPermissionOverride } from "./types.ts";
+import type {
+  ApprovalHandler,
+  HookBlockedRecord,
+  ResolvedPolicyTarget,
+  TurnPermissionOverride,
+} from "./types.ts";
 
 export interface RuntimeBridgeOptions {
   readonly tools: ToolRegistry;
@@ -28,6 +33,22 @@ export interface RuntimeLoopBridge {
   ): (event: AgentLoopEvent) => Promise<void>;
 }
 
+function deepFreezeRecord<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      deepFreezeRecord(item);
+    }
+    return Object.freeze(value);
+  }
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    deepFreezeRecord((value as Record<string, unknown>)[key]);
+  }
+  return Object.freeze(value);
+}
+
 export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopBridge {
   const runExecuteTool = async (
     call: ToolCallIntent,
@@ -47,12 +68,41 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopB
       return { output: `Error: ${reason}`, isError: true };
     }
 
-    const argsSnapshot = structuredClone(args);
+    const argsSnapshot = deepFreezeRecord(structuredClone(args));
+
+    let resolvedPolicyTarget: ResolvedPolicyTarget | undefined;
+    if (tool.resolvePolicyTarget) {
+      let resolution;
+      try {
+        resolution = tool.resolvePolicyTarget(argsSnapshot);
+      } catch (error) {
+        const reason = `Policy target resolution failed for "${call.name}": ${error instanceof Error ? error.message : String(error)}`;
+        await options.onBlocked?.({
+          hookName: "policy_target",
+          toolName: call.name,
+          reason,
+        });
+        return { output: `Error: permission denied (policy_target): ${reason}`, isError: true };
+      }
+      if (resolution.kind === "deny") {
+        await options.onBlocked?.({
+          hookName: "policy_target",
+          toolName: call.name,
+          reason: resolution.reason,
+        });
+        return {
+          output: `Error: permission denied (policy_target): ${resolution.reason}`,
+          isError: true,
+        };
+      }
+      resolvedPolicyTarget = deepFreezeRecord(structuredClone(resolution.target));
+    }
 
     const hookDecisions = await options.hooks.runPreToolUse({
       call,
       args: argsSnapshot,
       tool,
+      ...(resolvedPolicyTarget ? { policyTarget: resolvedPolicyTarget } : {}),
       signal,
     });
 
@@ -62,6 +112,7 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopB
       args: argsSnapshot,
       tool,
       hookDecisions,
+      ...(resolvedPolicyTarget ? { policyTarget: resolvedPolicyTarget } : {}),
       ...(turnPolicy ? { turnPolicy } : {}),
       ...(effectiveApproval ? { requestApproval: effectiveApproval } : {}),
       signal,
@@ -76,7 +127,7 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopB
       }
       await options.onBlocked?.({
         hookName: auth.hookName,
-        toolName: call.name,
+        toolName: resolvedPolicyTarget?.toolName ?? call.name,
         reason: auth.reason,
       });
       return {
@@ -94,7 +145,10 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopB
 
     let outcome: ToolExecutionOutcome;
     try {
-      const returned = await tool.execute(argsSnapshot, { signal });
+      const returned = await tool.execute(argsSnapshot, {
+        signal,
+        ...(resolvedPolicyTarget ? { policyTarget: resolvedPolicyTarget } : {}),
+      });
       if (typeof returned === "string") {
         outcome = { output: returned, isError: false };
       } else {

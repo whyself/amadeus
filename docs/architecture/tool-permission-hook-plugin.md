@@ -44,14 +44,15 @@ Amadeus 的能力扩展与安全裁决底座，由四个正交且零重框架依
    - 向微内核提供 `isConcurrencySafe(name)` 查询，未注册工具默认返回 `false`。
 
 3. **Tighten-Only 权限门（`PermissionGate`）**
-   - **单调收紧不变量**：静态策略与所有 `pre_tool_use` Hook 的决策按 **`deny > ask > allow`** 合并，始终取最严结果。任何插件或 Hook 均无权把 `deny` 或 `ask` 放宽为 `allow`。
+   - **单调收紧不变量**：静态策略、可选的代理目标解析策略（`ToolDefinition.resolvePolicyTarget`）与所有 `pre_tool_use` Hook 的决策按 **`deny > ask > allow`** 合并，始终取最严结果。任何插件或 Hook 均无权把 `deny` 或 `ask` 放宽为 `allow`。
+   - **代理目标同快照双层裁决**：对于路由分发型工具（如 MCP 代理调用与资源工具），`createRuntimeBridge` 在执行前调用 `tool.resolvePolicyTarget(args)` 生成冻结目标快照（解析失败或抛错按 Fail-Closed 拒绝），`PermissionGate` 对外层工具与内层目标同时评估静态策略与 `turnPolicy`（含 `untrustedChannelPolicy`、`disableFullAccess` 与参数敏感标记 `sessionMemoryAllowed`），并在批准后将同一份冻结快照经 `ctx.policyTarget` 传入 `tool.execute` 核验防漂移。
    - **规则匹配与默认基线**：规则支持工具名精确匹配、`prefix*` 前缀通配与 `*` 全局通配，并可选附加参数正则匹配。匹配优先级固定为 `deny` → `ask` → `allow` → `riskLevel` 默认基线（`read_only` 默认 `allow`，`local_write` 与 `external_effect` 默认 `ask`）；默认工具的 `riskLevel` 支持在外部装配插件时按工具名覆写；未知工具直接 `deny`。
    - **双运行模式与零会话耦合**：
-     - `mode: "default"`：命中 `ask` 时经由内部串行队列调用注入的 `requestApproval` 回调（并发工具同时触发多次 `ask` 时严格逐一询问，透传调用参数、工具定义与汇总后的 `reasons` 列表，不生成 UI 展示文案），向外只索要纯粹的 `allow` 或 `deny` 裁决；无审批回调（如无人值守场景）按 Fail-Closed 转为 `deny`。
+     - `mode: "default"`：命中 `ask` 时经由内部串行队列调用注入的 `requestApproval` 回调（并发工具同时触发多次 `ask` 时严格逐一询问，透传调用参数、工具定义、解析目标摘要、`sessionMemoryAllowed` 标志与汇总后的 `reasons` 列表，不生成 UI 展示文案），向外只索要纯粹的 `allow` 或 `deny` 裁决；无审批回调（如无人值守场景）按 Fail-Closed 转为 `deny`。
      - `mode: "full_access"`：自动跳过普通 `ask` 审批直接放行；静态 `deny`、`pre_tool_use` 动态 `deny` 仍具绝对否决权，且单回合强制审批 `turnPolicy.ask`（`forced: true`，见 [Session Host](./session-host.md)）仍必须走审批。
-     - 审批记忆（如按工具名或按目录在单次会话内免再问）全部归属外层会话或通道组装层，不进入 `PermissionGate` 内核。
+     - 审批记忆（如按工具名或按目录在单次会话内免再问）全部归属外层会话或通道组装层，不进入 `PermissionGate` 内核；凡强制审批、参数级 `argPattern` 规则或 hook 触发的 `ask`，`sessionMemoryAllowed` 为 `false`。
    - **逐工具内置 `pre_tool_use` 审查与文件域路径策略**：每个默认内置工具在插件内部绑定专属的 `pre_tool_use` 审查函数（支持外部按工具名替换自定义 Hook 或显式关闭，也可在外部继续叠加全局 `pre_tool_use` 钩子）；文件工具默认复用 `path-policy.ts` 的无强制工作区三层路径授权（Windows 下结合真实路径解析与大小写不敏感比对防 `..` 与符号链接穿越）：
-     - 敏感凭证路径（`.env`、`.ssh`、私钥、浏览器凭证目录）、系统目录（如 `C:\Windows`、`C:\Program Files`）与受保护只读路径（如核心记忆文件与运行期会话日志目录）永远硬 `deny`，写/移/删操作同时拦截包含受保护路径的祖先目录，在 `full_access` 模式下同样不可绕过；
+     - 敏感凭证路径（`.env`、`.ssh`、私钥、`mcp-auth.json*`、Amadeus 私密凭据目录与浏览器凭证目录）、系统目录（如 `C:\Windows`、`C:\Program Files`）与受保护只读路径（如核心记忆文件与运行期会话日志目录）永远硬 `deny`，写/移/删操作同时拦截包含受保护路径的祖先目录，在 `full_access` 模式下同样不可绕过；
      - 用户可选配置的常用目录白名单（`allowedRoots`）内的只读操作直接 `allow`；
      - 白名单之外的普通目录在 `default` 模式下自动升级为 `ask`，在 `full_access` 模式下放行。
      - 内置文本文件工具仅面向 UTF-8 纯文本文件，检测到二进制内容（如 NUL 字节）或超体积阈值时拒绝读写，避免损坏 `.docx` / `.pdf` / 图片等非文本文件。

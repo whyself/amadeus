@@ -5,8 +5,12 @@ import process from "node:process";
 import { createInterface } from "node:readline/promises";
 import {
   createDefaultSessionHost,
+  createMcpPlugin,
   createModelProvider,
+  FileMcpTokenStore,
   formatIsoDate,
+  loadMcpConfigFile,
+  MCP_CALL_TOOL_NAME,
   parseLeadingCommand,
   ProviderError,
   totalInputTokens,
@@ -14,11 +18,14 @@ import {
 import type {
   ApprovalRequestView,
   HostEvent,
+  HostPlugin,
   HostSubscription,
   LlmUsage,
+  LoadedMcpConfig,
   ModelProvider,
   ModelProviderConfig,
   PermissionMode,
+  PermissionPolicyConfig,
   ProviderProtocol,
   SessionHost,
   UserAttachment,
@@ -27,6 +34,15 @@ import type {
 const IMAGE_ATTACHMENT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const CLI_BUILTIN_COMMANDS: readonly string[] = ["/stop", "/abort", "/new", "/exit", "/quit"];
 const PERMISSION_MODES: readonly string[] = ["default", "full_access"];
+const MCP_SUBCOMMANDS: readonly string[] = [
+  "status",
+  "login",
+  "logout",
+  "reconnect",
+  "enable",
+  "disable",
+  "tools",
+];
 const AT_TRAILING_PUNCT_RE = /[.,;:!?)\]}>]+$/;
 const AT_STOP_CHAR_RE = /[\s，。；：！？（）【】《》、]/;
 const AT_PRECEDING_WORD_RE = /[a-zA-Z0-9._+-]/;
@@ -41,12 +57,13 @@ const ANSI_RED = "\x1b[31m";
 const CORE_SYSTEM_PROMPT = [
   "You are Amadeus, a Windows-native personal assistant.",
   "Reply in concise Simplified Chinese unless the user asks for another language.",
-  "Use the available tools directly when inspecting local files or checking the current time.",
+  "Always trust the currently declared tool definitions over older conversation turns, and call available tools directly for local files, current time, or MCP services.",
 ].join("\n");
 
 interface CliArgs {
   readonly sessionName: string;
   readonly permissionMode?: PermissionMode;
+  readonly mcpConfigPath?: string;
 }
 
 interface EnvConfig {
@@ -56,11 +73,23 @@ interface EnvConfig {
   readonly maxOutputTokens: number;
   readonly workspaceDir: string;
   readonly dataDir: string;
+  readonly mcpConfigPath: string;
+  readonly mcpTokenPath: string;
+}
+
+function resolveDefaultMcpTokenPath(): string {
+  if (process.platform === "win32") {
+    const base =
+      process.env["LOCALAPPDATA"]?.trim() || path.join(os.homedir(), "AppData", "Local");
+    return path.join(base, "Amadeus", "secrets", "mcp-auth.json");
+  }
+  return path.join(os.homedir(), ".config", "amadeus", "secrets", "mcp-auth.json");
 }
 
 function parseCliArgs(argv: readonly string[]): CliArgs {
   let sessionName = "";
   let permissionMode: PermissionMode | undefined;
+  let mcpConfigPath: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -73,6 +102,8 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       } else {
         throw new Error(`Invalid --mode "${raw}": expected "default" or "full_access".`);
       }
+    } else if (token === "--mcp-config" && argv[i + 1]) {
+      mcpConfigPath = argv[++i];
     }
   }
 
@@ -80,6 +111,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   return {
     sessionName: sanitized.length > 0 ? sanitized : "main",
     ...(permissionMode ? { permissionMode } : {}),
+    ...(mcpConfigPath ? { mcpConfigPath } : {}),
   };
 }
 
@@ -139,6 +171,12 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     cli.permissionMode ?? parsePermissionMode(process.env["AMADEUS_PERMISSION_MODE"]);
   const workspaceDir = process.cwd();
   const dataDir = path.join(workspaceDir, ".agent-data");
+  const mcpConfigPath =
+    cli.mcpConfigPath ??
+    process.env["AMADEUS_MCP_CONFIG"]?.trim() ??
+    path.join(dataDir, "mcp.json");
+  const mcpTokenPath =
+    process.env["AMADEUS_MCP_TOKEN_STORE"]?.trim() || resolveDefaultMcpTokenPath();
 
   let providerConfig: ModelProviderConfig;
   switch (protocol) {
@@ -179,6 +217,8 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     maxOutputTokens,
     workspaceDir,
     dataDir,
+    mcpConfigPath,
+    mcpTokenPath,
   };
 }
 
@@ -228,12 +268,115 @@ function formatUsageLine(usage: LlmUsage): string {
   return `in=${usage.uncachedInputTokens} cacheRead=${usage.cacheReadTokens} cacheWrite=${usage.cacheWriteTokens} out=${usage.outputTokens} (cache=${hitPct}%)`;
 }
 
+function isSafeBrowserLaunchUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username.length > 0 || parsed.password.length > 0) return false;
+    if (parsed.protocol === "https:") return true;
+    if (parsed.protocol === "http:") {
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      return host === "127.0.0.1" || host === "::1";
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function openSystemBrowser(url: string): void {
+  if (!isSafeBrowserLaunchUrl(url)) {
+    process.stderr.write(
+      `${ANSI_RED}[mcp:oauth] Refused to open unsafe browser URL (only HTTPS is allowed).${ANSI_RESET}\n`,
+    );
+    return;
+  }
+  try {
+    if (process.platform === "win32") {
+      Bun.spawn(["rundll32", "url.dll,FileProtocolHandler", url], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+    } else if (process.platform === "darwin") {
+      Bun.spawn(["open", url], { stdout: "ignore", stderr: "ignore" });
+    } else {
+      Bun.spawn(["xdg-open", url], { stdout: "ignore", stderr: "ignore" });
+    }
+  } catch {
+    void 0;
+  }
+}
+
+function resolveApprovalDisplayName(req: ApprovalRequestView): string {
+  if (req.targetToolName && req.targetToolName.trim().length > 0) {
+    return req.targetToolName.trim();
+  }
+  if (req.toolName === MCP_CALL_TOOL_NAME && typeof req.args["tool"] === "string") {
+    const target = req.args["tool"].trim();
+    if (target.length > 0) return target;
+  }
+  return req.toolName;
+}
+
+function resolveApprovalMemoryKey(req: ApprovalRequestView): string {
+  const name = resolveApprovalDisplayName(req);
+  return req.targetDigest ? `${name}@${req.targetDigest}` : name;
+}
+
 function buildSessionHost(
   sessionName: string,
   env: EnvConfig,
   provider: ModelProvider,
+  mcpConfig: LoadedMcpConfig | null,
 ): { readonly host: SessionHost; readonly sessionDir: string } {
   const sessionDir = path.join(env.dataDir, "sessions", sessionName);
+  const permissionPolicy: PermissionPolicyConfig = {
+    mode: env.permissionMode,
+    deny: [],
+    ask: [],
+    allow: [],
+  };
+  const extraPlugins: HostPlugin[] = [];
+  if (mcpConfig && mcpConfig.servers.length > 0) {
+    extraPlugins.push(
+      createMcpPlugin({
+        servers: mcpConfig.servers,
+        initialRedactedSecrets: mcpConfig.redactedSecrets,
+        parentEnv: process.env,
+        tokenStore: new FileMcpTokenStore(env.mcpTokenPath),
+        oauthInteraction: {
+          showDeviceCode: (prompt) => {
+            const safeUri = isSafeBrowserLaunchUrl(
+              prompt.verificationUriComplete ?? prompt.verificationUri,
+            )
+              ? (prompt.verificationUriComplete ?? prompt.verificationUri)
+              : "(blocked unsafe verification URL)";
+            process.stdout.write(
+              `\n${ANSI_YELLOW}[mcp:oauth] Authorize "${prompt.serverId}" in your browser:\n` +
+                `  URL : ${safeUri}\n` +
+                `  Code: ${prompt.userCode}\n` +
+                `  Waiting up to ${Math.round(prompt.expiresInSec / 60)} min...${ANSI_RESET}\n`,
+            );
+          },
+          openAuthorizationUrl: (url, serverId) => {
+            if (!isSafeBrowserLaunchUrl(url)) {
+              process.stderr.write(
+                `${ANSI_RED}[mcp:oauth] Blocked unsafe authorization URL for "${serverId}".${ANSI_RESET}\n`,
+              );
+              return;
+            }
+            process.stdout.write(
+              `${ANSI_CYAN}[mcp:oauth] Opening browser for "${serverId}": ${url}${ANSI_RESET}\n`,
+            );
+            openSystemBrowser(url);
+          },
+        },
+        onError: (source, error) => {
+          const detail = error instanceof Error ? error.message : String(error);
+          process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
+        },
+      }),
+    );
+  }
   const host = createDefaultSessionHost({
     sessionId: sessionName,
     sessionDir,
@@ -252,14 +395,15 @@ function buildSessionHost(
         cacheControl: "ephemeral",
       },
     ],
-    permissionPolicy: {
-      mode: env.permissionMode,
-      deny: [],
-      ask: [],
-      allow: [],
-    },
+    permissionPolicy,
     pathPolicy: {
       protectedWritePaths: [path.join(env.dataDir, "sessions")],
+      extraDenyPaths: [
+        env.mcpConfigPath,
+        env.mcpTokenPath,
+        path.dirname(env.mcpTokenPath),
+        path.join(env.dataDir, "mcp-auth.json"),
+      ],
     },
     contextPressure: {
       contextWindow: env.contextWindow,
@@ -271,6 +415,7 @@ function buildSessionHost(
       maxConsecutiveDuplicates: 3,
       turnTimeoutMs: 120_000,
     },
+    plugins: extraPlugins,
     onError: (source, error) => {
       const detail = error instanceof Error ? error.message : String(error);
       process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
@@ -382,6 +527,11 @@ export function completeCliInput(
     if (cmd === "/mode" && !/\s/.test(rest)) {
       const lower = rest.toLowerCase();
       const hits = PERMISSION_MODES.filter((mode) => mode.startsWith(lower));
+      return [hits, rest];
+    }
+    if (cmd === "/mcp" && !/\s/.test(rest)) {
+      const lower = rest.toLowerCase();
+      const hits = MCP_SUBCOMMANDS.filter((sub) => sub.startsWith(lower));
       return [hits, rest];
     }
     if (cmd === "/new" && !/\s/.test(rest)) {
@@ -631,6 +781,10 @@ async function main(): Promise<void> {
   const cli = parseCliArgs(process.argv.slice(2));
   const env = readEnvConfig(cli);
   const provider = createModelProvider(env.providerConfig);
+  let mcpConfig: LoadedMcpConfig | null = null;
+  if (existsSync(env.mcpConfigPath)) {
+    mcpConfig = await loadMcpConfigFile(env.mcpConfigPath, process.env);
+  }
   let attached: AttachedSession | null = null;
   let recentFilesCache: readonly string[] = [];
   let approvalPromptActive = false;
@@ -765,6 +919,9 @@ async function main(): Promise<void> {
     if (settledApprovals.has(approvalId)) return;
     const isOutsidePathAsk = req.reasons.some((reason) => reason.includes("outside allowedRoots"));
     const targetPaths = isOutsidePathAsk ? extractRequestPaths(req.args) : [];
+    const approvalDisplayName = resolveApprovalDisplayName(req);
+    const approvalMemoryKey = resolveApprovalMemoryKey(req);
+    const canRememberTool = !req.forced && req.sessionMemoryAllowed;
 
     if (!req.forced) {
       if (isOutsidePathAsk && targetPaths.length > 0) {
@@ -775,7 +932,11 @@ async function main(): Promise<void> {
           subscription.resolveApproval?.(approvalId, { decision: "allow" });
           return;
         }
-      } else if (!isOutsidePathAsk && sessionAllowedTools.has(req.toolName)) {
+      } else if (
+        !isOutsidePathAsk &&
+        canRememberTool &&
+        sessionAllowedTools.has(approvalMemoryKey)
+      ) {
         subscription.resolveApproval?.(approvalId, { decision: "allow" });
         return;
       }
@@ -793,13 +954,14 @@ async function main(): Promise<void> {
           : null;
       const reasonLines = req.reasons.map((reason) => `  - ${reason}`).join("\n");
       process.stdout.write(
-        `\n${ANSI_YELLOW}[approval${req.forced ? ":forced" : ""}] Allow ${req.toolName}?\n${reasonLines}\n  tool=${req.toolName} args=${formatArgsPreview(req.argumentsJson)}${ANSI_RESET}\n`,
+        `\n${ANSI_YELLOW}[approval${req.forced ? ":forced" : ""}] Allow ${approvalDisplayName}?\n${reasonLines}\n  tool=${approvalDisplayName} args=${formatArgsPreview(req.argumentsJson)}${ANSI_RESET}\n`,
       );
-      const promptText = req.forced
-        ? "Allow? [y] once / [n] deny: "
-        : folderSuggestion
-          ? `Allow? [y] once / [d] allow "${folderSuggestion}" in session / [n] deny: `
-          : `Allow? [y] once / [s] allow "${req.toolName}" in session / [n] deny: `;
+      const promptText =
+        req.forced || (!folderSuggestion && !canRememberTool)
+          ? "Allow? [y] once / [n] deny: "
+          : folderSuggestion
+            ? `Allow? [y] once / [d] allow "${folderSuggestion}" in session / [n] deny: `
+            : `Allow? [y] once / [s] allow "${approvalDisplayName}" in session / [n] deny: `;
 
       const raw = await readNextLine(promptText, promptAbort.signal);
       if (settledApprovals.has(approvalId)) return;
@@ -820,8 +982,8 @@ async function main(): Promise<void> {
         subscription.resolveApproval?.(approvalId, { decision: "allow" });
         return;
       }
-      if (!req.forced && !folderSuggestion && (answer === "s" || answer === "session")) {
-        sessionAllowedTools.add(req.toolName);
+      if (canRememberTool && !folderSuggestion && (answer === "s" || answer === "session")) {
+        sessionAllowedTools.add(approvalMemoryKey);
         subscription.resolveApproval?.(approvalId, { decision: "allow" });
         return;
       }
@@ -885,6 +1047,7 @@ async function main(): Promise<void> {
       sessionName,
       modeOverride ? { ...env, permissionMode: modeOverride } : env,
       provider,
+      mcpConfig,
     );
     const host = built.host;
 
@@ -977,12 +1140,19 @@ async function main(): Promise<void> {
               );
             }
             break;
-          case "notification":
+          case "notification": {
             flushInlineStream();
+            const color =
+              event.notification.level === "action_required"
+                ? ANSI_YELLOW
+                : event.notification.level === "warning"
+                  ? ANSI_RED
+                  : ANSI_CYAN;
             process.stdout.write(
-              `${ANSI_CYAN}[${event.notification.source}] ${event.notification.title}: ${event.notification.body}${ANSI_RESET}\n`,
+              `${color}[${event.notification.source}] ${event.notification.title}: ${event.notification.body}${ANSI_RESET}\n`,
             );
             break;
+          }
           case "error":
             flushInlineStream();
             process.stderr.write(`${ANSI_RED}[error] ${event.message}${ANSI_RESET}\n`);
@@ -1117,7 +1287,7 @@ async function main(): Promise<void> {
         `model: ${initialState.modelId} (${env.providerConfig.protocol})`,
         `session: ${initialState.sessionId} #${initialState.activeSegment} (${attached.restoredCount > 1 ? `restored ${attached.restoredCount} events` : "new"})`,
         `file: ${path.join(attached.sessionDir, initialState.activeSegmentFile)}`,
-        `mode: ${initialState.permissionMode} | commands: /help /stats /mode /compact /stop /new /exit (or Ctrl+C / type to interrupt)`,
+        `mode: ${initialState.permissionMode} | commands: /help /stats /mode /compact /mcp /stop /new /exit (or Ctrl+C / type to interrupt)`,
         "",
       ].join("\n"),
     );

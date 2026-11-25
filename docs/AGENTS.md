@@ -2,12 +2,13 @@
 
 ## 目录
 - `docs/architecture/`：记录项目核心架构文档，按模块或核心机制拆分为独立 `.md` 文件。
+- `docs/plugins/`：与 `docs/architecture/` 同级，记录挂载于 `SessionHost` 的扩展插件架构文档（如 MCP 客户端等），遵循与 `docs/architecture/` 相同的文档规范并纳入 `bun run check:arch-docs` 校验。
 
 ## 文档规范
 
-### docs/architecture/*.md
+### docs/architecture/\*.md 与 docs/plugins/\*.md
 
-每篇 `docs/architecture/*.md` 必须包含以下结构：
+每篇核心架构文档与插件架构文档必须包含以下结构：
 
 1. **开头元数据（YAML Frontmatter）**：
    - `date`：文档日期，格式 `YYYY-MM-DD`。

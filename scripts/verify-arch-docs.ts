@@ -275,13 +275,13 @@ if (import.meta.main) {
     process.exit(1);
   }
 
-  const glob = new Glob("docs/architecture/**/*.md");
-  const files = [...glob.scanSync({ cwd: repoRoot })].filter(
-    (f) => path.basename(f).toLowerCase() !== "agents.md",
-  );
+  const patterns = ["docs/architecture/**/*.md", "docs/plugins/**/*.md"];
+  const files = patterns
+    .flatMap((pattern) => [...new Glob(pattern).scanSync({ cwd: repoRoot })])
+    .filter((f) => path.basename(f).toLowerCase() !== "agents.md");
 
   if (files.length === 0) {
-    console.log("[arch-docs] 通过: docs/architecture/ 暂无架构文档（0 篇）。");
+    console.log("[arch-docs] 通过: docs/architecture/ 与 docs/plugins/ 暂无架构文档（0 篇）。");
     process.exit(0);
   }
 

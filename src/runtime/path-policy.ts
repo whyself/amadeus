@@ -10,6 +10,7 @@ const SENSITIVE_BASENAMES = new Set([
   "id_dsa",
   "credentials",
   "credentials.json",
+  "mcp-auth.json",
   "login data",
   "cookies",
   "web data",
@@ -18,7 +19,7 @@ const SENSITIVE_BASENAMES = new Set([
 
 const SENSITIVE_EXTENSIONS = new Set([".pem", ".key", ".p12", ".pfx", ".kdbx"]);
 
-const SENSITIVE_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".kube"]);
+const SENSITIVE_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".kube", ".amadeus-secrets"]);
 
 function getSystemProtectedRoots(): readonly string[] {
   const roots = new Set([
@@ -110,12 +111,20 @@ function checkNormalizedSensitivePath(normalized: string): string | null {
   if (base === ".env" || base.startsWith(".env.")) {
     return `Access to environment secret file "${base}" is denied.`;
   }
+  if (base === "mcp-auth.json" || base.startsWith("mcp-auth.json.")) {
+    return `Access to MCP credential file "${base}" is denied.`;
+  }
   if (SENSITIVE_BASENAMES.has(base)) {
     return `Access to sensitive credential file "${base}" is denied.`;
   }
   const ext = path.extname(base);
   if (SENSITIVE_EXTENSIONS.has(ext)) {
     return `Access to key/certificate file "${base}" is denied.`;
+  }
+
+  const forward = lower.replaceAll("\\", "/");
+  if (forward.includes("/amadeus/secrets/") || forward.endsWith("/amadeus/secrets")) {
+    return "Access inside Amadeus secret storage directory is denied.";
   }
 
   const segments = lower.split(/[\\/]+/).filter(Boolean);

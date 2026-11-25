@@ -10,8 +10,22 @@ import type {
 
 export type ToolRiskLevel = "read_only" | "local_write" | "external_effect";
 
+export interface ResolvedPolicyTarget {
+  readonly toolName: string;
+  readonly argumentsJson: string;
+  readonly riskLevel: ToolRiskLevel;
+  readonly defaultDecision?: PermissionDecision;
+  readonly targetDigest?: string;
+  readonly binding?: Readonly<Record<string, unknown>>;
+}
+
+export type PolicyTargetResolution =
+  | { readonly kind: "target"; readonly target: ResolvedPolicyTarget }
+  | { readonly kind: "deny"; readonly reason: string };
+
 export interface ToolExecutionContext {
   readonly signal: AbortSignal;
+  readonly policyTarget?: ResolvedPolicyTarget;
 }
 
 export interface ToolRichOutput {
@@ -27,6 +41,9 @@ export interface ToolDefinition {
   readonly inputSchema: JsonSchemaObject;
   readonly riskLevel: ToolRiskLevel;
   readonly concurrencySafe: boolean;
+  readonly resolvePolicyTarget?: (
+    args: Readonly<Record<string, unknown>>,
+  ) => PolicyTargetResolution;
   execute(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<ToolReturnValue>;
 }
 
@@ -75,6 +92,9 @@ export interface ApprovalRequest {
   readonly tool: ToolDefinition;
   readonly reasons: readonly string[];
   readonly forced?: boolean;
+  readonly targetToolName?: string;
+  readonly targetDigest?: string;
+  readonly sessionMemoryAllowed?: boolean;
 }
 
 export interface TurnPermissionOverride {
@@ -108,6 +128,7 @@ export interface PreToolUseHookContext {
   readonly call: ToolCallIntent;
   readonly args: Readonly<Record<string, unknown>>;
   readonly tool: ToolDefinition;
+  readonly policyTarget?: ResolvedPolicyTarget;
   readonly signal: AbortSignal;
 }
 

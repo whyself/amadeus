@@ -156,10 +156,12 @@ export type {
   PermissionMode,
   PermissionPolicyConfig,
   PluginApi,
+  PolicyTargetResolution,
   PostToolUseHook,
   PostToolUseHookContext,
   PreToolUseHook,
   PreToolUseHookContext,
+  ResolvedPolicyTarget,
   ToolDefinition,
   ToolExecutionContext,
   ToolReturnValue,
@@ -295,3 +297,83 @@ export type {
   TurnTightenPolicy,
   UserAttachment,
 } from "./host/types.ts";
+
+export { loadMcpConfigFile, parseMcpConfigObject } from "./mcp/config.ts";
+export type { LoadedMcpConfig } from "./mcp/config.ts";
+export { McpClientManager } from "./mcp/manager.ts";
+export type { ExpectedMcpToolTarget } from "./mcp/manager.ts";
+export {
+  assertSafeHttpEndpoint,
+  formatMcpError,
+  isLoopbackHost,
+  isLoopbackIpLiteral,
+  mcpResourcePolicyName,
+  normalizeUrlOriginAndPath,
+  publicToolName,
+  scrubSubprocessEnv,
+  SecretRedactor,
+  validateServerId,
+  wrapUntrustedMcpContent,
+} from "./mcp/naming.ts";
+export {
+  buildAuthorizationServerMetadataCandidates,
+  createPkcePair,
+  discoverOAuthMetadata,
+  FileMcpTokenStore,
+  McpAuthRequiredError,
+  McpOAuthController,
+  MemoryMcpTokenStore,
+  parseResourceMetadataHeader,
+} from "./mcp/oauth.ts";
+export type {
+  AuthorizationServerMetadata,
+  DiscoveredOAuthMetadata,
+  McpOAuthControllerOptions,
+  ProtectedResourceMetadata,
+} from "./mcp/oauth.ts";
+export {
+  createMcpPlugin,
+  createMcpPluginWithHandle,
+  MCP_CALL_TOOL_NAME,
+  MCP_LIST_RESOURCES_NAME,
+  MCP_READ_RESOURCE_NAME,
+  MCP_TOOL_SEARCH_NAME,
+} from "./mcp/plugin.ts";
+export type { McpPluginHandle } from "./mcp/plugin.ts";
+export {
+  adaptCallToolResult,
+  DEFAULT_MAX_RAW_MCP_OUTPUT_CHARS,
+} from "./mcp/result-adapter.ts";
+export type { AdaptCallToolResultOptions } from "./mcp/result-adapter.ts";
+export type {
+  IndexedMcpTool,
+  McpConfigFile,
+  McpDeviceCodePrompt,
+  McpHttpAuthBearer,
+  McpHttpAuthConfig,
+  McpHttpAuthNone,
+  McpHttpAuthOAuth,
+  McpManagerOptions,
+  McpOAuthFlow,
+  McpOAuthInteraction,
+  McpPluginOptions,
+  McpPromptSummary,
+  McpReconnectConfig,
+  McpResourceSummary,
+  McpServerBaseConfig,
+  McpServerConfig,
+  McpServerDefaultPolicy,
+  McpServerStatus,
+  McpServerStatusEvent,
+  McpServerView,
+  McpStdioServerConfig,
+  McpStreamableHttpServerConfig,
+  McpTokenStore,
+  McpToolAnnotations,
+  McpTransportFactory,
+  StoredOAuthBinding,
+  StoredOAuthClientRegistration,
+  StoredOAuthTokens,
+  StoredServerAuthRecord,
+} from "./mcp/types.ts";
+
