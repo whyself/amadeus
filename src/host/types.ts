@@ -1,0 +1,336 @@
+import type { ContextPressureConfig, PressureReliefResult } from "../context/compaction.ts";
+import type { ToolTruncationConfig } from "../context/truncation.ts";
+import type {
+  AgentLoopEvent,
+  ImageInput,
+  LoopGuardConfig,
+  ModelProvider,
+  SystemBlock,
+  ToolSchema,
+} from "../core/types.ts";
+import type {
+  ApprovalResponse,
+  AskRule,
+  DenyRule,
+  PathPolicyConfig,
+  PermissionMode,
+  PermissionPolicyConfig,
+  PluginApi,
+  ToolRiskLevel,
+} from "../runtime/types.ts";
+import type { SessionEvent, SessionMetrics } from "../session/types.ts";
+
+export type HostLifecycleStatus =
+  | "created"
+  | "starting"
+  | "ready"
+  | "running"
+  | "awaiting_approval"
+  | "compacting"
+  | "stopping"
+  | "recovery_required"
+  | "disposed";
+
+export type PrefixRefreshUrgency = "next_turn" | "on_boundary";
+
+export type SendDeliveryMode = "queue" | "interrupt";
+
+export type TurnOutcome = "completed" | "aborted" | "cancelled" | "failed";
+
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue =
+  | JsonPrimitive
+  | readonly JsonValue[]
+  | { readonly [key: string]: JsonValue };
+export type JsonObject = { readonly [key: string]: JsonValue };
+
+export type UserAttachment =
+  | { readonly kind: "file"; readonly path: string }
+  | { readonly kind: "image_path"; readonly path: string }
+  | { readonly kind: "image_data"; readonly image: ImageInput };
+
+export interface TurnTightenPolicy {
+  readonly deny?: readonly DenyRule[];
+  readonly ask?: readonly AskRule[];
+}
+
+export interface SendMessageInput {
+  readonly text: string;
+  readonly attachments?: readonly UserAttachment[];
+  readonly channel?: string;
+  readonly correlationMeta?: JsonObject;
+  readonly turnPolicy?: TurnTightenPolicy;
+  readonly deliveryMode?: SendDeliveryMode;
+}
+
+export interface SendMessageReceipt {
+  readonly turnId: string;
+  readonly queued: boolean;
+  readonly interruptedTurnId?: string;
+}
+
+export interface RecentFileCandidate {
+  readonly path: string;
+  readonly source: "tool" | "attachment";
+  readonly lastSeenSeq: number;
+}
+
+export interface ApprovalRequestView {
+  readonly callId: string;
+  readonly toolName: string;
+  readonly argumentsJson: string;
+  readonly args: Readonly<Record<string, unknown>>;
+  readonly riskLevel: ToolRiskLevel;
+  readonly concurrencySafe: boolean;
+  readonly reasons: readonly string[];
+  readonly forced: boolean;
+}
+
+export interface PendingApprovalView {
+  readonly approvalId: string;
+  readonly turnId: string;
+  readonly channel: string;
+  readonly request: ApprovalRequestView;
+  readonly createdAt: string;
+}
+
+export interface HostNotification {
+  readonly level: "info" | "warning" | "action_required";
+  readonly title: string;
+  readonly body: string;
+  readonly source: string;
+  readonly metadata?: JsonObject;
+}
+
+export type SlashCommandMode = "control" | "inline_expand";
+
+export interface CommandMeta {
+  readonly name: string;
+  readonly description: string;
+  readonly usage?: string;
+  readonly mode: SlashCommandMode;
+  readonly source: string;
+  readonly requiresTrustedChannel?: boolean;
+}
+
+export interface CommandResult {
+  readonly ok: boolean;
+  readonly output: string;
+}
+
+export interface RunCommandOptions {
+  readonly channel?: string;
+  readonly requestId?: string;
+}
+
+export interface ExpandCommandContext {
+  readonly signal: AbortSignal;
+  readonly channel: string;
+  readonly trustedChannel: boolean;
+  readonly getState: () => HostState;
+  readonly getMetrics: () => Promise<SessionMetrics>;
+  readonly listCommands: () => readonly CommandMeta[];
+}
+
+export interface ControlCommandContext extends ExpandCommandContext {
+  readonly setPermissionMode: (mode: PermissionMode) => void;
+  readonly compact: () => Promise<PressureReliefResult>;
+}
+
+export interface ControlCommandOutcome {
+  readonly kind: "reply";
+  readonly ok: boolean;
+  readonly output: string;
+}
+
+export interface ExpandCommandOutcome {
+  readonly kind: "expand";
+  readonly expandedText: string;
+  readonly attachments?: readonly UserAttachment[];
+}
+
+export type SlashCommandDefinition =
+  | {
+      readonly name: string;
+      readonly description: string;
+      readonly usage?: string;
+      readonly mode: "control";
+      readonly requiresTrustedChannel?: boolean;
+      readonly execute: (
+        args: string,
+        ctx: ControlCommandContext,
+      ) => Promise<ControlCommandOutcome> | ControlCommandOutcome;
+    }
+  | {
+      readonly name: string;
+      readonly description: string;
+      readonly usage?: string;
+      readonly mode: "inline_expand";
+      readonly requiresTrustedChannel?: boolean;
+      readonly execute: (
+        args: string,
+        ctx: ExpandCommandContext,
+      ) => Promise<ExpandCommandOutcome> | ExpandCommandOutcome;
+    };
+
+export type PrefixProvider = (
+  signal: AbortSignal,
+) => Promise<readonly SystemBlock[]> | readonly SystemBlock[];
+
+export interface HostState {
+  readonly sessionId: string;
+  readonly activeSegment: number;
+  readonly activeSegmentFile: string;
+  readonly status: HostLifecycleStatus;
+  readonly permissionMode: PermissionMode;
+  readonly prefixHash: string | null;
+  readonly pendingPrefixRefresh: PrefixRefreshUrgency | null;
+  readonly queuedTurns: number;
+  readonly modelId: string;
+  readonly pendingApprovals: readonly PendingApprovalView[];
+  readonly tools: readonly ToolSchema[];
+  readonly commands: readonly CommandMeta[];
+}
+
+export type EffectivePressureReliefResult = Exclude<
+  PressureReliefResult,
+  { readonly action: "none" } | { readonly action: "skipped" }
+>;
+
+export type HostEvent =
+  | {
+      readonly type: "state_changed";
+      readonly prev: HostLifecycleStatus;
+      readonly next: HostLifecycleStatus;
+    }
+  | {
+      readonly type: "turn_started";
+      readonly turnId: string;
+      readonly channel: string;
+      readonly correlationMeta?: JsonObject;
+    }
+  | {
+      readonly type: "turn_finished";
+      readonly turnId: string;
+      readonly channel: string;
+      readonly outcome: TurnOutcome;
+      readonly error?: string;
+      readonly correlationMeta?: JsonObject;
+    }
+  | {
+      readonly type: "loop_event";
+      readonly turnId: string;
+      readonly channel: string;
+      readonly event: AgentLoopEvent;
+    }
+  | {
+      readonly type: "approval_requested";
+      readonly approvalId: string;
+      readonly turnId: string;
+      readonly channel: string;
+      readonly request: ApprovalRequestView;
+    }
+  | {
+      readonly type: "approval_resolved";
+      readonly approvalId: string;
+      readonly turnId: string;
+      readonly channel: string;
+      readonly decision: "allow" | "deny";
+      readonly reason?: string;
+      readonly approverId?: string;
+    }
+  | {
+      readonly type: "context_relieved";
+      readonly result: EffectivePressureReliefResult;
+    }
+  | { readonly type: "prefix_refreshed"; readonly prefixHash: string }
+  | {
+      readonly type: "command_result";
+      readonly command: string;
+      readonly channel: string;
+      readonly requestId?: string;
+      readonly result: CommandResult;
+    }
+  | { readonly type: "notification"; readonly notification: HostNotification }
+  | {
+      readonly type: "error";
+      readonly turnId?: string;
+      readonly channel?: string;
+      readonly message: string;
+      readonly code?: string;
+    };
+
+export type SubscribeOptions =
+  | { readonly canApprove?: false }
+  | { readonly canApprove: true; readonly approverId: string };
+
+export interface HostSubscription {
+  readonly unsubscribe: () => void;
+  readonly resolveApproval?: (approvalId: string, response: ApprovalResponse) => boolean;
+}
+
+export interface HostExtensionApi extends PluginApi {
+  readonly startSignal: AbortSignal;
+  registerCommand(command: SlashCommandDefinition): void;
+  invalidatePrefix(urgency: PrefixRefreshUrgency): void;
+  notify(notification: Omit<HostNotification, "source">): void;
+  readEvents(): Promise<readonly SessionEvent[]>;
+  onHostEvent(listener: (event: HostEvent) => Promise<void> | void): void;
+}
+
+export interface HostPlugin {
+  readonly name: string;
+  setup(api: HostExtensionApi): void | Promise<void>;
+}
+
+export type HostErrorHandler = (source: string, error: unknown) => void;
+
+export interface SessionHostConfig {
+  readonly sessionId: string;
+  readonly sessionDir: string;
+  readonly workspaceDir: string;
+  readonly provider: ModelProvider;
+  readonly prefixProvider: PrefixProvider;
+  readonly permissionPolicy: PermissionPolicyConfig;
+  readonly pathPolicy?: PathPolicyConfig;
+  readonly trustedChannels?: readonly string[];
+  readonly contextPressure: ContextPressureConfig;
+  readonly loopGuard: LoopGuardConfig;
+  readonly truncation?: Omit<ToolTruncationConfig, "offloadDir" | "onOffloaded">;
+  readonly plugins?: readonly HostPlugin[];
+  readonly maxInlineAttachmentBytes?: number;
+  readonly maxInlineAttachmentTokens?: number;
+  readonly maxImageBytes?: number;
+  readonly onError?: HostErrorHandler;
+  readonly now?: () => Date;
+}
+
+export interface SessionHost {
+  start(): Promise<void>;
+  stop(): Promise<void>;
+
+  sendMessage(input: SendMessageInput): Promise<SendMessageReceipt>;
+  abort(): void;
+  compact(): Promise<PressureReliefResult>;
+
+  listCommands(): readonly CommandMeta[];
+  runCommand(
+    rawName: string,
+    rawArgs?: string,
+    options?: RunCommandOptions,
+  ): Promise<CommandResult>;
+
+  listRecentFiles(
+    query?: string,
+    limit?: number,
+    channel?: string,
+  ): Promise<readonly RecentFileCandidate[]>;
+
+  getState(): HostState;
+  getHistory(): Promise<readonly SessionEvent[]>;
+  getFullHistory(): Promise<readonly SessionEvent[]>;
+  getMetrics(): Promise<SessionMetrics>;
+  setPermissionMode(mode: PermissionMode, channel?: string): void;
+
+  subscribe(listener: (event: HostEvent) => void, options?: SubscribeOptions): HostSubscription;
+}

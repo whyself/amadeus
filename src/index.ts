@@ -215,3 +215,69 @@ export {
   DEFAULT_TAIL_TOKENS,
 } from "./context/truncation.ts";
 export type { ToolTruncationConfig } from "./context/truncation.ts";
+
+export {
+  createPlatformAttachmentOpener,
+  DEFAULT_MAX_INLINE_ATTACHMENT_BYTES,
+  DEFAULT_MAX_INLINE_ATTACHMENT_TOKENS,
+  extractRecentFiles,
+  normalizeAttachments,
+} from "./host/attachments.ts";
+export type {
+  AttachmentFileOpener,
+  NormalizeAttachmentsOptions,
+  NormalizedAttachmentsResult,
+  OpenAttachmentOptions,
+  OpenedAttachmentHandle,
+  PlatformAttachmentOpenerOptions,
+} from "./host/attachments.ts";
+export {
+  CommandRegistry,
+  createBuiltinHostCommands,
+  expandInlineCommands,
+  parseLeadingCommand,
+} from "./host/commands.ts";
+export type { InlineExpansionResult, ParsedLeadingCommand } from "./host/commands.ts";
+export {
+  createDefaultSessionHost,
+  createSessionHost,
+  DefaultSessionHost,
+} from "./host/session-host.ts";
+export type { DefaultSessionHostConfig } from "./host/session-host.ts";
+export type {
+  ApprovalRequestView,
+  CommandMeta,
+  CommandResult,
+  ControlCommandContext,
+  ControlCommandOutcome,
+  EffectivePressureReliefResult,
+  ExpandCommandContext,
+  ExpandCommandOutcome,
+  HostErrorHandler,
+  HostEvent,
+  HostExtensionApi,
+  HostLifecycleStatus,
+  HostNotification,
+  HostPlugin,
+  HostState,
+  HostSubscription,
+  JsonObject,
+  JsonPrimitive,
+  JsonValue,
+  PendingApprovalView,
+  PrefixProvider,
+  PrefixRefreshUrgency,
+  RecentFileCandidate,
+  RunCommandOptions,
+  SendDeliveryMode,
+  SendMessageInput,
+  SendMessageReceipt,
+  SessionHost,
+  SessionHostConfig,
+  SlashCommandDefinition,
+  SlashCommandMode,
+  SubscribeOptions,
+  TurnOutcome,
+  TurnTightenPolicy,
+  UserAttachment,
+} from "./host/types.ts";
