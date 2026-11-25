@@ -377,3 +377,96 @@ export type {
   StoredServerAuthRecord,
 } from "./mcp/types.ts";
 
+export {
+  buildPersistentLaunchArgs,
+  DEFAULT_BROWSER_LAUNCH_TIMEOUT_MS,
+  detectBrowserExecutablePath,
+} from "./browser/chrome-launcher.ts";
+export {
+  annotateAriaSnapshot,
+  DEFAULT_AUTH_WAIT_TIMEOUT_MS,
+  DEFAULT_BROWSER_ACTION_TIMEOUT_MS,
+  DEFAULT_BROWSER_MAX_SNAPSHOT_CHARS,
+  DEFAULT_EXTRACT_CHUNK_LIMIT,
+  MAX_EXTRACT_CHUNK_LIMIT,
+  MAX_EXTRACT_ITEM_CHARS,
+  MAX_EXTRACT_SCAN_NODES,
+  MAX_EXTRACT_TABLE_CELLS_PER_ROW,
+  MAX_EXTRACT_TOTAL_CHARS,
+  PlaywrightCdpBackend,
+} from "./browser/playwright-cdp-backend.ts";
+export type {
+  AnnotatedAriaSnapshot,
+  AriaRefTarget,
+  InteractiveAriaRole,
+} from "./browser/playwright-cdp-backend.ts";
+export {
+  BROWSER_CLICK_TOOL_NAME,
+  BROWSER_EXTRACT_TOOL_NAME,
+  BROWSER_FILL_TOOL_NAME,
+  BROWSER_NAVIGATE_TOOL_NAME,
+  BROWSER_PRESS_KEY_TOOL_NAME,
+  BROWSER_REQUEST_AUTH_TOOL_NAME,
+  BROWSER_SCREENSHOT_TOOL_NAME,
+  BROWSER_SNAPSHOT_TOOL_NAME,
+  BROWSER_TABS_TOOL_NAME,
+  createBrowserPlugin,
+  createBrowserPluginWithHandle,
+} from "./browser/plugin.ts";
+export {
+  DEFAULT_BROWSER_MAX_REGEX_LENGTH,
+  detectAuthSuspectedExpired,
+  evaluateBrowserClickPolicy,
+  evaluateBrowserUrlPolicy,
+  evaluateBrowserWriteTargetUrl,
+  extractUrlOrigin,
+  matchesDomainRule,
+  sanitizeTerminalAndMetaText,
+  sanitizeUrlForDisplay,
+  validateSafeRegexPattern,
+  wrapUntrustedBrowserOutput,
+} from "./browser/policy.ts";
+export {
+  DEFAULT_TAB_GROUP_COLOR,
+  DEFAULT_TAB_GROUP_TITLE,
+  resolveBuiltinExtensionDir,
+  TabGroupBridge,
+} from "./browser/tab-group-bridge.ts";
+export type {
+  CdpBrowserLike,
+  CdpSessionLike,
+  TabGroupBridgeState,
+} from "./browser/tab-group-bridge.ts";
+export type {
+  BrowserBackend,
+  BrowserClickIntent,
+  BrowserClickParams,
+  BrowserClickResult,
+  BrowserExtractedItem,
+  BrowserExtractMode,
+  BrowserFillParams,
+  BrowserFillResult,
+  BrowserLaunchMode,
+  BrowserNavigateParams,
+  BrowserNavigateResult,
+  BrowserNavigationAction,
+  BrowserPluginHandle,
+  BrowserPluginOptions,
+  BrowserPolicyConfig,
+  BrowserPressKeyParams,
+  BrowserPressKeyResult,
+  BrowserRequestAuthParams,
+  BrowserRequestAuthResult,
+  BrowserScreenshotParams,
+  BrowserScreenshotResult,
+  BrowserSnapshotResult,
+  BrowserStatusView,
+  BrowserTabGroupColor,
+  BrowserTabGroupConfig,
+  BrowserTabGroupStatus,
+  BrowserTabSummary,
+  BrowserWaitUntil,
+  ChromeCdpConfig,
+  DomExtractFilter,
+  FilteredExtractResult,
+} from "./browser/types.ts";

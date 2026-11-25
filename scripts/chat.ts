@@ -4,6 +4,7 @@ import path from "node:path";
 import process from "node:process";
 import { createInterface } from "node:readline/promises";
 import {
+  createBrowserPlugin,
   createDefaultSessionHost,
   createMcpPlugin,
   createModelProvider,
@@ -13,10 +14,12 @@ import {
   MCP_CALL_TOOL_NAME,
   parseLeadingCommand,
   ProviderError,
+  sanitizeTerminalAndMetaText,
   totalInputTokens,
 } from "../src/index.ts";
 import type {
   ApprovalRequestView,
+  BrowserTabGroupColor,
   HostEvent,
   HostPlugin,
   HostSubscription,
@@ -43,6 +46,25 @@ const MCP_SUBCOMMANDS: readonly string[] = [
   "disable",
   "tools",
 ];
+const BROWSER_SUBCOMMANDS: readonly string[] = [
+  "status",
+  "open",
+  "headed",
+  "headless",
+  "tabs",
+  "close",
+];
+const BROWSER_GROUP_COLORS = new Set<BrowserTabGroupColor>([
+  "grey",
+  "blue",
+  "red",
+  "yellow",
+  "green",
+  "pink",
+  "purple",
+  "cyan",
+  "orange",
+]);
 const AT_TRAILING_PUNCT_RE = /[.,;:!?)\]}>]+$/;
 const AT_STOP_CHAR_RE = /[\s，。；：！？（）【】《》、]/;
 const AT_PRECEDING_WORD_RE = /[a-zA-Z0-9._+-]/;
@@ -57,13 +79,23 @@ const ANSI_RED = "\x1b[31m";
 const CORE_SYSTEM_PROMPT = [
   "You are Amadeus, a Windows-native personal assistant.",
   "Reply in concise Simplified Chinese unless the user asks for another language.",
-  "Always trust the currently declared tool definitions over older conversation turns, and call available tools directly for local files, current time, or MCP services.",
+  "Always trust the currently declared tool definitions over older conversation turns, and call available tools directly for local files, current time, MCP services, or web browsing.",
 ].join("\n");
 
 interface CliArgs {
   readonly sessionName: string;
   readonly permissionMode?: PermissionMode;
   readonly mcpConfigPath?: string;
+}
+
+interface BrowserEnvConfig {
+  readonly enabled: boolean;
+  readonly executablePath?: string;
+  readonly profileDir: string;
+  readonly defaultMode: "headless" | "headed";
+  readonly groupColor: BrowserTabGroupColor;
+  readonly allowedDomains?: readonly string[];
+  readonly allowPrivateNetwork: boolean;
 }
 
 interface EnvConfig {
@@ -75,6 +107,7 @@ interface EnvConfig {
   readonly dataDir: string;
   readonly mcpConfigPath: string;
   readonly mcpTokenPath: string;
+  readonly browser: BrowserEnvConfig;
 }
 
 function resolveDefaultMcpTokenPath(): string {
@@ -153,6 +186,23 @@ function parsePermissionMode(raw: string | undefined): PermissionMode {
   throw new Error(`Invalid AMADEUS_PERMISSION_MODE "${value}": expected default | full_access.`);
 }
 
+function parseBrowserGroupColor(raw: string | undefined): BrowserTabGroupColor {
+  const value = raw?.trim().toLowerCase() || "purple";
+  if (BROWSER_GROUP_COLORS.has(value as BrowserTabGroupColor)) {
+    return value as BrowserTabGroupColor;
+  }
+  throw new Error(`Invalid AMADEUS_BROWSER_GROUP_COLOR "${value}".`);
+}
+
+function parseCsvEnv(raw: string | undefined): readonly string[] | undefined {
+  if (!raw || raw.trim().length === 0) return undefined;
+  const items = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  return items.length > 0 ? items : undefined;
+}
+
 function readEnvConfig(cli: CliArgs): EnvConfig {
   const protocol = parseProtocol(process.env["AMADEUS_PROTOCOL"]);
   const baseUrl = process.env["AMADEUS_BASE_URL"]?.trim() ?? "";
@@ -210,6 +260,16 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
       break;
   }
 
+  const browserEnabled = parseBooleanEnv("AMADEUS_BROWSER_ENABLED", true);
+  const browserExecutable = process.env["AMADEUS_BROWSER_EXECUTABLE"]?.trim();
+  const browserProfileDir =
+    process.env["AMADEUS_BROWSER_PROFILE_DIR"]?.trim() ||
+    path.join(os.homedir(), ".amadeus", "browser-profile");
+  const browserHeadless = parseBooleanEnv("AMADEUS_BROWSER_HEADLESS", true);
+  const browserGroupColor = parseBrowserGroupColor(process.env["AMADEUS_BROWSER_GROUP_COLOR"]);
+  const browserAllowedDomains = parseCsvEnv(process.env["AMADEUS_BROWSER_ALLOWED_DOMAINS"]);
+  const browserAllowPrivate = parseBooleanEnv("AMADEUS_BROWSER_ALLOW_PRIVATE_NETWORK", false);
+
   return {
     providerConfig,
     permissionMode,
@@ -219,6 +279,15 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     dataDir,
     mcpConfigPath,
     mcpTokenPath,
+    browser: {
+      enabled: browserEnabled,
+      ...(browserExecutable ? { executablePath: browserExecutable } : {}),
+      profileDir: browserProfileDir,
+      defaultMode: browserHeadless ? "headless" : "headed",
+      groupColor: browserGroupColor,
+      ...(browserAllowedDomains ? { allowedDomains: browserAllowedDomains } : {}),
+      allowPrivateNetwork: browserAllowPrivate,
+    },
   };
 }
 
@@ -369,6 +438,30 @@ function buildSessionHost(
             );
             openSystemBrowser(url);
           },
+        },
+        onError: (source, error) => {
+          const detail = error instanceof Error ? error.message : String(error);
+          process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
+        },
+      }),
+    );
+  }
+  if (env.browser.enabled) {
+    extraPlugins.push(
+      createBrowserPlugin({
+        cdp: {
+          ...(env.browser.executablePath ? { executablePath: env.browser.executablePath } : {}),
+          profileDir: env.browser.profileDir,
+          defaultMode: env.browser.defaultMode,
+          tabGroup: {
+            enabled: true,
+            title: "Amadeus",
+            color: env.browser.groupColor,
+          },
+        },
+        policy: {
+          ...(env.browser.allowedDomains ? { allowedDomains: env.browser.allowedDomains } : {}),
+          allowPrivateNetwork: env.browser.allowPrivateNetwork,
         },
         onError: (source, error) => {
           const detail = error instanceof Error ? error.message : String(error);
@@ -532,6 +625,11 @@ export function completeCliInput(
     if (cmd === "/mcp" && !/\s/.test(rest)) {
       const lower = rest.toLowerCase();
       const hits = MCP_SUBCOMMANDS.filter((sub) => sub.startsWith(lower));
+      return [hits, rest];
+    }
+    if (cmd === "/browser" && !/\s/.test(rest)) {
+      const lower = rest.toLowerCase();
+      const hits = BROWSER_SUBCOMMANDS.filter((sub) => sub.startsWith(lower));
       return [hits, rest];
     }
     if (cmd === "/new" && !/\s/.test(rest)) {
@@ -1148,8 +1246,10 @@ async function main(): Promise<void> {
                 : event.notification.level === "warning"
                   ? ANSI_RED
                   : ANSI_CYAN;
+            const safeTitle = sanitizeTerminalAndMetaText(event.notification.title, 120);
+            const safeBody = sanitizeTerminalAndMetaText(event.notification.body, 320);
             process.stdout.write(
-              `${color}[${event.notification.source}] ${event.notification.title}: ${event.notification.body}${ANSI_RESET}\n`,
+              `${color}[${event.notification.source}] ${safeTitle}: ${safeBody}${ANSI_RESET}\n`,
             );
             break;
           }
