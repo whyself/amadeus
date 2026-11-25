@@ -7,7 +7,7 @@ import type {
   ToolSchema,
 } from "../core/types.ts";
 import { projectToLlmMessages } from "../session/projector.ts";
-import type { JsonlSessionStore } from "../session/store.ts";
+import type { SegmentedSessionStore } from "../session/store.ts";
 import type { SessionEvent } from "../session/types.ts";
 import { estimateEventTokens, estimateMessageTokens, estimateTokens } from "./tokens.ts";
 
@@ -101,13 +101,19 @@ export function computePressureBudgets(config: ContextPressureConfig): ResolvedP
   const protectedTools = config.protectedTools ?? DEFAULT_PROTECTED_TOOLS;
 
   if (!Number.isInteger(config.contextWindow) || config.contextWindow <= 0) {
-    throw new Error(`Invalid ContextPressureConfig: contextWindow (${config.contextWindow}) must be a positive integer.`);
+    throw new Error(
+      `Invalid ContextPressureConfig: contextWindow (${config.contextWindow}) must be a positive integer.`,
+    );
   }
   if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 0) {
-    throw new Error(`Invalid ContextPressureConfig: maxOutputTokens (${maxOutputTokens}) must be a non-negative integer.`);
+    throw new Error(
+      `Invalid ContextPressureConfig: maxOutputTokens (${maxOutputTokens}) must be a non-negative integer.`,
+    );
   }
   if (!Number.isInteger(outputReserveBuffer) || outputReserveBuffer < 0) {
-    throw new Error(`Invalid ContextPressureConfig: outputReserveBuffer (${outputReserveBuffer}) must be a non-negative integer.`);
+    throw new Error(
+      `Invalid ContextPressureConfig: outputReserveBuffer (${outputReserveBuffer}) must be a non-negative integer.`,
+    );
   }
   if (!(reliefRatio > 0 && reliefRatio < triggerRatio && triggerRatio <= 1)) {
     throw new Error(
@@ -155,26 +161,18 @@ export function computePressureBudgets(config: ContextPressureConfig): ResolvedP
   };
 }
 
-function activeEventsAfterCompaction(events: readonly SessionEvent[]): readonly SessionEvent[] {
-  let coveredUpToSeq = 0;
-  for (let i = events.length - 1; i >= 0; i--) {
-    const ev = events[i];
-    if (ev && ev.type === "compaction_checkpoint") {
-      coveredUpToSeq = ev.coveredUpToSeq;
-      break;
-    }
-  }
-  return events.filter((ev) => ev.seq > coveredUpToSeq);
-}
+type ToolClearedCheckpointEvent = Extract<SessionEvent, { type: "tool_cleared_checkpoint" }>;
 
-function lastToolClearedSeq(events: readonly SessionEvent[]): number {
+function findLastToolClearedCheckpoint(
+  events: readonly SessionEvent[],
+): ToolClearedCheckpointEvent | null {
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
     if (ev && ev.type === "tool_cleared_checkpoint") {
-      return ev.clearedUpToSeq;
+      return ev;
     }
   }
-  return 0;
+  return null;
 }
 
 export interface ToolClearingPlan {
@@ -191,13 +189,12 @@ export function planToolClearing(
   config: ContextPressureConfig,
 ): ToolClearingPlan {
   const budgets = computePressureBudgets(config);
-  const active = activeEventsAfterCompaction(events);
-  const alreadyClearedSeq = lastToolClearedSeq(events);
+  const alreadyClearedSeq = findLastToolClearedCheckpoint(events)?.clearedUpToSeq ?? 0;
   const protectedSet = new Set(budgets.protectedTools);
 
   const userIndices: number[] = [];
-  for (let i = 0; i < active.length; i++) {
-    if (active[i]?.type === "user_message") userIndices.push(i);
+  for (let i = 0; i < events.length; i++) {
+    if (events[i]?.type === "user_message") userIndices.push(i);
   }
 
   if (userIndices.length <= budgets.keepRecentTurns) {
@@ -211,7 +208,7 @@ export function planToolClearing(
   }
 
   const protectFromIndex = userIndices[userIndices.length - budgets.keepRecentTurns] ?? 0;
-  const candidateSlice = active.slice(0, protectFromIndex);
+  const candidateSlice = events.slice(0, protectFromIndex);
   const lastCandidate = candidateSlice[candidateSlice.length - 1];
   if (!lastCandidate) {
     return {
@@ -258,22 +255,9 @@ export function planToolClearing(
 
 export interface CompactionSplit {
   readonly middleEvents: readonly SessionEvent[];
+  readonly retainedEvents: readonly SessionEvent[];
   readonly coveredUpToSeq: number;
   readonly middleTokens: number;
-}
-
-type ToolClearedCheckpointEvent = Extract<SessionEvent, { type: "tool_cleared_checkpoint" }>;
-
-function findLastToolClearedCheckpoint(
-  events: readonly SessionEvent[],
-): ToolClearedCheckpointEvent | null {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const ev = events[i];
-    if (ev && ev.type === "tool_cleared_checkpoint") {
-      return ev;
-    }
-  }
-  return null;
 }
 
 function estimateActiveEventTokens(
@@ -299,13 +283,12 @@ export function selectCompactionSplit(
   config: ContextPressureConfig,
 ): CompactionSplit | null {
   const budgets = computePressureBudgets(config);
-  const active = activeEventsAfterCompaction(events);
   const toolCleared = findLastToolClearedCheckpoint(events);
   const clearedProtected = new Set(toolCleared?.protectedTools ?? []);
 
   const userIndices: number[] = [];
-  for (let i = 0; i < active.length; i++) {
-    if (active[i]?.type === "user_message") userIndices.push(i);
+  for (let i = 0; i < events.length; i++) {
+    if (events[i]?.type === "user_message") userIndices.push(i);
   }
 
   if (userIndices.length <= budgets.keepRecentTurns) {
@@ -315,8 +298,8 @@ export function selectCompactionSplit(
   let tailTokens = 0;
   let splitIndex = userIndices[userIndices.length - budgets.keepRecentTurns] ?? 0;
 
-  for (let i = active.length - 1; i >= 0; i--) {
-    const ev = active[i];
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
     if (!ev) continue;
     tailTokens += estimateActiveEventTokens(ev, toolCleared, clearedProtected);
     if (ev.type === "user_message") {
@@ -330,7 +313,7 @@ export function selectCompactionSplit(
 
   if (splitIndex <= 0) return null;
 
-  const middleEvents = active.slice(0, splitIndex);
+  const middleEvents = events.slice(0, splitIndex);
   const lastMiddle = middleEvents[middleEvents.length - 1];
   if (!lastMiddle) return null;
 
@@ -340,8 +323,18 @@ export function selectCompactionSplit(
   );
   if (middleTokens <= 0) return null;
 
+  const retainedEvents = events
+    .slice(splitIndex)
+    .filter(
+      (ev) =>
+        ev.type === "user_message" ||
+        ev.type === "assistant_message" ||
+        ev.type === "tool_result",
+    );
+
   return {
     middleEvents,
+    retainedEvents,
     coveredUpToSeq: lastMiddle.seq,
     middleTokens,
   };
@@ -389,7 +382,8 @@ function validateSummarySections(body: string): void {
 
   for (let i = 0; i < headingPositions.length; i++) {
     const start = (headingPositions[i] ?? 0) + 1;
-    const end = i + 1 < headingPositions.length ? (headingPositions[i + 1] ?? lines.length) : lines.length;
+    const end =
+      i + 1 < headingPositions.length ? (headingPositions[i + 1] ?? lines.length) : lines.length;
     const hasContent = lines.slice(start, end).some((line) => line.trim().length > 0);
     if (!hasContent) {
       throw new Error(
@@ -471,6 +465,13 @@ export async function runCompactionSummary(
   };
 }
 
+export class CompactionWriteError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "CompactionWriteError";
+  }
+}
+
 export type PressureReliefResult =
   | { readonly action: "none" }
   | {
@@ -483,42 +484,61 @@ export type PressureReliefResult =
       readonly coveredUpToSeq: number;
       readonly summaryTokens: number;
       readonly usage: LlmUsage;
+      readonly previousSegment: number;
+      readonly nextSegment: number;
+      readonly nextFile: string;
     }
   | { readonly action: "skipped"; readonly reason: string };
 
 export interface RelieveContextPressureParams {
-  readonly store: JsonlSessionStore;
+  readonly store: SegmentedSessionStore;
   readonly provider: ModelProvider;
   readonly system: readonly SystemBlock[];
   readonly tools: readonly ToolSchema[];
   readonly lastActualInputTokens: number;
   readonly config: ContextPressureConfig;
   readonly signal: AbortSignal;
+  readonly mode?: "auto" | "manual";
 }
 
 export async function relieveContextPressure(
   params: RelieveContextPressureParams,
 ): Promise<PressureReliefResult> {
+  const mode = params.mode ?? "auto";
   const budgets = computePressureBudgets(params.config);
-  if (params.lastActualInputTokens < budgets.triggerTokens) {
+  if (mode === "auto" && params.lastActualInputTokens < budgets.triggerTokens) {
     return { action: "none" };
   }
 
-  const events = await params.store.loadAll();
-  const clearingPlan = planToolClearing(events, params.lastActualInputTokens, params.config);
+  if (params.signal.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
 
-  if (clearingPlan.shouldClear) {
-    await params.store.append({
-      type: "tool_cleared_checkpoint",
-      clearedUpToSeq: clearingPlan.clearedUpToSeq,
-      minTokensToClear: budgets.minTokensToClear,
-      protectedTools: budgets.protectedTools,
-    });
-    return {
-      action: "tool_cleared",
-      clearedUpToSeq: clearingPlan.clearedUpToSeq,
-      savedTokens: clearingPlan.savedTokens,
-    };
+  const events = await params.store.loadAll();
+
+  if (mode === "auto") {
+    const clearingPlan = planToolClearing(events, params.lastActualInputTokens, params.config);
+    if (clearingPlan.shouldClear) {
+      if (params.signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      try {
+        await params.store.append({
+          type: "tool_cleared_checkpoint",
+          clearedUpToSeq: clearingPlan.clearedUpToSeq,
+          minTokensToClear: budgets.minTokensToClear,
+          protectedTools: budgets.protectedTools,
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new CompactionWriteError(`Failed to append tool_cleared_checkpoint: ${detail}`, error);
+      }
+      return {
+        action: "tool_cleared",
+        clearedUpToSeq: clearingPlan.clearedUpToSeq,
+        savedTokens: clearingPlan.savedTokens,
+      };
+    }
   }
 
   const split = selectCompactionSplit(events, params.config);
@@ -527,13 +547,13 @@ export async function relieveContextPressure(
   }
 
   const prefixEvents = events.filter(
-    (ev) =>
-      ev.seq <= split.coveredUpToSeq ||
-      ev.type === "tool_cleared_checkpoint" ||
-      (ev.type === "compaction_checkpoint" && ev.coveredUpToSeq < split.coveredUpToSeq),
+    (ev) => ev.seq <= split.coveredUpToSeq || ev.type === "tool_cleared_checkpoint",
   );
   const middleMessages = projectToLlmMessages(prefixEvents);
-  const activeMiddleTokens = middleMessages.reduce((sum, msg) => sum + estimateMessageTokens(msg), 0);
+  const activeMiddleTokens = middleMessages.reduce(
+    (sum, msg) => sum + estimateMessageTokens(msg),
+    0,
+  );
   const minimalFramed = frameCompactionSummary(
     REQUIRED_SUMMARY_HEADINGS.map((h) => `## ${h}\n- (none)`).join("\n\n"),
   );
@@ -556,20 +576,41 @@ export async function relieveContextPressure(
     signal: params.signal,
   });
 
-  await params.store.append({
-    type: "compaction_checkpoint",
-    coveredUpToSeq: split.coveredUpToSeq,
-    handoffSummary: framedSummary,
-  });
-  await params.store.append({
-    type: "usage_recorded",
-    usage,
-  });
+  if (params.signal.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+
+  const toolCleared = findLastToolClearedCheckpoint(events);
+  let rotated;
+  try {
+    rotated = await params.store.rotateSegment({
+      coveredUpToSeq: split.coveredUpToSeq,
+      handoffSummary: framedSummary,
+      compactionModel: params.provider.modelId,
+      compactionUsage: usage,
+      retainedEvents: split.retainedEvents,
+      ...(toolCleared !== null
+        ? {
+            retainedToolCleared: {
+              clearedUpToSeq: toolCleared.clearedUpToSeq,
+              minTokensToClear: toolCleared.minTokensToClear,
+              protectedTools: toolCleared.protectedTools,
+            },
+          }
+        : {}),
+    });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new CompactionWriteError(`Failed to rotate compacted session segment: ${detail}`, error);
+  }
 
   return {
     action: "compacted",
     coveredUpToSeq: split.coveredUpToSeq,
     summaryTokens: estimateTokens(framedSummary),
     usage,
+    previousSegment: rotated.previousSegment,
+    nextSegment: rotated.nextSegment,
+    nextFile: rotated.nextFile,
   };
 }

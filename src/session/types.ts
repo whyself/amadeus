@@ -1,8 +1,22 @@
-import type { ImageMediaType, LlmStopReason, LlmUsage, ToolCallIntent } from "../core/types.ts";
+import type {
+  ImageMediaType,
+  LlmMessage,
+  LlmStopReason,
+  LlmUsage,
+  SystemBlock,
+  ToolCallIntent,
+  ToolSchema,
+} from "../core/types.ts";
 
 export interface ImageRef {
   readonly path: string;
   readonly mediaType: ImageMediaType;
+}
+
+export interface CarriedFromRef {
+  readonly segment: number;
+  readonly seq: number;
+  readonly id: string;
 }
 
 export interface EventEnvelope {
@@ -10,6 +24,34 @@ export interface EventEnvelope {
   readonly seq: number;
   readonly parentId: string | null;
   readonly ts: string;
+  readonly carriedFrom?: CarriedFromRef;
+}
+
+export type RequestHeaderReason = "initial" | "resume" | "change";
+
+export interface RequestHeaderSnapshot {
+  readonly model: string;
+  readonly prefixHash: string;
+  readonly system: readonly SystemBlock[];
+  readonly tools: readonly ToolSchema[];
+}
+
+export interface CarriedToolClearedState {
+  readonly clearedUpToSeq: number;
+  readonly minTokensToClear: number;
+  readonly protectedTools: readonly string[];
+}
+
+export interface SessionPointer {
+  readonly version: 1;
+  readonly activeSegment: number;
+  readonly activeFile: string;
+}
+
+export interface SessionSegmentInfo {
+  readonly segment: number;
+  readonly relativeFile: string;
+  readonly filePath: string;
 }
 
 export type SessionEventPayload =
@@ -19,10 +61,35 @@ export type SessionEventPayload =
       readonly workspace: string;
     }
   | {
+      readonly type: "segment_started";
+      readonly segment: number;
+      readonly prevSegment: number;
+      readonly prevFile: string;
+      readonly handoffSummary: string;
+      readonly coveredUpToSeq: number;
+      readonly compactionModel: string;
+    }
+  | {
+      readonly type: "segment_sealed";
+      readonly segment: number;
+      readonly nextSegment: number;
+      readonly nextFile: string;
+      readonly coveredUpToSeq: number;
+      readonly handoffSummary: string;
+      readonly compactionModel: string;
+    }
+  | {
+      readonly type: "request_header";
+      readonly reason: RequestHeaderReason;
+      readonly header: RequestHeaderSnapshot;
+    }
+  | {
       readonly type: "user_message";
       readonly content: string;
       readonly channel: string;
+      readonly turnMetaLines?: readonly string[];
       readonly images?: readonly ImageRef[];
+      readonly attachedPaths?: readonly string[];
     }
   | {
       readonly type: "assistant_message";
@@ -54,16 +121,20 @@ export type SessionEventPayload =
       readonly protectedTools: readonly string[];
     }
   | {
-      readonly type: "compaction_checkpoint";
-      readonly coveredUpToSeq: number;
-      readonly handoffSummary: string;
-    }
-  | {
       readonly type: "usage_recorded";
       readonly usage: LlmUsage;
+      readonly source?: "turn" | "compaction";
     };
 
 export type SessionEvent = EventEnvelope & SessionEventPayload;
+
+export interface SessionSegmentEvents {
+  readonly segment: number;
+  readonly relativeFile: string;
+  readonly filePath: string;
+  readonly events: readonly SessionEvent[];
+  readonly warnings: readonly SessionLoadWarning[];
+}
 
 export interface SessionLoadWarning {
   readonly line: number;
@@ -83,4 +154,14 @@ export interface SessionMetrics {
   readonly toolCallCount: number;
   readonly toolErrorCount: number;
   readonly hookBlockedCount: number;
+}
+
+export interface ReconstructedRequest {
+  readonly targetSeq: number;
+  readonly headerSeq: number;
+  readonly model: string;
+  readonly prefixHash: string;
+  readonly system: readonly SystemBlock[];
+  readonly tools: readonly ToolSchema[];
+  readonly messages: readonly LlmMessage[];
 }

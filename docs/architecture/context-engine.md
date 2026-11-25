@@ -1,5 +1,5 @@
 ---
-date: 2026-11-22
+date: 2026-11-25
 code:
   - src/context/tokens.ts
   - src/context/prefix.ts
@@ -33,31 +33,33 @@ Amadeus 的上下文组装与防爆窗管理层，围绕单模型 Prompt Caching
      - **抽屉 1（核心系统指令）**：由外层作为带 `cacheControl: "ephemeral"` 的 `SystemBlock` 传入；
      - **抽屉 2（稳定工具 Schema）**：由 `freezePrefix` 将 `ToolRegistry.getSchemas()` 按名称字典序排序并深冻结，活跃段内不动态增删；
      - **抽屉 3（外层冻结快照块）**：由外层按需传入的环境信息或外部记忆快照等 `SystemBlock`（可附 `cacheControl: "ephemeral"`，严禁含秒级动态时间），随外层重新调用 `freezePrefix` 原子换血；
-     - **抽屉 4（尾部只追加对话流）**：由事件流投影的历史消息与最新输入；跨天日期或临时动态提醒经 `turnMetaLines` 以 `<turn_meta>...</turn_meta>` 仅挂在尾部最新 `user` 消息前，严禁回写抽屉 1~3。
+     - **抽屉 4（尾部只追加对话流）**：由事件流投影的历史消息与最新输入；跨天日期或临时动态提醒经 `user_message.turnMetaLines` 持久化并由投影层以 `<turn_meta>...</turn_meta>` 挂在对应用户消息前（独立调用亦支持经 `assemblePrompt` 注入），严禁回写抽屉 1~3。
    - 冻结时计算 `systemBlocks` 与 `stableTools` 的 SHA-256 截断哈希 `prefixHash`（12 位十六进制），供外层与观测层检测活跃段内的前缀漂移。
 
 3. **写入时超长工具输出落盘截断（`post_tool_use` Hook）**
    - 默认阈值 **`maxInlineTokens: 4_000`**；超限时先将完整原始输出无损落盘至注入的 `offloadDir`（文件名含工具名、调用 ID 与内容短哈希），再按 **头部 `2_500` tokens + 尾部 `1_000` tokens** 截断（剩余预算留给省略提示与落盘路径，供模型按需调用 `read_file(startLine, endLine)` 精读中间段）。
    - 切点优先对齐换行符 `\n` 并保护 UTF-16 代理对边界，绝不切碎汉字或 emoji；显式跳过 `read_file` 工具自身，防止读取落盘文件时触发二次截断。
 
-4. **单压力水位两段递进减压（外层会话编排在 LLM 请求前调用）**
+4. **单压力水位两段递进减压（支持 `auto` 与 `manual` 双模式）**
    - **预算校验（Fail-Fast）**：触发水位取上下文窗口 70% 与扣除输出预留及默认 16,000 Token 安全缓冲后剩余容量的较小值；免压缩释放目标线取窗口 55%（与触发线形成 15% 迟滞区间，防止边缘震荡）。当窗口不足以容纳输出预留与安全缓冲，或护尾预算大于等于触发线时，直接抛出配置错误，绝不静默钳位为非法小值。
-   - **未达压力水位前（0% ~ 触发线）**：历史一字不动，全程死守热 Prompt Cache。
-   - **触达水位后，按顺序执行两段递进**：
+   - **自动模式（`mode: "auto"`，默认）**：未达压力水位前（0% ~ 触发线）历史一字不动，全程死守热 Prompt Cache；触达水位后依次尝试阶段 A 与阶段 B。
+   - **手动模式（`mode: "manual"`）**：跳过水位门槛与阶段 A，直接复用阶段 B 的切分、热缓存摘要与 Fail-Closed 校验；历史不足以压缩时返回 `skipped`。
+   - **两段递进策略**：
      - **阶段 A（零模型成本 Tool Clearing）**：
        - 保留最近 3 个完整用户回合、短于 300 估算 Token 的工具输出以及外层显式注入的受保护工具列表（默认为空，由外层或记忆插件按需配置 `protectedTools`）；
-       - 扫描可折叠旧工具输出并计算预计释放后的水位：若存在可清理项且清理后水位降至释放目标线（55%）以下，则向 `session.jsonl` 追加 `tool_cleared_checkpoint`（原地将旧工具输出折叠为 1 行占位文本并卸载旧图片）并直接跳过阶段 B，下一轮起前缀重新冻结恢复缓存命中；
+       - 扫描可折叠旧工具输出并计算预计释放后的水位：若存在可清理项且清理后水位降至释放目标线（55%）以下，则在复检取消信号后向当前活跃段追加 `tool_cleared_checkpoint`（原地将旧工具输出折叠为 1 行占位文本并卸载旧图片）并直接跳过阶段 B，下一轮起投影消息前缀恢复稳定以重获缓存命中（不切段、不改动抽屉 1~3 静态前缀）；
        - 若清理后仍高于释放目标线（空间不足），则直接进入阶段 B，避免在 70% 边缘反复触发无效清理。
-     - **阶段 B（热缓存复用 Compaction）**：
-       - **按活跃投影切分**：“护头（抽屉 1~3）—压中段—护尾（最近约 16% 且至少 3 个完整用户回合，严格对齐用户消息与工具配对边界）”，中段与护尾体积按已扣除阶段 A 清理占位后的真实活跃消息估算；若实际待压中段已小于最小七段摘要框架体积，直接跳过而不空跑摘要请求；
-       - **复用热缓存与多轮增量合并**：压缩请求原样复放当前会话的系统提示、工具列表与待压活跃前缀（连续多次压缩时保留前序摘要检查点，仅拼接其后的增量对话，绝不重新展开已压缩的早期原文），将压缩指令作为最后一条用户消息追加在末尾，直接命中服务端热 KV-Cache；
-       - **7 段中文固定交接摘要**：不硬限制字数，强制短条目、空节填 `"(none)"` 不漏节、以 `<compacted-summary>...</compacted-summary>` 包裹并配静默引导语（不提及刚压缩），固定包含：`当前目标与意图`、`已确认决策、约束与背景`、`关键事实与指针`、`已完成进展与修复`、`待办事项`、`当前正在进行`、`下一步`（遇旧检查点合并去陈旧事实，防止摘要滚雪球）；
-       - **Fail-Closed 校验**：若压缩请求触发长度截断、意外发起工具调用、缺少必需七段结构、标签未闭合或摘要体积未严格小于原活跃中段，拒绝写入 `compaction_checkpoint`。
+     - **阶段 B（热缓存复用 Compaction 与原子切段）**：
+       - **按活跃段切分**：“护头（抽屉 1~3）—压中段—护尾（最近约 16% 且至少 3 个完整用户回合，严格对齐用户消息与工具配对边界）”，中段与护尾体积按已扣除阶段 A 清理占位后的真实活跃消息估算；若实际待压中段已小于最小七段摘要框架体积，直接跳过而不空跑摘要请求；
+       - **复用热缓存与多轮增量合并**：压缩请求原样复放当前会话的系统提示、工具列表与待压活跃前缀（连续多次压缩时，段首 `segment_started` 携带的前序交接摘要自然并入前缀并与增量对话合并去重，绝不重新展开已封存旧段的早期原文），将压缩指令作为最后一条用户消息追加在末尾，直接命中服务端热 KV-Cache；
+       - **7 段中文固定交接摘要**：不硬限制字数，强制短条目、空节填 `"(none)"` 不漏节、以 `<compacted-summary>...</compacted-summary>` 包裹并配静默引导语（不提及刚压缩），固定包含：`当前目标与意图`、`已确认决策、约束与背景`、`关键事实与指针`、`已完成进展与修复`、`待办事项`、`当前正在进行`、`下一步`（遇旧交接摘要合并去陈旧事实，防止摘要滚雪球）；
+       - **Fail-Closed 校验与原子切段提交**：若压缩请求触发长度截断、意外发起工具调用、缺少必需七段结构、标签未闭合或摘要体积未严格小于原活跃中段，拒绝切段并保持当前活跃段不变。提交前复检 `signal.aborted`，通过 `SegmentedSessionStore.rotateSegment` 先原子写入含 `segment_started` 与护尾事件的新段文件，再向旧段单批追加 `[usage_recorded (source: "compaction"), segment_sealed]`，最后原子切换 `current.json`；写盘异常包装为 `CompactionWriteError` 供宿主区分摘要失败与落盘不确定故障。
 
 ## 与其他架构的关系
 
-- **[Agent Loop](./agent-loop.md)**：通过 `getContext` 消费冻结的 `system` 块与稳定 `tools`，外层会话编排在组装上下文前调用 `relieveContextPressure` 执行单水位两段减压，运行时经由 `post_tool_use` 钩子执行超长输出落盘截断。
-- **[Event Sourcing](./event-sourcing.md)**：所有减压动作均为只追加写入 `tool_cleared_checkpoint` 与 `compaction_checkpoint`，原 `session.jsonl` 历史事实零毁损；`tool_cleared_checkpoint` 统一采用 `minTokensToClear` Token 口径。
+- **[Session Host](./session-host.md)**：宿主负责管理两档前缀换血时机，并在每轮 `getContext` 与手动 `/compact` 入口串行驱动 `relieveContextPressure`。
+- **[Agent Loop](./agent-loop.md)**：通过 `getContext` 消费冻结的 `system` 块与稳定 `tools`，`getContext` 返回后复检取消信号再发起模型流式调用。
+- **[Event Sourcing](./event-sourcing.md)**：阶段 A 向当前段追加 `tool_cleared_checkpoint`，阶段 B 经 `SegmentedSessionStore.rotateSegment` 封存旧段并切换新段，历史段文件永久只读零毁损；`tool_cleared_checkpoint` 统一采用 `minTokensToClear` Token 口径。
 - **[Model Provider](./model-provider.md)**：依赖各协议归一化后的互不重叠 `LlmUsage` 判断真实窗口水位，并依赖 `anthropic-messages` 正确映射抽屉 1 与抽屉 3 的 `cacheControl: "ephemeral"` 断点。
 - **[Tool Permission Hook Plugin](./tool-permission-hook-plugin.md)**：以标准 `AgentPlugin` 挂载 `post_tool_use` 落盘截断，依赖 `ToolRegistry.getSchemas()` 字典序输出与 `read_file` 回读落盘文件。
 - **长期记忆与可观测性（TODO）**：Compaction 仅负责单次长会话防爆窗，长期跨会话知识交由记忆系统沉淀；`prefixHash` 与 `usage_recorded` 共同支撑缓存命中率漂移告警。

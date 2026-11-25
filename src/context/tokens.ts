@@ -59,12 +59,16 @@ export function estimateMessageTokens(message: LlmMessage): number {
 
 export function estimateEventTokens(event: SessionEvent): number {
   switch (event.type) {
-    case "user_message":
-      return (
-        MESSAGE_ROLE_OVERHEAD +
-        estimateTokens(event.content) +
-        (event.images ? event.images.length * IMAGE_ESTIMATED_TOKENS : 0)
-      );
+    case "user_message": {
+      let tokens = MESSAGE_ROLE_OVERHEAD + estimateTokens(event.content);
+      if (event.turnMetaLines && event.turnMetaLines.length > 0) {
+        tokens += estimateTokens(event.turnMetaLines.join("\n")) + 6;
+      }
+      if (event.images) {
+        tokens += event.images.length * IMAGE_ESTIMATED_TOKENS;
+      }
+      return tokens;
+    }
     case "assistant_message": {
       let tokens = MESSAGE_ROLE_OVERHEAD + estimateTokens(event.content);
       if (event.reasoning) tokens += estimateTokens(event.reasoning);
@@ -82,9 +86,11 @@ export function estimateEventTokens(event: SessionEvent): number {
         estimateTokens(event.content) +
         (event.images ? event.images.length * IMAGE_ESTIMATED_TOKENS : 0)
       );
-    case "compaction_checkpoint":
+    case "segment_started":
       return MESSAGE_ROLE_OVERHEAD + estimateTokens(event.handoffSummary);
     case "session_created":
+    case "segment_sealed":
+    case "request_header":
     case "hook_blocked":
     case "tool_cleared_checkpoint":
     case "usage_recorded":

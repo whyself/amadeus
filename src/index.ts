@@ -35,21 +35,42 @@ export type {
 } from "./core/types.ts";
 
 export {
+  findLatestRequestHeader,
   projectSessionMetrics,
   projectToLlmMessages,
   projectToLlmMessagesWithImages,
+  reconstructRequestAt,
+  reconstructRequestAtWithImages,
+  requestHeaderEquals,
 } from "./session/projector.ts";
 export type { ProjectMessagesOptions } from "./session/projector.ts";
-export { JsonlSessionStore, loadImageRef, persistImageBlob } from "./session/store.ts";
-export type { AppendTurnOptions } from "./session/store.ts";
+export {
+  JsonlSessionStore,
+  loadImageRef,
+  persistImageBlob,
+  SegmentedSessionStore,
+} from "./session/store.ts";
 export type {
+  AppendTurnOptions,
+  RotateSegmentParams,
+  RotateSegmentResult,
+} from "./session/store.ts";
+export type {
+  CarriedFromRef,
+  CarriedToolClearedState,
   EventEnvelope,
   ImageRef,
+  ReconstructedRequest,
+  RequestHeaderReason,
+  RequestHeaderSnapshot,
   SessionEvent,
   SessionEventPayload,
   SessionLoadResult,
   SessionLoadWarning,
   SessionMetrics,
+  SessionPointer,
+  SessionSegmentEvents,
+  SessionSegmentInfo,
 } from "./session/types.ts";
 
 export { createAnthropicProvider } from "./providers/anthropic.ts";
@@ -147,6 +168,7 @@ export {
   COMPACTION_INSTRUCTION,
   COMPACTION_SUMMARY_CLOSE_TAG,
   COMPACTION_SUMMARY_OPEN_TAG,
+  CompactionWriteError,
   computePressureBudgets,
   DEFAULT_KEEP_RECENT_TURNS,
   DEFAULT_MIN_TOKENS_TO_CLEAR,

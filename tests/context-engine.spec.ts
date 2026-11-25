@@ -7,6 +7,7 @@ import {
   COMPACTION_SUMMARY_OPEN_TAG,
   computePressureBudgets,
   createContextEnginePlugin,
+  createRuntimeBridge,
   createToolTruncationHook,
   estimateMessageTokens,
   estimateTokens,
@@ -14,9 +15,12 @@ import {
   freezePrefix,
   HookRunner,
   JsonlSessionStore,
+  PermissionGate,
   PluginHost,
   projectToLlmMessages,
   relieveContextPressure,
+  runAgentLoop,
+  SegmentedSessionStore,
   sliceHeadByTokens,
   sliceTailByTokens,
   ToolRegistry,
@@ -160,8 +164,68 @@ describe("createToolTruncationHook", () => {
     const tools = new ToolRegistry();
     const hooks = new HookRunner();
     const host = new PluginHost(tools, hooks);
-    await host.load(createContextEnginePlugin({ truncation: { offloadDir: dir } }));
+    await host.load(
+      createContextEnginePlugin({
+        truncation: { offloadDir: dir, maxInlineTokens: 200, headTokens: 80, tailTokens: 40 },
+      }),
+    );
     expect(host.isLoaded("context-engine")).toBe(true);
+
+    tools.register({
+      name: "big_dump",
+      description: "dump big text",
+      inputSchema: { type: "object" },
+      riskLevel: "read_only",
+      concurrencySafe: true,
+      execute: () => Promise.resolve(bigText),
+    });
+
+    const bridge = createRuntimeBridge({
+      tools,
+      hooks,
+      permissions: new PermissionGate({ mode: "default", deny: [], ask: [], allow: [] }),
+    });
+    const store = new JsonlSessionStore(path.join(dir, "session.jsonl"));
+    await store.append({ type: "user_message", content: "dump", channel: "cli" });
+
+    let turnIdx = 0;
+    const provider: ModelProvider = {
+      modelId: "single-model",
+      async *stream(): AsyncIterable<LlmStreamChunk> {
+        if (turnIdx++ === 0) {
+          yield { type: "tool_call_delta", index: 0, id: "c_dump", name: "big_dump", argumentsDelta: "{}" };
+          yield { type: "finish", stopReason: "tool_use" };
+          return;
+        }
+        yield { type: "text_delta", text: "done" };
+        yield { type: "finish", stopReason: "stop" };
+      },
+    };
+
+    await runAgentLoop({
+      provider,
+      getContext: bridge.wrapGetContext(async () => ({
+        system: [],
+        tools: tools.getSchemas(),
+        messages: projectToLlmMessages(await store.loadAll()),
+      })),
+      executeTool: bridge.executeTool,
+      isConcurrencySafe: bridge.isConcurrencySafe,
+      onEvent: bridge.wrapOnEvent(() => {}),
+      appendTurn: async (turn) => {
+        await store.appendTurn(turn);
+      },
+      guard: { maxIterations: 4, maxTotalTokens: 50_000, maxConsecutiveDuplicates: 2, turnTimeoutMs: 5_000 },
+      signal: new AbortController().signal,
+    });
+
+    const savedEvents = await store.loadAll();
+    const toolEv = savedEvents.find((e) => e.type === "tool_result");
+    expect(toolEv?.type === "tool_result" ? toolEv.offloadPath : undefined).toBeDefined();
+    expect(await readFile(toolEv?.type === "tool_result" ? (toolEv.offloadPath ?? "") : "", "utf8")).toBe(
+      bigText,
+    );
+
     await host.unloadAll();
   });
 });
@@ -169,7 +233,7 @@ describe("createToolTruncationHook", () => {
 describe("单水位两段递进减压（Tool Clearing -> Compaction）", () => {
   test("未达触发水位时不修改历史；阶段 A 压至 55% 以下时跳过 Compaction", async () => {
     const dir = await makeTempDir();
-    const store = new JsonlSessionStore(path.join(dir, "session.jsonl"));
+    const store = new SegmentedSessionStore(dir);
 
     await store.append({ type: "user_message", content: "查网页 1", channel: "cli" });
     await store.append({
@@ -246,9 +310,9 @@ describe("单水位两段递进减压（Tool Clearing -> Compaction）", () => {
     );
   });
 
-  test("阶段 A 无法压回 55% 时进入阶段 B：复放前缀白嫖热缓存并做 Fail-Closed 校验", async () => {
+  test("阶段 A 无法压回 55% 时进入阶段 B：复放前缀白嫖热缓存、压缩切段并做 Fail-Closed 校验", async () => {
     const dir = await makeTempDir();
-    const store = new JsonlSessionStore(path.join(dir, "session.jsonl"));
+    const store = new SegmentedSessionStore(dir);
 
     for (let i = 1; i <= 6; i++) {
       await store.append({
@@ -322,12 +386,24 @@ describe("单水位两段递进减压（Tool Clearing -> Compaction）", () => {
     });
 
     expect(result.action).toBe("compacted");
+    if (result.action === "compacted") {
+      expect(result.previousSegment).toBe(1);
+      expect(result.nextSegment).toBe(2);
+      expect(result.nextFile.startsWith("segments/0002_")).toBe(true);
+    }
+    expect(store.getActiveSegment().segment).toBe(2);
     expect(capturedParams).toHaveLength(1);
     expect(capturedParams[0]?.system).toEqual(system);
     expect(capturedParams[0]?.tools).toEqual(tools);
     const lastSent = capturedParams[0]?.messages[capturedParams[0].messages.length - 1];
     expect(lastSent?.role).toBe("user");
     expect(lastSent?.role === "user" ? lastSent.content : "").toContain("## 当前正在进行");
+
+    const allSegments = await store.loadAllSegments();
+    expect(allSegments).toHaveLength(2);
+    const seg1 = allSegments[0]?.events ?? [];
+    expect(seg1[seg1.length - 1]?.type).toBe("segment_sealed");
+    expect(seg1[seg1.length - 2]?.type).toBe("usage_recorded");
 
     const projected = projectToLlmMessages(await store.loadAll());
     expect(projected[0]?.role).toBe("user");
@@ -345,7 +421,7 @@ describe("单水位两段递进减压（Tool Clearing -> Compaction）", () => {
     };
 
     const dir2 = await makeTempDir();
-    const store2 = new JsonlSessionStore(path.join(dir2, "session.jsonl"));
+    const store2 = new SegmentedSessionStore(dir2);
     for (let i = 1; i <= 5; i++) {
       await store2.append({
         type: "user_message",
@@ -375,7 +451,8 @@ describe("单水位两段递进减压（Tool Clearing -> Compaction）", () => {
     }
 
     expect(failClosedError).toBeInstanceOf(Error);
-    expect((await store2.loadAll()).some((e) => e.type === "compaction_checkpoint")).toBe(false);
+    expect(store2.getActiveSegment().segment).toBe(1);
+    expect((await store2.loadAll()).some((e) => e.type === "segment_sealed")).toBe(false);
   });
 
   test("深冻结嵌套 ToolSchema、拒绝非七段摘要与拒绝膨胀已清理投影", async () => {
@@ -398,7 +475,7 @@ describe("单水位两段递进减压（Tool Clearing -> Compaction）", () => {
     });
 
     const dir = await makeTempDir();
-    const store = new JsonlSessionStore(path.join(dir, "session.jsonl"));
+    const store = new SegmentedSessionStore(dir);
     await store.append({ type: "user_message", content: "old", channel: "cli" });
     await store.append({
       type: "assistant_message",
@@ -468,7 +545,7 @@ describe("单水位两段递进减压（Tool Clearing -> Compaction）", () => {
     expect(afterTokens).toBeLessThanOrEqual(beforeTokens);
 
     const dir2 = await makeTempDir();
-    const store2 = new JsonlSessionStore(path.join(dir2, "session.jsonl"));
+    const store2 = new SegmentedSessionStore(dir2);
     await store2.append({
       type: "user_message",
       content: "VERY_OLD_ANCHOR ".repeat(200),
@@ -553,6 +630,7 @@ describe("单水位两段递进减压（Tool Clearing -> Compaction）", () => {
       signal: new AbortController().signal,
     });
     expect(secondCompact.action).toBe("compacted");
+    expect(store2.getActiveSegment().segment).toBe(3);
     expect(secondCompactionPrompt).toContain("PRIOR_CHECKPOINT_FACT");
     expect(secondCompactionPrompt).not.toContain("VERY_OLD_ANCHOR");
   });

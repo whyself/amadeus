@@ -2,18 +2,22 @@ import { estimateTokens } from "../context/tokens.ts";
 import { addUsage, emptyUsage, totalInputTokens } from "../core/types.ts";
 import type { ImageInput, LlmMessage, ToolCallIntent } from "../core/types.ts";
 import { loadImageRef } from "./store.ts";
-import type { ImageRef, SessionEvent, SessionMetrics } from "./types.ts";
+import type {
+  ImageRef,
+  ReconstructedRequest,
+  RequestHeaderSnapshot,
+  SessionEvent,
+  SessionMetrics,
+} from "./types.ts";
 
-type CompactionCheckpointEvent = Extract<SessionEvent, { type: "compaction_checkpoint" }>;
+type SegmentStartedEvent = Extract<SessionEvent, { type: "segment_started" }>;
 type ToolClearedCheckpointEvent = Extract<SessionEvent, { type: "tool_cleared_checkpoint" }>;
 type ToolResultEvent = Extract<SessionEvent, { type: "tool_result" }>;
+type RequestHeaderEvent = Extract<SessionEvent, { type: "request_header" }>;
 
-function findLastCompactionCheckpoint(
-  events: readonly SessionEvent[],
-): CompactionCheckpointEvent | null {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const ev = events[i];
-    if (ev && ev.type === "compaction_checkpoint") {
+function findSegmentStarted(events: readonly SessionEvent[]): SegmentStartedEvent | null {
+  for (const ev of events) {
+    if (ev.type === "segment_started") {
       return ev;
     }
   }
@@ -30,6 +34,27 @@ function findLastToolClearedCheckpoint(
     }
   }
   return null;
+}
+
+export function findLatestRequestHeader(
+  events: readonly SessionEvent[],
+): RequestHeaderEvent | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev && ev.type === "request_header") {
+      return ev;
+    }
+  }
+  return null;
+}
+
+export function requestHeaderEquals(
+  a: RequestHeaderSnapshot,
+  b: RequestHeaderSnapshot,
+): boolean {
+  if (a.model !== b.model || a.prefixHash !== b.prefixHash) return false;
+  return JSON.stringify(a.system) === JSON.stringify(b.system) &&
+    JSON.stringify(a.tools) === JSON.stringify(b.tools);
 }
 
 function formatClearedPlaceholder(event: ToolResultEvent): string {
@@ -107,7 +132,8 @@ function sanitizeToolPairs(entries: readonly TaggedMessage[]): TaggedMessage[] {
       const uniqueCalls = deduplicateToolCalls(msg.toolCalls);
       sanitized.push({
         seq: entry.seq,
-        message: uniqueCalls.length === msg.toolCalls.length ? msg : { ...msg, toolCalls: uniqueCalls },
+        message:
+          uniqueCalls.length === msg.toolCalls.length ? msg : { ...msg, toolCalls: uniqueCalls },
       });
       pendingToolCalls = new Map(uniqueCalls.map((call) => [call.id, call]));
       continue;
@@ -125,43 +151,51 @@ export interface ProjectMessagesOptions {
   readonly missingImagesBySeq?: ReadonlyMap<number, readonly string[]>;
 }
 
-function appendOmittedImagesNote(content: string, missingPaths: readonly string[] | undefined): string {
+function appendOmittedImagesNote(
+  content: string,
+  missingPaths: readonly string[] | undefined,
+): string {
   if (!missingPaths || missingPaths.length === 0) return content;
   const note = missingPaths.map((p) => `[Image omitted: "${p}" not found]`).join("\n");
   return content.length > 0 ? `${content}\n${note}` : note;
+}
+
+function prependTurnMeta(content: string, turnMetaLines: readonly string[] | undefined): string {
+  if (!turnMetaLines || turnMetaLines.length === 0) return content;
+  const metaParts = turnMetaLines.map((line) => line.trim()).filter((line) => line.length > 0);
+  if (metaParts.length === 0) return content;
+  return `<turn_meta>\n${metaParts.join("\n")}\n</turn_meta>\n${content}`;
 }
 
 function projectTaggedMessages(
   events: readonly SessionEvent[],
   options?: ProjectMessagesOptions,
 ): TaggedMessage[] {
-  const compaction = findLastCompactionCheckpoint(events);
+  const segmentStarted = findSegmentStarted(events);
   const toolCleared = findLastToolClearedCheckpoint(events);
   const protectedTools = new Set(toolCleared?.protectedTools ?? []);
-  const startSeq = compaction ? compaction.coveredUpToSeq + 1 : 1;
 
   const rawEntries: TaggedMessage[] = [];
 
-  if (compaction) {
+  if (segmentStarted) {
     rawEntries.push({
       seq: null,
       message: {
         role: "user",
-        content: `[Compaction Handoff Summary]\n${compaction.handoffSummary}`,
+        content: `[Compaction Handoff Summary]\n${segmentStarted.handoffSummary}`,
       },
     });
   }
 
   for (const ev of events) {
-    if (ev.seq < startSeq) continue;
-
     switch (ev.type) {
       case "user_message": {
         const images = options?.resolvedImagesBySeq?.get(ev.seq);
-        const content = appendOmittedImagesNote(
+        const withOmitted = appendOmittedImagesNote(
           ev.content,
           options?.missingImagesBySeq?.get(ev.seq),
         );
+        const content = prependTurnMeta(withOmitted, ev.turnMetaLines);
         rawEntries.push({
           seq: ev.seq,
           message: {
@@ -206,9 +240,11 @@ function projectTaggedMessages(
         break;
       }
       case "session_created":
+      case "segment_started":
+      case "segment_sealed":
+      case "request_header":
       case "hook_blocked":
       case "tool_cleared_checkpoint":
-      case "compaction_checkpoint":
       case "usage_recorded":
         break;
     }
@@ -227,6 +263,7 @@ export function projectToLlmMessages(
 export async function projectToLlmMessagesWithImages(
   events: readonly SessionEvent[],
   baseDir?: string,
+  maxImageBytes?: number,
 ): Promise<LlmMessage[]> {
   const toolCleared = findLastToolClearedCheckpoint(events);
   const protectedTools = new Set(toolCleared?.protectedTools ?? []);
@@ -257,7 +294,7 @@ export async function projectToLlmMessagesWithImages(
     const missing: string[] = [];
     for (const ref of refs) {
       try {
-        loaded.push(await loadImageRef(ref, baseDir));
+        loaded.push(await loadImageRef(ref, baseDir, maxImageBytes));
       } catch {
         missing.push(ref.path);
       }
@@ -269,6 +306,66 @@ export async function projectToLlmMessagesWithImages(
   return projectToLlmMessages(events, { resolvedImagesBySeq, missingImagesBySeq });
 }
 
+function prepareReconstructionSlice(
+  events: readonly SessionEvent[],
+  targetAssistantSeq: number,
+): {
+  readonly prefix: readonly SessionEvent[];
+  readonly headerEvent: RequestHeaderEvent;
+} {
+  const target = events.find((ev) => ev.seq === targetAssistantSeq);
+  if (!target || target.type !== "assistant_message") {
+    throw new Error(
+      `Cannot reconstruct request: seq ${targetAssistantSeq} is not an assistant_message.`,
+    );
+  }
+  const prefix = events.filter((ev) => ev.seq < targetAssistantSeq);
+  const headerEvent = findLatestRequestHeader(prefix);
+  if (!headerEvent) {
+    throw new Error(
+      `Cannot reconstruct request: no request_header event precedes seq ${targetAssistantSeq}.`,
+    );
+  }
+  return { prefix, headerEvent };
+}
+
+export function reconstructRequestAt(
+  events: readonly SessionEvent[],
+  targetAssistantSeq: number,
+  options?: ProjectMessagesOptions,
+): ReconstructedRequest {
+  const { prefix, headerEvent } = prepareReconstructionSlice(events, targetAssistantSeq);
+  const messages = projectToLlmMessages(prefix, options);
+  return {
+    targetSeq: targetAssistantSeq,
+    headerSeq: headerEvent.seq,
+    model: headerEvent.header.model,
+    prefixHash: headerEvent.header.prefixHash,
+    system: headerEvent.header.system,
+    tools: headerEvent.header.tools,
+    messages,
+  };
+}
+
+export async function reconstructRequestAtWithImages(
+  events: readonly SessionEvent[],
+  targetAssistantSeq: number,
+  baseDir?: string,
+  maxImageBytes?: number,
+): Promise<ReconstructedRequest> {
+  const { prefix, headerEvent } = prepareReconstructionSlice(events, targetAssistantSeq);
+  const messages = await projectToLlmMessagesWithImages(prefix, baseDir, maxImageBytes);
+  return {
+    targetSeq: targetAssistantSeq,
+    headerSeq: headerEvent.seq,
+    model: headerEvent.header.model,
+    prefixHash: headerEvent.header.prefixHash,
+    system: headerEvent.header.system,
+    tools: headerEvent.header.tools,
+    messages,
+  };
+}
+
 export function projectSessionMetrics(events: readonly SessionEvent[]): SessionMetrics {
   let totalUsage = emptyUsage();
   let turnCount = 0;
@@ -277,6 +374,7 @@ export function projectSessionMetrics(events: readonly SessionEvent[]): SessionM
   let hookBlockedCount = 0;
 
   for (const ev of events) {
+    if (ev.carriedFrom !== undefined) continue;
     switch (ev.type) {
       case "assistant_message":
         turnCount++;
@@ -292,9 +390,11 @@ export function projectSessionMetrics(events: readonly SessionEvent[]): SessionM
         totalUsage = addUsage(totalUsage, ev.usage);
         break;
       case "session_created":
+      case "segment_started":
+      case "segment_sealed":
+      case "request_header":
       case "user_message":
       case "tool_cleared_checkpoint":
-      case "compaction_checkpoint":
         break;
     }
   }

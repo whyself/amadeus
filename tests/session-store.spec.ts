@@ -10,7 +10,9 @@ import {
   projectSessionMetrics,
   projectToLlmMessages,
   projectToLlmMessagesWithImages,
+  reconstructRequestAt,
   runAgentLoop,
+  SegmentedSessionStore,
 } from "../src/index.ts";
 import type {
   LlmStreamChunk,
@@ -110,17 +112,18 @@ describe("JsonlSessionStore", () => {
 });
 
 describe("projectToLlmMessages & projectSessionMetrics", () => {
-  test("按 compaction_checkpoint 与 tool_cleared_checkpoint 无损投影并保留受保护工具", async () => {
+  test("按 segment_started 与 tool_cleared_checkpoint 无损投影并保留受保护工具", async () => {
     const filePath = await createTempSessionPath();
     const store = new JsonlSessionStore(filePath);
 
-    await store.append({ type: "session_created", model: "m1", workspace: "C:\\ws" });
-    await store.append({ type: "user_message", content: "old question", channel: "cli" });
-    await store.append({ type: "assistant_message", content: "old answer", stopReason: "stop" });
     await store.append({
-      type: "compaction_checkpoint",
+      type: "segment_started",
+      segment: 2,
+      prevSegment: 1,
+      prevFile: "segments/0001_2026-11-24.jsonl",
       coveredUpToSeq: 3,
       handoffSummary: "Goal: ship session store.",
+      compactionModel: "m1",
     });
 
     await store.append({ type: "user_message", content: "inspect page and memory", channel: "cli" });
@@ -198,7 +201,7 @@ describe("projectToLlmMessages & projectSessionMetrics", () => {
     });
 
     const metrics = projectSessionMetrics(events);
-    expect(metrics.turnCount).toBe(2);
+    expect(metrics.turnCount).toBe(1);
     expect(metrics.toolCallCount).toBe(2);
     expect(metrics.toolErrorCount).toBe(0);
     expect(metrics.hookBlockedCount).toBe(1);
@@ -463,5 +466,150 @@ describe("AgentLoop + JsonlSessionStore 端到端闭环", () => {
       escapeError = error;
     }
     expect(escapeError instanceof Error ? escapeError.message : "").toContain("escapes baseDir");
+  });
+});
+
+describe("SegmentedSessionStore 切段、崩溃前滚与 100% 请求重建", () => {
+  test("按压缩原子切段、跨段去重统计、模拟指针滞后自动前滚，并精确还原任意一步请求", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "amadeus-seg-"));
+    tempDirs.push(dir);
+    const fixedDate = new Date(2026, 10, 25, 10, 0, 0);
+    const store = new SegmentedSessionStore(dir, () => fixedDate);
+
+    await store.append({ type: "session_created", model: "m-v1", workspace: "C:\\ws" });
+    const u1 = await store.append({
+      type: "user_message",
+      content: "old turn",
+      channel: "cli",
+    });
+    await store.append({
+      type: "request_header",
+      reason: "initial",
+      header: {
+        model: "m-v1",
+        prefixHash: "hash_v1",
+        system: [{ text: "SYS_V1", cacheControl: "ephemeral" }],
+        tools: [{ name: "read_file", description: "read", inputSchema: { type: "object" } }],
+      },
+    });
+    const a1 = await store.append({
+      type: "assistant_message",
+      content: "old reply",
+      stopReason: "stop",
+    });
+    await store.append({
+      type: "usage_recorded",
+      usage: { uncachedInputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 20 },
+      source: "turn",
+    });
+    const u2 = await store.append({
+      type: "user_message",
+      content: "recent turn",
+      channel: "cli",
+      turnMetaLines: ["current_date: 2026-11-25"],
+    });
+    const a2 = await store.append({
+      type: "assistant_message",
+      content: "recent reply",
+      stopReason: "stop",
+    });
+    await store.append({
+      type: "usage_recorded",
+      usage: { uncachedInputTokens: 120, cacheReadTokens: 80, cacheWriteTokens: 0, outputTokens: 25 },
+      source: "turn",
+    });
+
+    const seg1Events = await store.loadAll();
+    const recA1 = reconstructRequestAt(seg1Events, a1.seq);
+    expect(recA1.model).toBe("m-v1");
+    expect(recA1.system).toEqual([{ text: "SYS_V1", cacheControl: "ephemeral" }]);
+    expect(recA1.messages).toEqual([{ role: "user", content: "old turn" }]);
+
+    const recA2 = reconstructRequestAt(seg1Events, a2.seq);
+    expect(recA2.messages).toEqual([
+      { role: "user", content: "old turn" },
+      { role: "assistant", content: "old reply" },
+      { role: "user", content: "<turn_meta>\ncurrent_date: 2026-11-25\n</turn_meta>\nrecent turn" },
+    ]);
+
+    const rotated = await store.rotateSegment({
+      coveredUpToSeq: a1.seq,
+      handoffSummary: "Summary of turn 1",
+      compactionModel: "m-v1",
+      compactionUsage: {
+        uncachedInputTokens: 50,
+        cacheReadTokens: 100,
+        cacheWriteTokens: 0,
+        outputTokens: 30,
+      },
+      retainedEvents: [u2, a2],
+    });
+
+    expect(rotated.previousSegment).toBe(1);
+    expect(rotated.nextSegment).toBe(2);
+    expect(rotated.nextFile).toBe("segments/0002_2026-11-25.jsonl");
+    expect(store.getActiveSegment().segment).toBe(2);
+
+    await store.append({
+      type: "user_message",
+      content: "after rotate",
+      channel: "cli",
+    });
+    await store.append({
+      type: "request_header",
+      reason: "initial",
+      header: {
+        model: "m-v2",
+        prefixHash: "hash_v2",
+        system: [{ text: "SYS_V2", cacheControl: "ephemeral" }],
+        tools: [],
+      },
+    });
+    const a3 = await store.append({
+      type: "assistant_message",
+      content: "seg2 reply",
+      stopReason: "stop",
+    });
+    await store.append({
+      type: "usage_recorded",
+      usage: { uncachedInputTokens: 60, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 15 },
+      source: "turn",
+    });
+
+    const seg2Events = await store.loadAll();
+    const recA3 = reconstructRequestAt(seg2Events, a3.seq);
+    expect(recA3.model).toBe("m-v2");
+    expect(recA3.prefixHash).toBe("hash_v2");
+    expect(recA3.messages).toEqual([
+      { role: "user", content: "[Compaction Handoff Summary]\nSummary of turn 1" },
+      { role: "user", content: "<turn_meta>\ncurrent_date: 2026-11-25\n</turn_meta>\nrecent turn" },
+      { role: "assistant", content: "recent reply" },
+      { role: "user", content: "after rotate" },
+    ]);
+
+    const fullHistory = await store.loadFullHistory();
+    expect(fullHistory.filter((e) => e.type === "user_message").map((e) => e.content)).toEqual([
+      u1.content,
+      u2.content,
+      "after rotate",
+    ]);
+    const fullMetrics = projectSessionMetrics(fullHistory);
+    expect(fullMetrics.turnCount).toBe(3);
+    expect(fullMetrics.totalUsage.outputTokens).toBe(90);
+
+    await writeFile(
+      store.pointerPath,
+      JSON.stringify({
+        version: 1,
+        activeSegment: 1,
+        activeFile: rotated.previousFile,
+      }),
+      "utf8",
+    );
+    const recoveredStore = new SegmentedSessionStore(dir, () => fixedDate);
+    const recoveredActive = await recoveredStore.loadActive();
+    expect(recoveredStore.getActiveSegment().segment).toBe(2);
+    expect(recoveredActive.events.some((e) => e.type === "segment_started")).toBe(true);
+    expect(recoveredActive.events.some((e) => e.type === "assistant_message" && e.content === "seg2 reply")).toBe(true);
   });
 });
