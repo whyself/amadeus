@@ -1,6 +1,7 @@
 import type { Disposer } from "../runtime/types.ts";
 import type {
   CommandMeta,
+  ControlCommandContext,
   ExpandCommandContext,
   SlashCommandDefinition,
   UserAttachment,
@@ -14,29 +15,73 @@ const INLINE_BOUNDARY_AFTER_RE = /^$|[\s,.;:!?)}\]>，。；：！？）】》]/
 interface RegisteredCommand {
   readonly definition: SlashCommandDefinition;
   readonly source: string;
+  readonly isHost: boolean;
 }
 
 export class CommandRegistry {
   private readonly commands = new Map<string, RegisteredCommand>();
 
-  register(definition: SlashCommandDefinition, source: string): Disposer {
-    if (!COMMAND_NAME_RE.test(definition.name)) {
-      throw new Error(`Invalid slash command name "${definition.name}".`);
+  register(definition: SlashCommandDefinition, source: string, isHost = false): Disposer {
+    const cmdName = definition.name;
+    if (!COMMAND_NAME_RE.test(cmdName)) {
+      throw new Error(`Invalid slash command name "${cmdName}".`);
     }
-    if (this.commands.has(definition.name)) {
-      throw new Error(`Slash command "/${definition.name}" is already registered.`);
+    if (this.commands.has(cmdName)) {
+      throw new Error(`Slash command "/${cmdName}" is already registered.`);
     }
-    this.commands.set(definition.name, { definition, source });
+    const frozenDef: SlashCommandDefinition =
+      definition.mode === "control"
+        ? Object.freeze({
+            name: cmdName,
+            description: definition.description,
+            ...(definition.usage !== undefined ? { usage: definition.usage } : {}),
+            mode: "control" as const,
+            ...(definition.requiresTrustedChannel !== undefined
+              ? { requiresTrustedChannel: definition.requiresTrustedChannel }
+              : {}),
+            execute: (args: string, ctx: ControlCommandContext) => definition.execute(args, ctx),
+          })
+        : Object.freeze({
+            name: cmdName,
+            description: definition.description,
+            ...(definition.usage !== undefined ? { usage: definition.usage } : {}),
+            mode: "inline_expand" as const,
+            ...(definition.requiresTrustedChannel !== undefined
+              ? { requiresTrustedChannel: definition.requiresTrustedChannel }
+              : {}),
+            execute: (args: string, ctx: ExpandCommandContext) => definition.execute(args, ctx),
+          });
+    this.commands.set(cmdName, { definition: frozenDef, source, isHost });
     return () => {
-      const current = this.commands.get(definition.name);
-      if (current && current.definition === definition) {
-        this.commands.delete(definition.name);
+      const current = this.commands.get(cmdName);
+      if (current && current.definition === frozenDef) {
+        this.commands.delete(cmdName);
       }
     };
   }
 
   get(name: string): SlashCommandDefinition | undefined {
     return this.commands.get(name)?.definition;
+  }
+
+  getEntry(
+    name: string,
+  ):
+    | {
+        readonly definition: SlashCommandDefinition;
+        readonly source: string;
+        readonly isHost: boolean;
+      }
+    | undefined {
+    const entry = this.commands.get(name);
+    if (!entry) return undefined;
+    return { definition: entry.definition, source: entry.source, isHost: entry.isHost };
+  }
+
+  validateName(name: string): void {
+    if (!COMMAND_NAME_RE.test(name)) {
+      throw new Error(`Invalid slash command name "${name}".`);
+    }
   }
 
   has(name: string): boolean {
@@ -118,15 +163,37 @@ function splitMarkdownCodeSegments(text: string): ReadonlyArray<{ readonly code:
   let plainBuf = "";
   let codeBuf = "";
 
+  const isEscapedAt = (text: string, index: number): boolean => {
+    let slashes = 0;
+    for (let k = index - 1; k >= 0 && text[k] === "\\"; k--) {
+      slashes++;
+    }
+    return slashes % 2 === 1;
+  };
+
   const flushPlain = (): void => {
     if (plainBuf.length === 0) return;
     let i = 0;
     let normalStart = 0;
     while (i < plainBuf.length) {
-      if (plainBuf[i] === "`") {
+      if (plainBuf[i] === "`" && !isEscapedAt(plainBuf, i)) {
         let ticks = 1;
         while (i + ticks < plainBuf.length && plainBuf[i + ticks] === "`") ticks++;
-        const closer = plainBuf.indexOf("`".repeat(ticks), i + ticks);
+        let search = i + ticks;
+        let closer = -1;
+        while (search < plainBuf.length) {
+          if (plainBuf[search] === "`") {
+            let run = 1;
+            while (search + run < plainBuf.length && plainBuf[search + run] === "`") run++;
+            if (run === ticks) {
+              closer = search;
+              break;
+            }
+            search += run;
+            continue;
+          }
+          search++;
+        }
         if (closer !== -1) {
           if (i > normalStart) {
             segments.push({ code: false, text: plainBuf.slice(normalStart, i) });
@@ -282,12 +349,13 @@ export function createBuiltinHostCommands(): readonly SlashCommandDefinition[] {
         const state = ctx.getState();
         const metrics = await ctx.getMetrics();
         const hitPct = (metrics.cacheHitRatio * 100).toFixed(1);
-        return {
+          const activePlugins = state.plugins.filter((p) => p.active).length;
+          return {
           kind: "reply",
           ok: true,
           output: [
             `session=${state.sessionId} segment=#${state.activeSegment} (${state.activeSegmentFile}) status=${state.status} mode=${state.permissionMode}`,
-            `prefixHash=${state.prefixHash ?? "none"} queued=${state.queuedTurns} tools=${state.tools.length}`,
+            `prefixHash=${state.prefixHash ?? "none"} queued=${state.queuedTurns} tools=${state.tools.length} plugins=${activePlugins}/${state.plugins.length}`,
             `turns=${metrics.turnCount} toolCalls=${metrics.toolCallCount} toolErrors=${metrics.toolErrorCount} blocked=${metrics.hookBlockedCount}`,
             `usage: in=${metrics.totalUsage.uncachedInputTokens} cacheRead=${metrics.totalUsage.cacheReadTokens} cacheWrite=${metrics.totalUsage.cacheWriteTokens} out=${metrics.totalUsage.outputTokens} (cache=${hitPct}%)`,
           ].join("\n"),
@@ -330,6 +398,7 @@ export function createBuiltinHostCommands(): readonly SlashCommandDefinition[] {
       name: "compact",
       description: "Force context compaction to shrink active conversation history.",
       mode: "control",
+      requiresTrustedChannel: true,
       execute: async (_args, ctx) => {
         const result = await ctx.compact();
         switch (result.action) {
@@ -358,6 +427,55 @@ export function createBuiltinHostCommands(): readonly SlashCommandDefinition[] {
               output: "No compaction needed.",
             };
         }
+      },
+    },
+    {
+      name: "plugins",
+      description: "List or hot-toggle host plugins (enable | disable).",
+      usage: "[list | enable <name> | disable <name>]",
+      mode: "control",
+      execute: async (args, ctx) => {
+        const trimmed = args.trim();
+        if (trimmed.length === 0 || trimmed === "list") {
+          const plugins = ctx.listPlugins();
+          if (plugins.length === 0) {
+            return { kind: "reply", ok: true, output: "No plugins registered." };
+          }
+          const lines = plugins.map((p) => {
+            const stateTag = p.active ? "on" : "off";
+            return `${p.name} [${stateTag}] tools=${p.toolNames.length} cmds=${p.commandNames.length} prefix=${p.prefixProviderCount} meta=${p.turnMetaProviderCount}`;
+          });
+          return { kind: "reply", ok: true, output: lines.join("\n") };
+        }
+
+        const spaceIdx = trimmed.search(/\s/);
+        const action = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
+        const targetName = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
+
+        if ((action !== "enable" && action !== "disable") || targetName.length === 0) {
+          return {
+            kind: "reply",
+            ok: false,
+            output: "Usage: /plugins [list | enable <name> | disable <name>]",
+          };
+        }
+        if (!ctx.trustedChannel) {
+          return {
+            kind: "reply",
+            ok: false,
+            output: `Command "/plugins ${action}" requires a trusted channel.`,
+          };
+        }
+
+        const enabled = action === "enable";
+        const changed = await ctx.setPluginEnabled(targetName, enabled);
+        return {
+          kind: "reply",
+          ok: true,
+          output: changed
+            ? `Plugin "${targetName}" ${enabled ? "enabled" : "disabled"}.`
+            : `Plugin "${targetName}" is already ${enabled ? "enabled" : "disabled"}.`,
+        };
       },
     },
   ];

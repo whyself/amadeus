@@ -49,8 +49,11 @@ export {
   loadImageRef,
   persistImageBlob,
   SegmentedSessionStore,
+  SessionLockError,
+  SessionRecoveryError,
 } from "./session/store.ts";
 export type {
+  AppendEventOptions,
   AppendTurnOptions,
   RotateSegmentParams,
   RotateSegmentResult,
@@ -60,6 +63,7 @@ export type {
   CarriedToolClearedState,
   EventEnvelope,
   ImageRef,
+  ReadSegmentsOptions,
   ReconstructedRequest,
   RequestHeaderReason,
   RequestHeaderSnapshot,
@@ -69,6 +73,7 @@ export type {
   SessionLoadWarning,
   SessionMetrics,
   SessionPointer,
+  SessionRecoveryReport,
   SessionSegmentEvents,
   SessionSegmentInfo,
 } from "./session/types.ts";
@@ -218,9 +223,14 @@ export type { ToolTruncationConfig } from "./context/truncation.ts";
 
 export {
   createPlatformAttachmentOpener,
+  DEFAULT_MAX_ATTACHMENTS_PER_TURN,
   DEFAULT_MAX_INLINE_ATTACHMENT_BYTES,
   DEFAULT_MAX_INLINE_ATTACHMENT_TOKENS,
+  DEFAULT_MAX_TOTAL_IMAGE_BYTES,
+  DEFAULT_MAX_TOTAL_INLINE_ATTACHMENT_BYTES,
+  DEFAULT_MAX_TOTAL_INLINE_ATTACHMENT_TOKENS,
   extractRecentFiles,
+  extractRecentFilesFromSegments,
   normalizeAttachments,
 } from "./host/attachments.ts";
 export type {
@@ -265,6 +275,9 @@ export type {
   JsonPrimitive,
   JsonValue,
   PendingApprovalView,
+  PluginChangeAction,
+  PluginControlOptions,
+  PluginMeta,
   PrefixProvider,
   PrefixRefreshUrgency,
   RecentFileCandidate,
@@ -277,6 +290,7 @@ export type {
   SlashCommandDefinition,
   SlashCommandMode,
   SubscribeOptions,
+  TurnMetaProvider,
   TurnOutcome,
   TurnTightenPolicy,
   UserAttachment,

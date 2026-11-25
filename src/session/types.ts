@@ -11,6 +11,7 @@ import type {
 export interface ImageRef {
   readonly path: string;
   readonly mediaType: ImageMediaType;
+  readonly sha256?: string;
 }
 
 export interface CarriedFromRef {
@@ -88,6 +89,7 @@ export type SessionEventPayload =
       readonly content: string;
       readonly channel: string;
       readonly turnMetaLines?: readonly string[];
+      readonly pluginTurnMetaCleared?: boolean;
       readonly images?: readonly ImageRef[];
       readonly attachedPaths?: readonly string[];
     }
@@ -132,8 +134,23 @@ export interface SessionSegmentEvents {
   readonly segment: number;
   readonly relativeFile: string;
   readonly filePath: string;
+  readonly sealed: boolean;
   readonly events: readonly SessionEvent[];
   readonly warnings: readonly SessionLoadWarning[];
+}
+
+export interface ReadSegmentsOptions {
+  readonly afterSegment?: number;
+  readonly limit?: number;
+  readonly sealedOnly?: boolean;
+}
+
+export interface SessionRecoveryReport {
+  readonly activeSegment: number;
+  readonly activeFile: string;
+  readonly rolledForward: boolean;
+  readonly recoveredPointer: boolean;
+  readonly warnings: readonly string[];
 }
 
 export interface SessionLoadWarning {

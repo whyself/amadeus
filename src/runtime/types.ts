@@ -80,6 +80,7 @@ export interface ApprovalRequest {
 export interface TurnPermissionOverride {
   readonly deny?: readonly DenyRule[];
   readonly ask?: readonly AskRule[];
+  readonly disableFullAccess?: boolean;
 }
 
 export type ApprovalResponse =

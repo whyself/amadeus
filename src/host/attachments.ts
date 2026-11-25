@@ -2,6 +2,7 @@ import { open, readlink } from "node:fs/promises";
 import path from "node:path";
 import { estimateTokens } from "../context/tokens.ts";
 import { parseToolArguments } from "../core/stream-accumulator.ts";
+import type { ImageInput } from "../core/types.ts";
 import {
   assertValidByteLimit,
   DEFAULT_MAX_IMAGE_BYTES,
@@ -11,7 +12,7 @@ import {
 import { evaluatePathAccess } from "../runtime/path-policy.ts";
 import type { PathPolicyConfig } from "../runtime/types.ts";
 import { persistImageBlob } from "../session/store.ts";
-import type { ImageRef, SessionEvent } from "../session/types.ts";
+import type { ImageRef, SessionEvent, SessionSegmentEvents } from "../session/types.ts";
 import type { RecentFileCandidate, UserAttachment } from "./types.ts";
 import type {
   WinAttachmentWorkerRequest,
@@ -20,6 +21,10 @@ import type {
 
 export const DEFAULT_MAX_INLINE_ATTACHMENT_BYTES = 32 * 1024;
 export const DEFAULT_MAX_INLINE_ATTACHMENT_TOKENS = 2_000;
+export const DEFAULT_MAX_ATTACHMENTS_PER_TURN = 16;
+export const DEFAULT_MAX_TOTAL_INLINE_ATTACHMENT_BYTES = 128 * 1024;
+export const DEFAULT_MAX_TOTAL_INLINE_ATTACHMENT_TOKENS = 8_000;
+export const DEFAULT_MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
 
 const PATH_ARG_KEYS = ["path", "source", "destination"] as const;
 
@@ -54,6 +59,12 @@ function normalizePathKey(filePath: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+function assertValidCountLimit(limit: number, label: string): void {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error(`Invalid ${label}: expected positive integer, got ${limit}.`);
+  }
+}
+
 interface PendingWorkerEntry {
   readonly cancelFlag: Int32Array | null;
   readonly settleCaller: (res: WinAttachmentWorkerResponse) => void;
@@ -83,8 +94,9 @@ function createWindowsWorkerAttachmentOpener(
   const pending = new Map<number, PendingWorkerEntry>();
   const inflightCleanups = new Set<Promise<void>>();
 
-  const rejectAllPending = (reason: string): void => {
+  const rejectAllPending = (reason: string, excludeId?: number): void => {
     for (const [id, entry] of pending) {
+      if (excludeId !== undefined && id === excludeId) continue;
       pending.delete(id);
       if (entry.cancelFlag) {
         Atomics.store(entry.cancelFlag, 0, 1);
@@ -97,12 +109,19 @@ function createWindowsWorkerAttachmentOpener(
     }
   };
 
-  const terminateWorker = (reason: string): void => {
-    const current = worker;
-    worker = null;
+  const terminateWorker = (reason: string, target?: Worker): void => {
+    const current = target ?? worker;
+    if (worker === current) {
+      worker = null;
+    }
     rejectAllPending(reason);
     if (current) {
-      current.terminate();
+      try {
+        current.terminate();
+      } catch {
+        void 0;
+      }
+      unrefWorker(current);
     }
   };
 
@@ -126,7 +145,7 @@ function createWindowsWorkerAttachmentOpener(
     };
     instance.onerror = (event: ErrorEvent) => {
       workerErrorMessage = event.message || "Windows attachment worker failed.";
-      terminateWorker(workerErrorMessage);
+      terminateWorker(workerErrorMessage, instance);
     };
     worker = instance;
     return instance;
@@ -289,10 +308,7 @@ function createWindowsWorkerAttachmentOpener(
               if (res.type === "shutdown_ok") {
                 shutdownAcked = true;
                 if (timedOut) {
-                  if (worker === current) {
-                    worker = null;
-                  }
-                  current.terminate();
+                  terminateWorker("Attachment opener closed after timeout.", current);
                 }
                 resolve();
                 return;
@@ -313,6 +329,7 @@ function createWindowsWorkerAttachmentOpener(
             } satisfies WinAttachmentWorkerRequest);
           } catch (postError) {
             pending.delete(reqId);
+            entry.callerSettled = true;
             reject(postError instanceof Error ? postError : new Error(String(postError)));
           }
         });
@@ -323,17 +340,23 @@ function createWindowsWorkerAttachmentOpener(
         const timeoutPromise = new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => {
             timedOut = true;
+            if (worker === current) {
+              worker = null;
+            }
+            const timeoutMessage = `Timed out after ${shutdownTimeoutMs}ms waiting for Windows attachment worker shutdown_ok confirmation.`;
+            rejectAllPending(timeoutMessage, reqId);
             unrefWorker(current);
-            reject(
-              new Error(
-                `Timed out after ${shutdownTimeoutMs}ms waiting for Windows attachment worker shutdown_ok confirmation.`,
-              ),
-            );
+            reject(new Error(timeoutMessage));
           }, shutdownTimeoutMs);
         });
 
         try {
           await Promise.race([allConfirmed, timeoutPromise]);
+        } catch (closeError) {
+          if (!timedOut) {
+            terminateWorker("Attachment opener shutdown failed.", current);
+          }
+          throw closeError;
         } finally {
           if (timer !== undefined) {
             clearTimeout(timer);
@@ -341,7 +364,7 @@ function createWindowsWorkerAttachmentOpener(
         }
 
         if (shutdownAcked) {
-          terminateWorker("Attachment opener closed.");
+          terminateWorker("Attachment opener closed.", current);
         }
       };
 
@@ -418,56 +441,115 @@ export function createPlatformAttachmentOpener(
     : createPosixAttachmentOpener();
 }
 
-export function extractRecentFiles(
-  events: readonly SessionEvent[],
-  pathPolicy: PathPolicyConfig,
-  query?: string,
-  limit = 20,
-): readonly RecentFileCandidate[] {
-  const succeededToolCalls = new Set<string>();
-  for (const ev of events) {
-    if (ev.type === "tool_result" && !ev.isError) {
-      succeededToolCalls.add(ev.callId);
-    }
-  }
+interface RankedFileCandidate {
+  readonly path: string;
+  readonly source: "tool" | "attachment";
+  readonly lastSeenSeq: number;
+  readonly orderRank: number;
+}
 
-  const byKey = new Map<string, RecentFileCandidate>();
-  const recordCandidate = (rawPath: string, source: "tool" | "attachment", seq: number): void => {
+function scanEventsIntoCandidates(
+  events: readonly SessionEvent[],
+  skipCarried: boolean,
+  startOrderRank: number,
+  byKey: Map<string, RankedFileCandidate>,
+): number {
+  let orderRank = startOrderRank;
+  const recordCandidate = (
+    rawPath: string,
+    source: "tool" | "attachment",
+    seq: number,
+    rank: number,
+  ): void => {
     const trimmed = rawPath.trim();
     if (trimmed.length === 0) return;
     const resolved = path.resolve(trimmed);
     const key = normalizePathKey(resolved);
     const prev = byKey.get(key);
-    if (!prev || seq >= prev.lastSeenSeq) {
-      byKey.set(key, { path: resolved, source, lastSeenSeq: seq });
+    if (!prev || rank >= prev.orderRank) {
+      byKey.set(key, { path: resolved, source, lastSeenSeq: seq, orderRank: rank });
     }
   };
 
+  let pendingBatchCalls: Map<
+    string,
+    Array<{ readonly paths: readonly string[]; readonly seq: number; readonly rank: number }>
+  > | null = null;
+
   for (const ev of events) {
-    if (ev.type === "user_message" && ev.attachedPaths) {
-      for (const attached of ev.attachedPaths) {
-        recordCandidate(attached, "attachment", ev.seq);
-      }
-    } else if (ev.type === "assistant_message" && ev.toolCalls) {
-      for (const call of ev.toolCalls) {
-        if (!succeededToolCalls.has(call.id)) continue;
-        const parsed = parseToolArguments(call.argumentsJson);
-        if (!parsed.ok) continue;
-        for (const key of PATH_ARG_KEYS) {
-          const val = parsed.value[key];
-          if (typeof val === "string" && val.trim().length > 0) {
-            recordCandidate(val, "tool", ev.seq);
+    if (skipCarried && ev.carriedFrom !== undefined) continue;
+    orderRank++;
+    const currentRank = orderRank;
+
+    if (ev.type === "tool_result") {
+      if (pendingBatchCalls) {
+        const queue = pendingBatchCalls.get(ev.callId);
+        if (queue && queue.length > 0) {
+          const matched = queue.shift();
+          if (queue.length === 0) {
+            pendingBatchCalls.delete(ev.callId);
+          }
+          if (pendingBatchCalls.size === 0) {
+            pendingBatchCalls = null;
+          }
+          if (matched && !ev.isError) {
+            for (const rawPath of matched.paths) {
+              recordCandidate(rawPath, "tool", matched.seq, matched.rank);
+            }
           }
         }
+      }
+      continue;
+    }
+
+    if (ev.type === "user_message" || ev.type === "assistant_message") {
+      pendingBatchCalls = null;
+    }
+
+    if (ev.type === "user_message" && ev.attachedPaths) {
+      for (const attached of ev.attachedPaths) {
+        recordCandidate(attached, "attachment", ev.seq, currentRank);
+      }
+    } else if (ev.type === "assistant_message" && ev.toolCalls && ev.toolCalls.length > 0) {
+      const batch = new Map<
+        string,
+        Array<{ readonly paths: readonly string[]; readonly seq: number; readonly rank: number }>
+      >();
+      for (const call of ev.toolCalls) {
+        const parsed = parseToolArguments(call.argumentsJson);
+        const paths: string[] = [];
+        if (parsed.ok) {
+          for (const key of PATH_ARG_KEYS) {
+            const val = parsed.value[key];
+            if (typeof val === "string" && val.trim().length > 0) {
+              paths.push(val);
+            }
+          }
+        }
+        const list = batch.get(call.id) ?? [];
+        list.push({ paths, seq: ev.seq, rank: currentRank });
+        batch.set(call.id, list);
+      }
+      if (batch.size > 0) {
+        pendingBatchCalls = batch;
       }
     }
   }
 
+  return orderRank;
+}
+
+function finalizeRecentCandidates(
+  byKey: Map<string, RankedFileCandidate>,
+  pathPolicy: PathPolicyConfig,
+  query?: string,
+  limit = 20,
+): readonly RecentFileCandidate[] {
   const normalizedQuery = query?.trim().toLowerCase() ?? "";
   const safeLimit = Math.max(1, limit);
 
   return [...byKey.values()]
-    .sort((a, b) => b.lastSeenSeq - a.lastSeenSeq)
+    .sort((a, b) => b.orderRank - a.orderRank)
     .filter((item) => {
       if (evaluatePathAccess(item.path, "read", pathPolicy).decision !== "allow") {
         return false;
@@ -477,7 +559,37 @@ export function extractRecentFiles(
       }
       return true;
     })
-    .slice(0, safeLimit);
+    .slice(0, safeLimit)
+    .map((item) => ({
+      path: item.path,
+      source: item.source,
+      lastSeenSeq: item.lastSeenSeq,
+    }));
+}
+
+export function extractRecentFiles(
+  events: readonly SessionEvent[],
+  pathPolicy: PathPolicyConfig,
+  query?: string,
+  limit = 20,
+): readonly RecentFileCandidate[] {
+  const byKey = new Map<string, RankedFileCandidate>();
+  scanEventsIntoCandidates(events, false, 0, byKey);
+  return finalizeRecentCandidates(byKey, pathPolicy, query, limit);
+}
+
+export function extractRecentFilesFromSegments(
+  segments: readonly SessionSegmentEvents[],
+  pathPolicy: PathPolicyConfig,
+  query?: string,
+  limit = 20,
+): readonly RecentFileCandidate[] {
+  const byKey = new Map<string, RankedFileCandidate>();
+  let orderRank = 0;
+  for (const seg of segments) {
+    orderRank = scanEventsIntoCandidates(seg.events, true, orderRank, byKey);
+  }
+  return finalizeRecentCandidates(byKey, pathPolicy, query, limit);
 }
 
 export interface NormalizeAttachmentsOptions {
@@ -489,6 +601,10 @@ export interface NormalizeAttachmentsOptions {
   readonly maxInlineAttachmentBytes?: number;
   readonly maxInlineAttachmentTokens?: number;
   readonly maxImageBytes?: number;
+  readonly maxAttachmentsPerTurn?: number;
+  readonly maxTotalInlineAttachmentBytes?: number;
+  readonly maxTotalInlineAttachmentTokens?: number;
+  readonly maxTotalImageBytes?: number;
   readonly fileOpener?: AttachmentFileOpener;
   readonly signal: AbortSignal;
 }
@@ -551,21 +667,44 @@ export async function normalizeAttachments(
   const maxInlineBytes = options.maxInlineAttachmentBytes ?? DEFAULT_MAX_INLINE_ATTACHMENT_BYTES;
   const maxInlineTokens = options.maxInlineAttachmentTokens ?? DEFAULT_MAX_INLINE_ATTACHMENT_TOKENS;
   const maxImageBytes = options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
+  const maxAttachmentsPerTurn =
+    options.maxAttachmentsPerTurn ?? DEFAULT_MAX_ATTACHMENTS_PER_TURN;
+  const maxTotalInlineBytes =
+    options.maxTotalInlineAttachmentBytes ?? DEFAULT_MAX_TOTAL_INLINE_ATTACHMENT_BYTES;
+  const maxTotalInlineTokens =
+    options.maxTotalInlineAttachmentTokens ?? DEFAULT_MAX_TOTAL_INLINE_ATTACHMENT_TOKENS;
+  const maxTotalImageBytes =
+    options.maxTotalImageBytes ?? DEFAULT_MAX_TOTAL_IMAGE_BYTES;
+
   assertValidByteLimit(maxInlineBytes, "maxInlineAttachmentBytes");
   assertValidByteLimit(maxImageBytes, "maxImageBytes");
+  assertValidCountLimit(maxInlineTokens, "maxInlineAttachmentTokens");
+  assertValidCountLimit(maxAttachmentsPerTurn, "maxAttachmentsPerTurn");
+  assertValidByteLimit(maxTotalInlineBytes, "maxTotalInlineAttachmentBytes");
+  assertValidCountLimit(maxTotalInlineTokens, "maxTotalInlineAttachmentTokens");
+  assertValidByteLimit(maxTotalImageBytes, "maxTotalImageBytes");
 
   if (attachments.length === 0) {
     return { textBlocks: [], images: [], attachedPaths: [] };
   }
+  if (attachments.length > maxAttachmentsPerTurn) {
+    throw new Error(
+      `Too many attachments in one turn (${attachments.length} > ${maxAttachmentsPerTurn}).`,
+    );
+  }
 
   const maxBase64Chars = Math.ceil((maxImageBytes * 4) / 3) + 4;
+  const maxRawBase64Chars = Math.ceil(maxBase64Chars * 1.5) + 64;
   const ownsOpener = options.fileOpener === undefined;
   const fileOpener = options.fileOpener ?? createPlatformAttachmentOpener();
   const openerVerifiesPolicy = fileOpener.verifiesPathPolicy === true;
 
   const textBlocks: string[] = [];
-  const images: ImageRef[] = [];
+  const stagedImages: ImageInput[] = [];
   const attachedPaths: string[] = [];
+  let usedInlineBytes = 0;
+  let usedInlineTokens = 0;
+  let usedImageBytes = 0;
 
   try {
     for (const att of attachments) {
@@ -575,6 +714,11 @@ export async function normalizeAttachments(
 
       switch (att.kind) {
         case "image_data": {
+          if (att.image.dataBase64.length > maxRawBase64Chars) {
+            throw new Error(
+              `Image attachment raw base64 input exceeds limit (${att.image.dataBase64.length} > ${maxRawBase64Chars}).`,
+            );
+          }
           const cleanBase64 = att.image.dataBase64.replace(/\s+/g, "");
           if (cleanBase64.length === 0) {
             throw new Error("Image attachment dataBase64 must not be empty.");
@@ -584,14 +728,24 @@ export async function normalizeAttachments(
               `Image attachment exceeds max encoded length (${cleanBase64.length} > ${maxBase64Chars}).`,
             );
           }
+          const remainingImageBytes = maxTotalImageBytes - usedImageBytes;
+          if (remainingImageBytes <= 0) {
+            throw new Error(
+              `Total image attachment bytes exceed per-turn budget (${maxTotalImageBytes} bytes).`,
+            );
+          }
           const bytes = Buffer.from(cleanBase64, "base64");
           validateImageBytes(bytes, att.image.mediaType, maxImageBytes, "image_data");
-          const ref = await persistImageBlob(
-            options.blobDir,
-            { mediaType: att.image.mediaType, dataBase64: bytes.toString("base64") },
-            options.sessionDir,
-          );
-          images.push(ref);
+          if (bytes.length > remainingImageBytes) {
+            throw new Error(
+              `Total image attachment bytes exceed per-turn budget (${usedImageBytes + bytes.length} > ${maxTotalImageBytes} bytes).`,
+            );
+          }
+          usedImageBytes += bytes.length;
+          stagedImages.push({
+            mediaType: att.image.mediaType,
+            dataBase64: bytes.toString("base64"),
+          });
           break;
         }
 
@@ -604,8 +758,15 @@ export async function normalizeAttachments(
           if (!openerVerifiesPolicy) {
             assertAllowedReadPath(resolved, options.pathPolicy);
           }
+          const remainingImageBytes = maxTotalImageBytes - usedImageBytes;
+          if (remainingImageBytes <= 0) {
+            throw new Error(
+              `Total image attachment bytes exceed per-turn budget (${maxTotalImageBytes} bytes).`,
+            );
+          }
+          const perFileLimit = Math.min(maxImageBytes, remainingImageBytes);
           const handle = await fileOpener.open(resolved, {
-            maxBytes: maxImageBytes,
+            maxBytes: perFileLimit,
             pathPolicy: options.pathPolicy,
             signal: options.signal,
           });
@@ -624,14 +785,18 @@ export async function normalizeAttachments(
                 `Image "${verifiedPath}" exceeds max image size (${handle.size} > ${maxImageBytes} bytes).`,
               );
             }
-            const bytes = await handle.readWithLimit(maxImageBytes);
+            if (handle.size > remainingImageBytes) {
+              throw new Error(
+                `Total image attachment bytes exceed per-turn budget (${usedImageBytes + handle.size} > ${maxTotalImageBytes} bytes).`,
+              );
+            }
+            const bytes = await handle.readWithLimit(perFileLimit);
             const mediaType = detectImageMediaType(bytes, verifiedPath);
-            const ref = await persistImageBlob(
-              options.blobDir,
-              { mediaType, dataBase64: bytes.toString("base64") },
-              options.sessionDir,
-            );
-            images.push(ref);
+            usedImageBytes += bytes.length;
+            stagedImages.push({
+              mediaType,
+              dataBase64: bytes.toString("base64"),
+            });
             attachedPaths.push(verifiedPath);
           } finally {
             await handle.close();
@@ -648,8 +813,10 @@ export async function normalizeAttachments(
           if (!openerVerifiesPolicy) {
             assertAllowedReadPath(resolved, options.pathPolicy);
           }
+          const remainingInlineBytes = maxTotalInlineBytes - usedInlineBytes;
+          const effectiveInlineByteLimit = Math.min(maxInlineBytes, Math.max(0, remainingInlineBytes));
           const handle = await fileOpener.open(resolved, {
-            maxBytes: maxInlineBytes,
+            maxBytes: Math.max(1, effectiveInlineByteLimit),
             pathPolicy: options.pathPolicy,
             signal: options.signal,
           });
@@ -670,7 +837,7 @@ export async function normalizeAttachments(
                 `Attachment path "${verifiedPath}" is neither a regular file nor a directory.`,
               );
             }
-            if (handle.size > maxInlineBytes) {
+            if (handle.size > maxInlineBytes || handle.size > remainingInlineBytes) {
               textBlocks.push(
                 `<attached_file path="${verifiedPath}" bytes="${handle.size}" note="File exceeds inline budget; use read_file with startLine/endLine to inspect." />`,
               );
@@ -678,7 +845,7 @@ export async function normalizeAttachments(
               break;
             }
 
-            const bytes = await handle.readWithLimit(maxInlineBytes);
+            const bytes = await handle.readWithLimit(effectiveInlineByteLimit);
             if (bytes.includes(0)) {
               textBlocks.push(
                 `<attached_binary_file path="${verifiedPath}" bytes="${bytes.length}" note="Binary file omitted from inline text." />`,
@@ -698,11 +865,14 @@ export async function normalizeAttachments(
               break;
             }
 
-            if (estimateTokens(decoded) > maxInlineTokens) {
+            const tokens = estimateTokens(decoded);
+            if (tokens > maxInlineTokens || usedInlineTokens + tokens > maxTotalInlineTokens) {
               textBlocks.push(
                 `<attached_file path="${verifiedPath}" bytes="${bytes.length}" note="File exceeds inline token budget; use read_file with startLine/endLine to inspect." />`,
               );
             } else {
+              usedInlineBytes += bytes.length;
+              usedInlineTokens += tokens;
               textBlocks.push(`<attached_file path="${verifiedPath}">\n${decoded}\n</attached_file>`);
             }
             attachedPaths.push(verifiedPath);
@@ -713,15 +883,23 @@ export async function normalizeAttachments(
         }
       }
     }
+
+    const images: ImageRef[] = [];
+    for (const img of stagedImages) {
+      if (options.signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      images.push(await persistImageBlob(options.blobDir, img, options.sessionDir));
+    }
+
+    return {
+      textBlocks,
+      images,
+      attachedPaths,
+    };
   } finally {
     if (ownsOpener) {
       await fileOpener.close?.();
     }
   }
-
-  return {
-    textBlocks,
-    images,
-    attachedPaths,
-  };
 }

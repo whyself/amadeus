@@ -1,9 +1,12 @@
 import { existsSync } from "node:fs";
 import {
   appendFile,
+  lstat,
   mkdir,
+  open,
   readdir,
   readFile,
+  realpath,
   rename,
   stat,
   unlink,
@@ -16,17 +19,20 @@ import {
   assertValidByteLimit,
   DEFAULT_MAX_IMAGE_BYTES,
   readFileWithByteLimit,
+  validateImageBytes,
 } from "../runtime/image-validation.ts";
 import type {
   CarriedFromRef,
   CarriedToolClearedState,
   EventEnvelope,
   ImageRef,
+  ReadSegmentsOptions,
   SessionEvent,
   SessionEventPayload,
   SessionLoadResult,
   SessionLoadWarning,
   SessionPointer,
+  SessionRecoveryReport,
   SessionSegmentEvents,
   SessionSegmentInfo,
 } from "./types.ts";
@@ -39,6 +45,22 @@ const IMAGE_EXTENSIONS: Readonly<Record<ImageMediaType, string>> = {
 };
 
 const SEGMENT_FILE_RE = /^(\d{4,})_\d{4}-\d{2}-\d{2}\.jsonl$/;
+const CANONICAL_SEGMENT_RELATIVE_RE = /^segments\/(\d{4,})_\d{4}-\d{2}-\d{2}\.jsonl$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+export class SessionLockError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "SessionLockError";
+  }
+}
+
+export class SessionRecoveryError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "SessionRecoveryError";
+  }
+}
 
 async function ensureDir(dirPath: string): Promise<void> {
   try {
@@ -64,6 +86,14 @@ async function writeAtomicText(filePath: string, content: string): Promise<void>
     await unlink(tmpPath).catch(() => {});
     throw error;
   }
+}
+
+function isPathInsideDir(resolvedBase: string, resolvedTarget: string): boolean {
+  const normalizedBase = process.platform === "win32" ? resolvedBase.toLowerCase() : resolvedBase;
+  const normalizedTarget =
+    process.platform === "win32" ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const rel = path.relative(normalizedBase, normalizedTarget);
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
 export async function persistImageBlob(
@@ -110,6 +140,7 @@ export async function persistImageBlob(
   return {
     path: storedPath,
     mediaType: image.mediaType,
+    sha256: fullHash,
   };
 }
 
@@ -122,18 +153,38 @@ export async function loadImageRef(
   const absPath = path.isAbsolute(ref.path)
     ? path.resolve(ref.path)
     : path.resolve(baseDir ?? process.cwd(), ref.path);
+  let targetPath = absPath;
   if (baseDir !== undefined) {
     const resolvedBase = path.resolve(baseDir);
-    const rel = path.relative(resolvedBase, absPath);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    if (!isPathInsideDir(resolvedBase, absPath)) {
       throw new Error(`Image ref "${ref.path}" escapes baseDir "${resolvedBase}".`);
     }
+    const realBase = await realpath(resolvedBase);
+    const realTarget = await realpath(absPath);
+    if (!isPathInsideDir(realBase, realTarget)) {
+      throw new Error(`Image ref "${ref.path}" resolves outside baseDir "${resolvedBase}".`);
+    }
+    targetPath = realTarget;
   }
-  const bytes = await readFileWithByteLimit(absPath, maxImageBytes, ref.path);
+  const bytes = await readFileWithByteLimit(targetPath, maxImageBytes, ref.path);
+  validateImageBytes(bytes, ref.mediaType, maxImageBytes, ref.path);
+  if (ref.sha256 !== undefined) {
+    if (!SHA256_HEX_RE.test(ref.sha256)) {
+      throw new Error(`Image ref "${ref.path}" has invalid sha256 digest.`);
+    }
+    const actualHash = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+    if (actualHash !== ref.sha256) {
+      throw new Error(`Image ref "${ref.path}" failed SHA-256 integrity verification.`);
+    }
+  }
   return {
     mediaType: ref.mediaType,
     dataBase64: bytes.toString("base64"),
   };
+}
+
+export interface AppendEventOptions {
+  readonly ts?: string;
 }
 
 export interface AppendTurnOptions {
@@ -228,6 +279,27 @@ function isStringArray(value: unknown): boolean {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
+function isImageRefArray(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  return value.every((item) => {
+    if (!isPlainObject(item)) return false;
+    if (typeof item["path"] !== "string" || item["path"].length === 0) return false;
+    const mediaType = item["mediaType"];
+    if (
+      mediaType !== "image/png" &&
+      mediaType !== "image/jpeg" &&
+      mediaType !== "image/webp" &&
+      mediaType !== "image/gif"
+    ) {
+      return false;
+    }
+    if (item["sha256"] !== undefined && typeof item["sha256"] !== "string") {
+      return false;
+    }
+    return true;
+  });
+}
+
 function hasValidPayload(value: Record<string, unknown>, type: SessionEventPayload["type"]): boolean {
   switch (type) {
     case "session_created":
@@ -263,7 +335,11 @@ function hasValidPayload(value: Record<string, unknown>, type: SessionEventPaylo
       return (
         typeof value["content"] === "string" &&
         typeof value["channel"] === "string" &&
-        (value["turnMetaLines"] === undefined || isStringArray(value["turnMetaLines"]))
+        (value["turnMetaLines"] === undefined || isStringArray(value["turnMetaLines"])) &&
+        (value["pluginTurnMetaCleared"] === undefined ||
+          typeof value["pluginTurnMetaCleared"] === "boolean") &&
+        (value["images"] === undefined || isImageRefArray(value["images"])) &&
+        (value["attachedPaths"] === undefined || isStringArray(value["attachedPaths"]))
       );
     case "assistant_message":
       return typeof value["content"] === "string" && typeof value["stopReason"] === "string";
@@ -273,7 +349,8 @@ function hasValidPayload(value: Record<string, unknown>, type: SessionEventPaylo
         typeof value["toolName"] === "string" &&
         typeof value["content"] === "string" &&
         typeof value["isError"] === "boolean" &&
-        isNonNegativeNumber(value["durationMs"])
+        isNonNegativeNumber(value["durationMs"]) &&
+        (value["images"] === undefined || isImageRefArray(value["images"]))
       );
     case "hook_blocked":
       return (
@@ -318,14 +395,17 @@ function formatSegmentRelativeFile(segment: number, date: Date): string {
   return `segments/${padded}_${formatIsoDate(date)}.jsonl`;
 }
 
+function normalizeRelativeSegmentFile(relativeFile: string): string {
+  return relativeFile.replaceAll("\\", "/");
+}
+
 function resolveSafeSegmentPath(sessionDir: string, relativeFile: string): string {
   const resolvedBase = path.resolve(sessionDir);
   if (path.isAbsolute(relativeFile)) {
     throw new Error(`Segment file "${relativeFile}" must be relative to sessionDir.`);
   }
   const absPath = path.resolve(resolvedBase, relativeFile);
-  const rel = path.relative(resolvedBase, absPath);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (!isPathInsideDir(resolvedBase, absPath)) {
     throw new Error(`Segment file "${relativeFile}" escapes sessionDir "${resolvedBase}".`);
   }
   return absPath;
@@ -338,6 +418,106 @@ function extractSegmentNumber(fileName: string): number | null {
   return Number.isInteger(parsed) && parsed >= 1 ? parsed : null;
 }
 
+async function assertSegmentsDirInsideSession(
+  sessionDir: string,
+  segmentsDir: string,
+): Promise<string | null> {
+  const resolvedSessionDir = path.resolve(sessionDir);
+  const resolvedSegmentsDir = path.resolve(segmentsDir);
+  if (!isPathInsideDir(resolvedSessionDir, resolvedSegmentsDir)) {
+    throw new SessionRecoveryError(
+      `Segments directory "${resolvedSegmentsDir}" escapes sessionDir "${resolvedSessionDir}".`,
+    );
+  }
+  let segLinkStat;
+  try {
+    segLinkStat = await lstat(resolvedSegmentsDir);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+  if (segLinkStat.isSymbolicLink()) {
+    throw new SessionRecoveryError(
+      `Segments directory "${resolvedSegmentsDir}" must not be a symlink or junction.`,
+    );
+  }
+  if (!segLinkStat.isDirectory()) {
+    throw new SessionRecoveryError(
+      `Segments path "${resolvedSegmentsDir}" is not a directory.`,
+    );
+  }
+  const realSessionDir = await realpath(resolvedSessionDir);
+  const realSegmentsDir = await realpath(resolvedSegmentsDir);
+  if (!isPathInsideDir(realSessionDir, realSegmentsDir)) {
+    throw new SessionRecoveryError(
+      `Segments directory "${resolvedSegmentsDir}" resolves outside sessionDir "${resolvedSessionDir}" via symlink or junction.`,
+    );
+  }
+  return realSegmentsDir;
+}
+
+async function resolveCanonicalSegmentFile(
+  sessionDir: string,
+  segmentsDir: string,
+  relativeFile: string,
+  expectedSegment: number,
+  requireExists: boolean,
+): Promise<{ readonly normalizedRelative: string; readonly filePath: string }> {
+  const normalizedRelative = normalizeRelativeSegmentFile(relativeFile);
+  const match = CANONICAL_SEGMENT_RELATIVE_RE.exec(normalizedRelative);
+  if (!match?.[1]) {
+    throw new SessionRecoveryError(
+      `Invalid segment file path "${relativeFile}": expected canonical "segments/NNNN_YYYY-MM-DD.jsonl".`,
+    );
+  }
+  const parsedSegment = Number(match[1]);
+  if (!Number.isInteger(parsedSegment) || parsedSegment !== expectedSegment) {
+    throw new SessionRecoveryError(
+      `Segment file "${normalizedRelative}" does not match expected segment #${expectedSegment}.`,
+    );
+  }
+  const filePath = resolveSafeSegmentPath(sessionDir, normalizedRelative);
+  const resolvedSegmentsDir = path.resolve(segmentsDir);
+  if (!isPathInsideDir(resolvedSegmentsDir, filePath)) {
+    throw new SessionRecoveryError(
+      `Segment file "${normalizedRelative}" escapes segments directory "${resolvedSegmentsDir}".`,
+    );
+  }
+  const realSegmentsDir = await assertSegmentsDirInsideSession(sessionDir, segmentsDir);
+  let fileLinkStat;
+  try {
+    fileLinkStat = await lstat(filePath);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      if (requireExists) {
+        throw new SessionRecoveryError(`Segment file "${normalizedRelative}" does not exist.`);
+      }
+      return { normalizedRelative, filePath };
+    }
+    throw error;
+  }
+  if (fileLinkStat.isSymbolicLink()) {
+    throw new SessionRecoveryError(
+      `Segment file "${normalizedRelative}" must not be a symlink.`,
+    );
+  }
+  if (!fileLinkStat.isFile()) {
+    throw new SessionRecoveryError(
+      `Segment path "${normalizedRelative}" is not a regular file.`,
+    );
+  }
+  const effectiveRealSegmentsDir = realSegmentsDir ?? (await realpath(resolvedSegmentsDir));
+  const realFilePath = await realpath(filePath);
+  if (!isPathInsideDir(effectiveRealSegmentsDir, realFilePath)) {
+    throw new SessionRecoveryError(
+      `Segment file "${normalizedRelative}" resolves outside segments directory via symlink.`,
+    );
+  }
+  return { normalizedRelative, filePath };
+}
+
 function cloneCarriedPayload(
   ev: Extract<SessionEvent, { type: "user_message" | "assistant_message" | "tool_result" }>,
 ): SessionEventPayload {
@@ -348,6 +528,9 @@ function cloneCarriedPayload(
         content: ev.content,
         channel: ev.channel,
         ...(ev.turnMetaLines !== undefined ? { turnMetaLines: [...ev.turnMetaLines] } : {}),
+        ...(ev.pluginTurnMetaCleared !== undefined
+          ? { pluginTurnMetaCleared: ev.pluginTurnMetaCleared }
+          : {}),
         ...(ev.images !== undefined ? { images: ev.images.map((img) => ({ ...img })) } : {}),
         ...(ev.attachedPaths !== undefined ? { attachedPaths: [...ev.attachedPaths] } : {}),
       };
@@ -375,6 +558,37 @@ function cloneCarriedPayload(
   }
 }
 
+interface LockFileRecord {
+  readonly version: 1;
+  readonly pid: number;
+  readonly instanceId: string;
+  readonly acquiredAt: string;
+}
+
+function parseLockRecord(raw: string): LockFileRecord | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  if (
+    parsed["version"] !== 1 ||
+    typeof parsed["pid"] !== "number" ||
+    typeof parsed["instanceId"] !== "string" ||
+    typeof parsed["acquiredAt"] !== "string"
+  ) {
+    return null;
+  }
+  return {
+    version: 1,
+    pid: parsed["pid"],
+    instanceId: parsed["instanceId"],
+    acquiredAt: parsed["acquiredAt"],
+  };
+}
+
 export class JsonlSessionStore {
   readonly filePath: string;
   private readonly now: () => Date;
@@ -400,6 +614,7 @@ export class JsonlSessionStore {
     readonly maxSeq: number;
     readonly lastId: string | null;
     readonly needsLeadingNewline: boolean;
+    readonly firstNonEmptyLineCorrupt: boolean;
   }> {
     let raw: string;
     try {
@@ -411,6 +626,7 @@ export class JsonlSessionStore {
           maxSeq: 0,
           lastId: null,
           needsLeadingNewline: false,
+          firstNonEmptyLineCorrupt: false,
         };
       }
       throw error;
@@ -429,16 +645,21 @@ export class JsonlSessionStore {
     const warnings: SessionLoadWarning[] = [];
     let maxSeq = 0;
     let lastId: string | null = null;
+    let seenFirstNonEmpty = false;
+    let firstNonEmptyLineCorrupt = false;
 
     for (let i = 0; i < lines.length; i++) {
       const trimmed = (lines[i] ?? "").trim();
       if (trimmed.length === 0) continue;
 
+      const isFirstNonEmpty = !seenFirstNonEmpty;
+      seenFirstNonEmpty = true;
       const isTrailingLine = i === lastNonEmptyIndex;
       let parsed: unknown;
       try {
         parsed = JSON.parse(trimmed);
       } catch (error) {
+        if (isFirstNonEmpty) firstNonEmptyLineCorrupt = true;
         warnings.push({
           line: i + 1,
           isTrailingLine,
@@ -448,6 +669,7 @@ export class JsonlSessionStore {
       }
 
       if (!isSessionEvent(parsed)) {
+        if (isFirstNonEmpty) firstNonEmptyLineCorrupt = true;
         warnings.push({
           line: i + 1,
           isTrailingLine,
@@ -468,10 +690,18 @@ export class JsonlSessionStore {
       maxSeq,
       lastId,
       needsLeadingNewline: raw.length > 0 && !raw.endsWith("\n"),
+      firstNonEmptyLineCorrupt,
     };
   }
 
-  async load(): Promise<SessionLoadResult> {
+  invalidateCursor(): void {
+    this.cursorSynced = false;
+  }
+
+  async loadDetailed(): Promise<{
+    readonly result: SessionLoadResult;
+    readonly firstNonEmptyLineCorrupt: boolean;
+  }> {
     const snapshot = await this.readSnapshot();
     if (!this.cursorSynced) {
       this.seq = snapshot.maxSeq;
@@ -479,7 +709,15 @@ export class JsonlSessionStore {
       this.needsLeadingNewline = snapshot.needsLeadingNewline;
       this.cursorSynced = true;
     }
-    return snapshot.result;
+    return {
+      result: snapshot.result,
+      firstNonEmptyLineCorrupt: snapshot.firstNonEmptyLineCorrupt,
+    };
+  }
+
+  async load(): Promise<SessionLoadResult> {
+    const detailed = await this.loadDetailed();
+    return detailed.result;
   }
 
   async loadAll(): Promise<readonly SessionEvent[]> {
@@ -507,29 +745,38 @@ export class JsonlSessionStore {
     return task;
   }
 
-  private writeEventsLocked(events: readonly SessionEvent[]): Promise<void> {
+  private async writeEventsLocked(events: readonly SessionEvent[]): Promise<void> {
     const prefix = this.needsLeadingNewline ? "\n" : "";
     const chunk = events.map((event) => `${JSON.stringify(event)}\n`).join("");
-    return appendFile(this.filePath, `${prefix}${chunk}`, "utf8").then(() => {
-      const last = events[events.length - 1];
-      if (last) {
-        this.seq = last.seq;
-        this.lastId = last.id;
-      }
-      this.needsLeadingNewline = false;
-    });
+    try {
+      await appendFile(this.filePath, `${prefix}${chunk}`, "utf8");
+    } catch (error) {
+      this.cursorSynced = false;
+      throw error;
+    }
+    const last = events[events.length - 1];
+    if (last) {
+      this.seq = last.seq;
+      this.lastId = last.id;
+    }
+    this.needsLeadingNewline = false;
   }
 
   append<TPayload extends SessionEventPayload>(
     payload: TPayload,
+    options?: AppendEventOptions,
   ): Promise<EventEnvelope & TPayload> {
     return this.enqueueWrite(async () => {
+      const ts = options?.ts ?? this.now().toISOString();
+      if (ts.trim().length === 0) {
+        throw new Error("Event timestamp must be a non-empty string.");
+      }
       const event: EventEnvelope & TPayload = {
         ...payload,
         id: crypto.randomUUID(),
         seq: this.seq + 1,
         parentId: this.lastId,
-        ts: this.now().toISOString(),
+        ts,
       };
       await this.writeEventsLocked([event]);
       return event;
@@ -630,12 +877,28 @@ export interface RotateSegmentResult {
   readonly nextFilePath: string;
 }
 
+interface InspectedCommittedChain {
+  readonly segments: readonly SessionSegmentEvents[];
+  readonly activeSegment: number;
+  readonly activeRelativeFile: string;
+  readonly activeFilePath: string;
+  readonly activeResult: SessionLoadResult;
+  readonly pointerExists: boolean;
+  readonly pointerCorrupt: boolean;
+  readonly rolledForward: boolean;
+  readonly needsPointerRepair: boolean;
+  readonly warnings: readonly string[];
+}
+
 export class SegmentedSessionStore {
   readonly sessionDir: string;
   readonly pointerPath: string;
   readonly segmentsDir: string;
   readonly blobDir: string;
+  readonly lockPath: string;
   private readonly now: () => Date;
+  private readonly instanceId = crypto.randomUUID();
+  private lockHeld = false;
   private activeSegment: number;
   private activeRelativeFile: string;
   private activeStore: JsonlSessionStore;
@@ -648,6 +911,7 @@ export class SegmentedSessionStore {
     this.pointerPath = path.join(this.sessionDir, "current.json");
     this.segmentsDir = path.join(this.sessionDir, "segments");
     this.blobDir = path.join(this.sessionDir, "blobs");
+    this.lockPath = path.join(this.sessionDir, ".host.lock");
     this.now = now;
     this.activeSegment = 1;
     this.activeRelativeFile = formatSegmentRelativeFile(1, this.now());
@@ -666,10 +930,23 @@ export class SegmentedSessionStore {
     };
   }
 
+  isLockHeld(): boolean {
+    return this.lockHeld;
+  }
+
   private setActivePointer(segment: number, relativeFile: string, persisted: boolean): void {
-    const filePath = resolveSafeSegmentPath(this.sessionDir, relativeFile);
+    const normalized = normalizeRelativeSegmentFile(relativeFile);
+    const filePath = resolveSafeSegmentPath(this.sessionDir, normalized);
+    if (
+      this.activeSegment === segment &&
+      this.activeRelativeFile === normalized &&
+      this.activeStore.filePath === filePath
+    ) {
+      this.pointerPersisted = persisted;
+      return;
+    }
     this.activeSegment = segment;
-    this.activeRelativeFile = relativeFile.replaceAll("\\", "/");
+    this.activeRelativeFile = normalized;
     this.activeStore = new JsonlSessionStore(filePath, this.now, this.sessionDir);
     this.pointerPersisted = persisted;
   }
@@ -684,13 +961,87 @@ export class SegmentedSessionStore {
     this.pointerPersisted = true;
   }
 
-  private async readPointerFile(): Promise<SessionPointer | null> {
+  private async acquireLockLocked(): Promise<void> {
+    if (this.lockHeld) return;
+    await ensureDir(this.sessionDir);
+    const record: LockFileRecord = {
+      version: 1,
+      pid: process.pid,
+      instanceId: this.instanceId,
+      acquiredAt: this.now().toISOString(),
+    };
+    try {
+      const handle = await open(this.lockPath, "wx");
+      try {
+        await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8");
+        await handle.close();
+      } catch (initError) {
+        await handle.close().catch(() => {});
+        await unlink(this.lockPath).catch(() => {});
+        throw initError;
+      }
+      this.lockHeld = true;
+    } catch (error) {
+      if (isErrnoException(error) && error.code === "EEXIST") {
+        let detail = "";
+        try {
+          const raw = await readFile(this.lockPath, "utf8");
+          const existing = parseLockRecord(raw);
+          if (existing) {
+            detail = ` (held by pid=${existing.pid}, instance=${existing.instanceId}, acquiredAt=${existing.acquiredAt})`;
+          }
+        } catch {
+          detail = "";
+        }
+        throw new SessionLockError(
+          `Session directory "${this.sessionDir}" is locked by "${this.lockPath}"${detail}. Stop the active writer or manually remove a stale lock file after confirming no writer is running.`,
+          error,
+        );
+      }
+      throw new SessionLockError(
+        `Failed to acquire session lock "${this.lockPath}": ${error instanceof Error ? error.message : String(error)}`,
+        error,
+      );
+    }
+  }
+
+  acquireLock(): Promise<void> {
+    return this.enqueue(() => this.acquireLockLocked());
+  }
+
+  releaseLock(): Promise<void> {
+    return this.enqueue(async () => {
+      if (!this.lockHeld) return;
+      try {
+        const raw = await readFile(this.lockPath, "utf8");
+        const existing = parseLockRecord(raw);
+        if (existing && existing.instanceId === this.instanceId) {
+          await unlink(this.lockPath);
+        }
+      } catch (error) {
+        if (!isErrnoException(error) || error.code !== "ENOENT") {
+          throw error;
+        }
+      } finally {
+        this.lockHeld = false;
+        this.pointerSynced = false;
+        this.pointerPersisted = false;
+        this.activeStore.invalidateCursor();
+      }
+    });
+  }
+
+  private async readPointerFile(): Promise<{
+    readonly exists: boolean;
+    readonly corrupt: boolean;
+    readonly pointer: SessionPointer | null;
+  }> {
     let raw: string;
     try {
       raw = await readFile(this.pointerPath, "utf8");
     } catch (error) {
       if (isErrnoException(error) && error.code === "ENOENT") {
-        return null;
+        return { exists: false, corrupt: false, pointer: null };
       }
       throw error;
     }
@@ -698,9 +1049,12 @@ export class SegmentedSessionStore {
     try {
       parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     } catch {
-      return null;
+      return { exists: true, corrupt: true, pointer: null };
     }
-    return isSessionPointer(parsed) ? parsed : null;
+    if (!isSessionPointer(parsed)) {
+      return { exists: true, corrupt: true, pointer: null };
+    }
+    return { exists: true, corrupt: false, pointer: parsed };
   }
 
   private async scanSegmentFiles(): Promise<readonly SessionSegmentInfo[]> {
@@ -736,61 +1090,300 @@ export class SegmentedSessionStore {
     return found;
   }
 
-  private async resolveActiveLocked(): Promise<SessionLoadResult> {
-    if (!this.pointerSynced) {
-      const pointer = await this.readPointerFile();
-      if (pointer) {
-        this.setActivePointer(pointer.activeSegment, pointer.activeFile, true);
-      } else {
-        const scanned = await this.scanSegmentFiles();
-        const latest = scanned[scanned.length - 1];
-        if (latest) {
-          this.setActivePointer(latest.segment, latest.relativeFile, false);
-          await this.persistPointerLocked();
-        } else {
-          this.setActivePointer(1, formatSegmentRelativeFile(1, this.now()), false);
-        }
-      }
-      this.pointerSynced = true;
+  private async inspectCommittedChain(): Promise<InspectedCommittedChain> {
+    await assertSegmentsDirInsideSession(this.sessionDir, this.segmentsDir);
+    const pointerRead = await this.readPointerFile();
+    const scanned = await this.scanSegmentFiles();
+    const warnings: string[] = [];
+
+    if (pointerRead.corrupt) {
+      warnings.push(`Corrupt session pointer "${this.pointerPath}" will be ignored.`);
     }
 
-    let loaded = await this.activeStore.load();
-    const visited = new Set<string>([this.activeRelativeFile]);
+    if (scanned.length === 0) {
+      if (pointerRead.pointer) {
+        if (pointerRead.pointer.activeSegment !== 1) {
+          throw new SessionRecoveryError(
+            `Session pointer targets segment #${pointerRead.pointer.activeSegment} ("${pointerRead.pointer.activeFile}"), but no segment files exist.`,
+          );
+        }
+        const { normalizedRelative, filePath } = await resolveCanonicalSegmentFile(
+          this.sessionDir,
+          this.segmentsDir,
+          pointerRead.pointer.activeFile,
+          1,
+          false,
+        );
+        return {
+          segments: [],
+          activeSegment: 1,
+          activeRelativeFile: normalizedRelative,
+          activeFilePath: filePath,
+          activeResult: { events: [], warnings: [] },
+          pointerExists: true,
+          pointerCorrupt: false,
+          rolledForward: false,
+          needsPointerRepair: false,
+          warnings,
+        };
+      }
+      const initialRelative =
+        this.activeSegment === 1
+          ? this.activeRelativeFile
+          : formatSegmentRelativeFile(1, this.now());
+      return {
+        segments: [],
+        activeSegment: 1,
+        activeRelativeFile: initialRelative,
+        activeFilePath: resolveSafeSegmentPath(this.sessionDir, initialRelative),
+        activeResult: { events: [], warnings: [] },
+        pointerExists: pointerRead.exists,
+        pointerCorrupt: pointerRead.corrupt,
+        rolledForward: false,
+        needsPointerRepair: pointerRead.corrupt,
+        warnings,
+      };
+    }
+
+    const roots = scanned.filter((item) => item.segment === 1);
+    if (roots.length === 0) {
+      throw new SessionRecoveryError(
+        `Session directory "${this.sessionDir}" has segment files without root segment #1.`,
+      );
+    }
+    if (roots.length > 1) {
+      const files = roots.map((r) => r.relativeFile).join(", ");
+      throw new SessionRecoveryError(
+        `Ambiguous root segment #1 files in "${this.sessionDir}": ${files}.`,
+      );
+    }
+
+    const root = roots[0];
+    if (!root) {
+      throw new SessionRecoveryError("Unexpected empty root segment list.");
+    }
+
+    const committed: SessionSegmentEvents[] = [];
+    const committedFiles = new Set<string>();
+    let currentInfo: SessionSegmentInfo = root;
+    let preloadedLoaded: SessionLoadResult | null = null;
 
     while (true) {
-      let sealed: Extract<SessionEvent, { type: "segment_sealed" }> | null = null;
-      for (let i = loaded.events.length - 1; i >= 0; i--) {
-        const ev = loaded.events[i];
-        if (ev?.type === "segment_sealed") {
-          sealed = ev;
-          break;
+      if (committedFiles.has(currentInfo.relativeFile)) {
+        throw new SessionRecoveryError(
+          `Cycle detected in segment seal chain at "${currentInfo.relativeFile}".`,
+        );
+      }
+      let loaded: SessionLoadResult;
+      if (preloadedLoaded !== null) {
+        loaded = preloadedLoaded;
+        preloadedLoaded = null;
+      } else {
+        await resolveCanonicalSegmentFile(
+          this.sessionDir,
+          this.segmentsDir,
+          currentInfo.relativeFile,
+          currentInfo.segment,
+          true,
+        );
+        const store =
+          currentInfo.relativeFile === this.activeRelativeFile
+            ? this.activeStore
+            : new JsonlSessionStore(currentInfo.filePath, this.now, this.sessionDir);
+        loaded = await store.load();
+      }
+
+      for (const warn of loaded.warnings) {
+        if (!warn.isTrailingLine) {
+          warnings.push(
+            `Corrupt middle line ${warn.line} in "${currentInfo.relativeFile}": ${warn.reason}`,
+          );
         }
       }
-      if (!sealed) break;
-      const normalizedNext = sealed.nextFile.replaceAll("\\", "/");
-      if (visited.has(normalizedNext)) break;
-      const nextAbs = resolveSafeSegmentPath(this.sessionDir, normalizedNext);
-      if (!existsSync(nextAbs)) break;
 
-      const candidateStore = new JsonlSessionStore(nextAbs, this.now, this.sessionDir);
-      const candidateLoad = await candidateStore.load();
-      if (
-        !candidateLoad.events.some(
-          (ev) => ev.type === "segment_started" && ev.segment === sealed.nextSegment,
-        )
-      ) {
+      const sealedIndices: number[] = [];
+      for (let i = 0; i < loaded.events.length; i++) {
+        if (loaded.events[i]?.type === "segment_sealed") {
+          sealedIndices.push(i);
+        }
+      }
+
+      if (sealedIndices.length > 1) {
+        throw new SessionRecoveryError(
+          `Segment #${currentInfo.segment} ("${currentInfo.relativeFile}") contains multiple segment_sealed records.`,
+        );
+      }
+
+      const sealedIdx = sealedIndices[0];
+      if (sealedIdx === undefined) {
+        committedFiles.add(currentInfo.relativeFile);
+        committed.push({
+          segment: currentInfo.segment,
+          relativeFile: currentInfo.relativeFile,
+          filePath: currentInfo.filePath,
+          sealed: false,
+          events: loaded.events,
+          warnings: loaded.warnings,
+        });
         break;
       }
 
-      visited.add(normalizedNext);
-      this.activeSegment = sealed.nextSegment;
-      this.activeRelativeFile = normalizedNext;
-      this.activeStore = candidateStore;
-      await this.persistPointerLocked();
-      loaded = candidateLoad;
+      if (sealedIdx !== loaded.events.length - 1) {
+        throw new SessionRecoveryError(
+          `Segment #${currentInfo.segment} ("${currentInfo.relativeFile}") has events after segment_sealed.`,
+        );
+      }
+
+      const sealedEvent = loaded.events[sealedIdx];
+      if (!sealedEvent || sealedEvent.type !== "segment_sealed") {
+        throw new SessionRecoveryError(
+          `Invalid segment_sealed record in "${currentInfo.relativeFile}".`,
+        );
+      }
+
+      if (sealedEvent.segment !== currentInfo.segment) {
+        throw new SessionRecoveryError(
+          `Segment #${currentInfo.segment} ("${currentInfo.relativeFile}") has mismatched segment_sealed.segment=${sealedEvent.segment}.`,
+        );
+      }
+      if (sealedEvent.nextSegment !== currentInfo.segment + 1) {
+        throw new SessionRecoveryError(
+          `Segment #${currentInfo.segment} ("${currentInfo.relativeFile}") seals into non-consecutive segment #${sealedEvent.nextSegment}.`,
+        );
+      }
+
+      const { normalizedRelative: nextRelative, filePath: nextFilePath } =
+        await resolveCanonicalSegmentFile(
+          this.sessionDir,
+          this.segmentsDir,
+          sealedEvent.nextFile,
+          sealedEvent.nextSegment,
+          true,
+        );
+
+      const nextStore =
+        nextRelative === this.activeRelativeFile
+          ? this.activeStore
+          : new JsonlSessionStore(nextFilePath, this.now, this.sessionDir);
+      const nextDetailed = await nextStore.loadDetailed();
+      const firstNextEvent = nextDetailed.result.events[0];
+      if (
+        nextDetailed.firstNonEmptyLineCorrupt ||
+        !firstNextEvent ||
+        firstNextEvent.type !== "segment_started" ||
+        firstNextEvent.segment !== sealedEvent.nextSegment ||
+        firstNextEvent.prevSegment !== currentInfo.segment ||
+        normalizeRelativeSegmentFile(firstNextEvent.prevFile) !== currentInfo.relativeFile ||
+        firstNextEvent.coveredUpToSeq !== sealedEvent.coveredUpToSeq ||
+        firstNextEvent.handoffSummary !== sealedEvent.handoffSummary ||
+        firstNextEvent.compactionModel !== sealedEvent.compactionModel
+      ) {
+        throw new SessionRecoveryError(
+          `Segment #${sealedEvent.nextSegment} ("${nextRelative}") fails back-link verification against "${currentInfo.relativeFile}".`,
+        );
+      }
+
+      committedFiles.add(currentInfo.relativeFile);
+      committed.push({
+        segment: currentInfo.segment,
+        relativeFile: currentInfo.relativeFile,
+        filePath: currentInfo.filePath,
+        sealed: true,
+        events: loaded.events,
+        warnings: loaded.warnings,
+      });
+
+      preloadedLoaded = nextDetailed.result;
+      currentInfo = {
+        segment: sealedEvent.nextSegment,
+        relativeFile: nextRelative,
+        filePath: nextFilePath,
+      };
     }
 
-    return loaded;
+    for (const fileInfo of scanned) {
+      if (!committedFiles.has(fileInfo.relativeFile)) {
+        warnings.push(
+          `Uncommitted orphan candidate segment file "${fileInfo.relativeFile}" was ignored.`,
+        );
+      }
+    }
+
+    const tail = committed[committed.length - 1];
+    if (!tail) {
+      throw new SessionRecoveryError("Committed segment chain unexpectedly empty.");
+    }
+
+    let rolledForward = false;
+    let needsPointerRepair = false;
+
+    if (!pointerRead.exists || pointerRead.corrupt || !pointerRead.pointer) {
+      needsPointerRepair = true;
+    } else {
+      const pointerFile = normalizeRelativeSegmentFile(pointerRead.pointer.activeFile);
+      const matched = committed.find(
+        (seg) =>
+          seg.segment === pointerRead.pointer?.activeSegment && seg.relativeFile === pointerFile,
+      );
+      if (!matched) {
+        throw new SessionRecoveryError(
+          `Session pointer "${this.pointerPath}" targets uncommitted or mismatched segment #${pointerRead.pointer.activeSegment} ("${pointerFile}").`,
+        );
+      }
+      if (matched.segment < tail.segment) {
+        rolledForward = true;
+        needsPointerRepair = true;
+      }
+    }
+
+    return {
+      segments: committed,
+      activeSegment: tail.segment,
+      activeRelativeFile: tail.relativeFile,
+      activeFilePath: tail.filePath,
+      activeResult: { events: tail.events, warnings: tail.warnings },
+      pointerExists: pointerRead.exists,
+      pointerCorrupt: pointerRead.corrupt,
+      rolledForward,
+      needsPointerRepair,
+      warnings,
+    };
+  }
+
+  private async recoverLocked(): Promise<{
+    readonly chain: InspectedCommittedChain;
+    readonly recoveredPointer: boolean;
+  }> {
+    this.activeStore.invalidateCursor();
+    const chain = await this.inspectCommittedChain();
+    this.setActivePointer(
+      chain.activeSegment,
+      chain.activeRelativeFile,
+      chain.pointerExists && !chain.needsPointerRepair,
+    );
+    this.activeStore.invalidateCursor();
+    this.pointerSynced = true;
+
+    let recoveredPointer = false;
+    if (chain.segments.length > 0 && chain.needsPointerRepair) {
+      await this.persistPointerLocked();
+      recoveredPointer = true;
+    }
+    return { chain, recoveredPointer };
+  }
+
+  openAndRecover(): Promise<SessionRecoveryReport> {
+    return this.enqueue(async () => {
+      await this.acquireLockLocked();
+      const { chain, recoveredPointer } = await this.recoverLocked();
+      return {
+        activeSegment: chain.activeSegment,
+        activeFile: chain.activeRelativeFile,
+        rolledForward: chain.rolledForward,
+        recoveredPointer,
+        warnings: chain.warnings,
+      };
+    });
   }
 
   private enqueue<T>(work: () => Promise<T>): Promise<T> {
@@ -803,7 +1396,15 @@ export class SegmentedSessionStore {
   }
 
   loadActive(): Promise<SessionLoadResult> {
-    return this.enqueue(() => this.resolveActiveLocked());
+    return this.enqueue(async () => {
+      const chain = await this.inspectCommittedChain();
+      this.setActivePointer(
+        chain.activeSegment,
+        chain.activeRelativeFile,
+        chain.pointerExists && !chain.needsPointerRepair,
+      );
+      return chain.activeResult;
+    });
   }
 
   async loadAll(): Promise<readonly SessionEvent[]> {
@@ -811,26 +1412,29 @@ export class SegmentedSessionStore {
     return result.events;
   }
 
-  loadAllSegments(): Promise<readonly SessionSegmentEvents[]> {
+  loadAllSegments(options?: ReadSegmentsOptions): Promise<readonly SessionSegmentEvents[]> {
     return this.enqueue(async () => {
-      await this.resolveActiveLocked();
-      const files = await this.scanSegmentFiles();
-      const results: SessionSegmentEvents[] = [];
-      for (const info of files) {
-        const store =
-          info.relativeFile === this.activeRelativeFile
-            ? this.activeStore
-            : new JsonlSessionStore(info.filePath, this.now, this.sessionDir);
-        const loaded = await store.load();
-        results.push({
-          segment: info.segment,
-          relativeFile: info.relativeFile,
-          filePath: info.filePath,
-          events: loaded.events,
-          warnings: loaded.warnings,
-        });
+      const chain = await this.inspectCommittedChain();
+      this.setActivePointer(
+        chain.activeSegment,
+        chain.activeRelativeFile,
+        chain.pointerExists && !chain.needsPointerRepair,
+      );
+      let filtered = chain.segments;
+      if (options?.sealedOnly === true) {
+        filtered = filtered.filter((seg) => seg.sealed);
       }
-      return results;
+      if (options?.afterSegment !== undefined) {
+        const after = options.afterSegment;
+        filtered = filtered.filter((seg) => seg.segment > after);
+      }
+      if (options?.limit !== undefined) {
+        if (!Number.isInteger(options.limit) || options.limit < 1) {
+          throw new Error(`Invalid readSegments limit: ${options.limit}.`);
+        }
+        filtered = filtered.slice(0, options.limit);
+      }
+      return filtered;
     });
   }
 
@@ -846,12 +1450,20 @@ export class SegmentedSessionStore {
     return merged;
   }
 
+  private async ensureReadyForWriteLocked(): Promise<void> {
+    await this.acquireLockLocked();
+    if (!this.pointerSynced) {
+      await this.recoverLocked();
+    }
+  }
+
   append<TPayload extends SessionEventPayload>(
     payload: TPayload,
+    options?: AppendEventOptions,
   ): Promise<EventEnvelope & TPayload> {
     return this.enqueue(async () => {
-      await this.resolveActiveLocked();
-      const event = await this.activeStore.append(payload);
+      await this.ensureReadyForWriteLocked();
+      const event = await this.activeStore.append(payload, options);
       if (!this.pointerPersisted) {
         await this.persistPointerLocked();
       }
@@ -862,7 +1474,7 @@ export class SegmentedSessionStore {
   appendBatch(payloads: readonly SessionEventPayload[]): Promise<readonly SessionEvent[]> {
     if (payloads.length === 0) return Promise.resolve([]);
     return this.enqueue(async () => {
-      await this.resolveActiveLocked();
+      await this.ensureReadyForWriteLocked();
       const written = await this.activeStore.appendBatch(payloads);
       if (!this.pointerPersisted) {
         await this.persistPointerLocked();
@@ -876,7 +1488,7 @@ export class SegmentedSessionStore {
     options?: Readonly<Record<string, string>> | AppendTurnOptions,
   ): Promise<readonly SessionEvent[]> {
     return this.enqueue(async () => {
-      await this.resolveActiveLocked();
+      await this.ensureReadyForWriteLocked();
       const written = await this.activeStore.appendTurn(turn, options);
       if (!this.pointerPersisted) {
         await this.persistPointerLocked();
@@ -887,13 +1499,20 @@ export class SegmentedSessionStore {
 
   rotateSegment(params: RotateSegmentParams): Promise<RotateSegmentResult> {
     return this.enqueue(async () => {
-      await this.resolveActiveLocked();
+      await this.ensureReadyForWriteLocked();
 
       const previousSegment = this.activeSegment;
       const previousFile = this.activeRelativeFile;
+      const previousFilePath = this.activeStore.filePath;
       const nextSegment = previousSegment + 1;
       const nextFile = formatSegmentRelativeFile(nextSegment, this.now());
       const nextFilePath = resolveSafeSegmentPath(this.sessionDir, nextFile);
+
+      if (existsSync(nextFilePath)) {
+        throw new SessionRecoveryError(
+          `Refusing to overwrite existing candidate segment file "${nextFile}".`,
+        );
+      }
 
       const newSegmentEvents: SessionEvent[] = [];
       let nextSeq = 0;
@@ -992,7 +1611,28 @@ export class SegmentedSessionStore {
           },
         ]);
       } catch (sealError) {
-        await unlink(nextFilePath).catch(() => {});
+        this.pointerSynced = false;
+        this.activeStore.invalidateCursor();
+        let confirmedUnsealed = false;
+        try {
+          const verifyStore = new JsonlSessionStore(previousFilePath, this.now, this.sessionDir);
+          const verifyLoad = await verifyStore.load();
+          const hasMatchingSeal = verifyLoad.events.some(
+            (ev) =>
+              ev.type === "segment_sealed" &&
+              ev.segment === previousSegment &&
+              ev.nextSegment === nextSegment &&
+              normalizeRelativeSegmentFile(ev.nextFile) === nextFile,
+          );
+          if (!hasMatchingSeal && verifyLoad.warnings.length === 0) {
+            confirmedUnsealed = true;
+          }
+        } catch {
+          confirmedUnsealed = false;
+        }
+        if (confirmedUnsealed) {
+          await unlink(nextFilePath).catch(() => {});
+        }
         throw sealError;
       }
 

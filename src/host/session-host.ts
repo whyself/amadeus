@@ -10,7 +10,7 @@ import { assemblePrompt, formatIsoDate, freezePrefix } from "../context/prefix.t
 import type { FrozenPrefix } from "../context/prefix.ts";
 import { runAgentLoop } from "../core/agent-loop.ts";
 import { totalInputTokens } from "../core/types.ts";
-import type { AgentLoopEvent, TurnRecord } from "../core/types.ts";
+import type { AgentLoopEvent, SystemBlock, TurnRecord } from "../core/types.ts";
 import { createRuntimeBridge } from "../runtime/bridge.ts";
 import { createBuiltinToolsPlugin } from "../runtime/builtin-tools.ts";
 import type { BuiltinToolsOptions } from "../runtime/builtin-tools.ts";
@@ -20,9 +20,15 @@ import { ToolRegistry } from "../runtime/tool-registry.ts";
 import type {
   ApprovalRequest,
   ApprovalResponse,
+  AskRule,
+  DenyRule,
   Disposer,
+  LifecycleHookMap,
+  LifecycleHookName,
   PermissionMode,
   ToolDefinition,
+  ToolExecutionContext,
+  TurnPermissionOverride,
 } from "../runtime/types.ts";
 import {
   findLatestRequestHeader,
@@ -32,6 +38,7 @@ import {
 } from "../session/projector.ts";
 import { SegmentedSessionStore } from "../session/store.ts";
 import type {
+  ReadSegmentsOptions,
   RequestHeaderReason,
   RequestHeaderSnapshot,
   SessionEvent,
@@ -39,7 +46,7 @@ import type {
 } from "../session/types.ts";
 import {
   createPlatformAttachmentOpener,
-  extractRecentFiles,
+  extractRecentFilesFromSegments,
   normalizeAttachments,
 } from "./attachments.ts";
 import {
@@ -63,6 +70,9 @@ import type {
   JsonObject,
   JsonValue,
   PendingApprovalView,
+  PluginControlOptions,
+  PluginMeta,
+  PrefixProvider,
   PrefixRefreshUrgency,
   RecentFileCandidate,
   RunCommandOptions,
@@ -70,7 +80,9 @@ import type {
   SendMessageReceipt,
   SessionHost,
   SessionHostConfig,
+  SlashCommandDefinition,
   SubscribeOptions,
+  TurnMetaProvider,
   TurnOutcome,
   TurnTightenPolicy,
   UserAttachment,
@@ -89,6 +101,55 @@ interface PluginListenerEntry {
   active: boolean;
 }
 
+interface PrefixProviderEntry {
+  readonly source: string;
+  readonly pluginOrder: number;
+  readonly regIndex: number;
+  readonly provider: PrefixProvider;
+  active: boolean;
+}
+
+interface TurnMetaProviderEntry {
+  readonly source: string;
+  readonly pluginOrder: number;
+  readonly regIndex: number;
+  readonly provider: TurnMetaProvider;
+  active: boolean;
+}
+
+interface CommandOrigin {
+  readonly commandId: string;
+  readonly isHost: boolean;
+  readonly source: string;
+  readonly activationSeq: number;
+}
+
+interface ActiveCommandRecord {
+  readonly commandId: string;
+  readonly isHost: boolean;
+  readonly source: string;
+  readonly activationSeq: number;
+  readonly controller: AbortController;
+  promise: Promise<CommandResult> | null;
+}
+
+interface ManagedPluginEntry {
+  readonly name: string;
+  readonly plugin: HostPlugin;
+  readonly order: number;
+  enabled: boolean;
+  active: boolean;
+  activationSeq: number;
+  slotDisposers: Disposer[];
+  userDisposers: Disposer[];
+  revokeWrites: (() => void) | null;
+  closeDispose: (() => void) | null;
+  toolNames: string[];
+  commandNames: string[];
+  prefixProviderCount: number;
+  turnMetaProviderCount: number;
+}
+
 interface PendingApprovalEntry {
   readonly view: PendingApprovalView;
   settled: boolean;
@@ -99,6 +160,7 @@ interface QueuedTurnTask {
   readonly kind: "turn";
   readonly turnId: string;
   readonly text: string;
+  readonly skipInlineExpand: boolean;
   readonly attachments: readonly UserAttachment[];
   readonly correlationMeta: JsonObject | undefined;
   readonly channel: string;
@@ -108,20 +170,174 @@ interface QueuedTurnTask {
 
 interface QueuedCompactTask {
   readonly kind: "compact";
+  readonly origin?: CommandOrigin;
   readonly resolve: (result: PressureReliefResult) => void;
   readonly reject: (error: unknown) => void;
   settled: boolean;
 }
 
-type ScheduledTask = QueuedTurnTask | QueuedCompactTask;
+type QueuedPluginTask =
+  | {
+      readonly kind: "plugin_load";
+      readonly pluginName: string;
+      readonly plugin: HostPlugin;
+      readonly prefixRefresh: PrefixRefreshUrgency;
+      readonly origin?: CommandOrigin;
+      readonly resolve: () => void;
+      readonly reject: (error: unknown) => void;
+      settled: boolean;
+    }
+  | {
+      readonly kind: "plugin_unload";
+      readonly pluginName: string;
+      readonly prefixRefresh: PrefixRefreshUrgency;
+      readonly origin?: CommandOrigin;
+      readonly resolve: (removed: boolean) => void;
+      readonly reject: (error: unknown) => void;
+      settled: boolean;
+    }
+  | {
+      readonly kind: "plugin_set_enabled";
+      readonly pluginName: string;
+      readonly enabled: boolean;
+      readonly prefixRefresh: PrefixRefreshUrgency;
+      readonly origin?: CommandOrigin;
+      readonly resolve: (changed: boolean) => void;
+      readonly reject: (error: unknown) => void;
+      settled: boolean;
+    };
+
+type ScheduledTask = QueuedTurnTask | QueuedCompactTask | QueuedPluginTask;
+
+type StagedHookEntry = {
+  [K in LifecycleHookName]: {
+    readonly name: K;
+    readonly handler: LifecycleHookMap[K];
+  };
+}[LifecycleHookName];
+
+type StagedPluginBroadcastEvent = Extract<
+  HostEvent,
+  { readonly type: "notification" | "plugin_event" }
+>;
+
+interface PluginEventGuard {
+  readonly source: string;
+  readonly activationSeq: number;
+}
+
+interface PendingEventItem {
+  readonly event: HostEvent;
+  readonly pluginGuard?: PluginEventGuard;
+}
+
+interface ActivationImpact {
+  readonly touchedTools: boolean;
+  readonly touchedPrefixProviders: boolean;
+  readonly touchedTurnMeta: boolean;
+  readonly activationSeq: number;
+  readonly stagedEvents: readonly StagedPluginBroadcastEvent[];
+  readonly markPublished: () => void;
+}
+
+interface DeactivationImpact {
+  readonly touchedTools: boolean;
+  readonly touchedPrefixProviders: boolean;
+  readonly touchedTurnMeta: boolean;
+}
 
 const DEFAULT_TRUSTED_CHANNELS: readonly string[] = ["cli", "desktop", "web_local"];
+const EMPTY_PLUGIN_META_LIST: readonly PluginMeta[] = Object.freeze([]);
+const DEFAULT_TURN_META_TIMEOUT_MS = 3_000;
+const MAX_TURN_META_LINE_CHARS = 512;
+const MAX_TURN_META_TOTAL_CHARS = 4_096;
+const PLUGIN_EVENT_TOPIC_RE = /^[a-z][a-z0-9._:-]{0,127}$/;
+
+function assertValidPluginEventTopic(topic: string): void {
+  if (typeof topic !== "string" || !PLUGIN_EVENT_TOPIC_RE.test(topic)) {
+    throw new Error(
+      `Invalid plugin event topic "${String(topic)}": expected match for ${PLUGIN_EVENT_TOPIC_RE.source}.`,
+    );
+  }
+}
+
+function assertValidPluginName(name: string, label = "Plugin name"): void {
+  if (typeof name !== "string" || name.length === 0 || name !== name.trim()) {
+    throw new Error(`${label} must be a non-empty string without leading or trailing whitespace.`);
+  }
+  if (name === "host") {
+    throw new Error(`${label} "host" is reserved.`);
+  }
+}
+
+function cloneRule<TRule extends DenyRule | AskRule>(rule: TRule, label: string): TRule {
+  if (typeof rule !== "object" || rule === null) {
+    throw new Error(`Invalid ${label}: expected rule object.`);
+  }
+  if (typeof rule.tool !== "string" || rule.tool.trim().length === 0) {
+    throw new Error(`Invalid ${label}: "tool" must be a non-empty string.`);
+  }
+  if (typeof rule.reason !== "string") {
+    throw new Error(`Invalid ${label}: "reason" must be a string.`);
+  }
+  if (rule.argPattern !== undefined && !(rule.argPattern instanceof RegExp)) {
+    throw new Error(`Invalid ${label}: "argPattern" must be a RegExp when provided.`);
+  }
+  const cloned = {
+    tool: rule.tool,
+    reason: rule.reason,
+    ...(rule.argPattern !== undefined
+      ? { argPattern: new RegExp(rule.argPattern.source, rule.argPattern.flags) }
+      : {}),
+  };
+  return Object.freeze(cloned) as TRule;
+}
 
 function cloneTurnPolicy(policy: TurnTightenPolicy | undefined): TurnTightenPolicy | undefined {
   if (!policy) return undefined;
+  if (typeof policy !== "object" || policy === null) {
+    throw new Error("Invalid turnPolicy: expected an object.");
+  }
+  let clonedDeny: readonly DenyRule[] | undefined;
+  if (policy.deny !== undefined) {
+    if (!Array.isArray(policy.deny)) {
+      throw new Error('Invalid turnPolicy: "deny" must be an array.');
+    }
+    clonedDeny = Object.freeze(policy.deny.map((rule, idx) => cloneRule(rule, `deny[${idx}]`)));
+  }
+  let clonedAsk: readonly AskRule[] | undefined;
+  if (policy.ask !== undefined) {
+    if (!Array.isArray(policy.ask)) {
+      throw new Error('Invalid turnPolicy: "ask" must be an array.');
+    }
+    clonedAsk = Object.freeze(policy.ask.map((rule, idx) => cloneRule(rule, `ask[${idx}]`)));
+  }
+  return Object.freeze({
+    ...(clonedDeny ? { deny: clonedDeny } : {}),
+    ...(clonedAsk ? { ask: clonedAsk } : {}),
+  });
+}
+
+function mergeTurnPermissionOverride(
+  untrustedBase: TurnTightenPolicy | undefined,
+  turnSnapshot: TurnTightenPolicy | undefined,
+  trusted: boolean,
+): TurnPermissionOverride | undefined {
+  if (trusted) {
+    return turnSnapshot;
+  }
+  const deny: DenyRule[] = [
+    ...(untrustedBase?.deny ?? []),
+    ...(turnSnapshot?.deny ?? []),
+  ];
+  const ask: AskRule[] = [
+    ...(untrustedBase?.ask ?? []),
+    ...(turnSnapshot?.ask ?? []),
+  ];
   return {
-    ...(policy.deny ? { deny: [...policy.deny] } : {}),
-    ...(policy.ask ? { ask: [...policy.ask] } : {}),
+    ...(deny.length > 0 ? { deny } : {}),
+    ...(ask.length > 0 ? { ask } : {}),
+    disableFullAccess: true,
   };
 }
 
@@ -193,12 +409,32 @@ function cloneAndFreezeJsonValue(
     }
     seen.add(value);
     try {
+      for (const ownKey of Reflect.ownKeys(value)) {
+        if (ownKey === "length") continue;
+        if (typeof ownKey === "symbol") {
+          throw new Error(
+            `Invalid JSON array at "${fieldPath}": symbol property "${String(ownKey)}" is not allowed.`,
+          );
+        }
+        const idx = Number(ownKey);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= value.length || String(idx) !== ownKey) {
+          throw new Error(
+            `Invalid JSON array at "${fieldPath}": non-index own property "${ownKey}" is not allowed.`,
+          );
+        }
+      }
       const cloned: JsonValue[] = [];
       for (let i = 0; i < value.length; i++) {
-        if (!Object.prototype.hasOwnProperty.call(value, i)) {
+        const desc = Object.getOwnPropertyDescriptor(value, i);
+        if (!desc) {
           throw new Error(`Invalid JSON array at "${fieldPath}[${i}]": sparse arrays are not allowed.`);
         }
-        cloned.push(cloneAndFreezeJsonValue(value[i], `${fieldPath}[${i}]`, seen));
+        if (!("value" in desc) || !desc.enumerable) {
+          throw new Error(
+            `Invalid JSON array at "${fieldPath}[${i}]": accessor or non-enumerable properties are not allowed.`,
+          );
+        }
+        cloned.push(cloneAndFreezeJsonValue(desc.value, `${fieldPath}[${i}]`, seen));
       }
       return Object.freeze(cloned);
     } finally {
@@ -212,9 +448,21 @@ function cloneAndFreezeJsonValue(
     seen.add(value);
     try {
       const out: Record<string, JsonValue> = {};
-      for (const key of Object.keys(value)) {
-        const clonedVal = cloneAndFreezeJsonValue(value[key], `${fieldPath}.${key}`, seen);
-        Object.defineProperty(out, key, {
+      for (const ownKey of Reflect.ownKeys(value)) {
+        if (typeof ownKey === "symbol") {
+          throw new Error(
+            `Invalid JSON value at "${fieldPath}": symbol property "${String(ownKey)}" is not allowed.`,
+          );
+        }
+        const desc = Object.getOwnPropertyDescriptor(value, ownKey);
+        if (!desc) continue;
+        if (!("value" in desc) || !desc.enumerable) {
+          throw new Error(
+            `Invalid JSON value at "${fieldPath}.${ownKey}": accessor or non-enumerable properties are not allowed.`,
+          );
+        }
+        const clonedVal = cloneAndFreezeJsonValue(desc.value, `${fieldPath}.${ownKey}`, seen);
+        Object.defineProperty(out, ownKey, {
           value: clonedVal,
           enumerable: true,
           writable: false,
@@ -248,6 +496,9 @@ function toApprovalRequestView(request: ApprovalRequest): ApprovalRequestView {
     concurrencySafe: request.tool.concurrencySafe,
     reasons: [...request.reasons],
     forced: request.forced === true,
+    ...(request.targetToolName !== undefined ? { targetToolName: request.targetToolName } : {}),
+    ...(request.targetDigest !== undefined ? { targetDigest: request.targetDigest } : {}),
+    sessionMemoryAllowed: request.sessionMemoryAllowed !== false,
   });
 }
 
@@ -293,10 +544,92 @@ function recoverLastDeliveredDate(events: readonly SessionEvent[], fallbackDate:
   return fallbackDate;
 }
 
+function recoverLastPluginTurnMeta(events: readonly SessionEvent[]): readonly string[] | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (ev.type === "segment_started") {
+      return null;
+    }
+    if (ev.carriedFrom !== undefined) continue;
+    if (ev.type === "user_message") {
+      if (ev.turnMetaLines && ev.turnMetaLines.length > 0) {
+        const pluginLines = ev.turnMetaLines.filter((line) => !line.startsWith("current_date:"));
+        if (pluginLines.length > 0) {
+          return pluginLines;
+        }
+      }
+      if (ev.pluginTurnMetaCleared === true) {
+        return [];
+      }
+    }
+  }
+  return null;
+}
+
+function stringArraysEqual(
+  a: readonly string[] | null,
+  b: readonly string[] | null,
+): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function isEffectiveRelief(
   result: PressureReliefResult,
 ): result is Exclude<PressureReliefResult, { action: "none" } | { action: "skipped" }> {
   return result.action === "tool_cleared" || result.action === "compacted";
+}
+
+function validateTurnMetaBatch(
+  rawLines: unknown,
+  source: string,
+  remainingChars: number,
+): readonly string[] {
+  if (!Array.isArray(rawLines)) {
+    throw new Error(`Plugin "${source}" turnMetaProvider must return an array of strings.`);
+  }
+  const validated: string[] = [];
+  let batchChars = 0;
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i];
+    if (typeof raw !== "string") {
+      throw new Error(`Plugin "${source}" turnMetaProvider line[${i}] must be a string.`);
+    }
+    if (raw.includes("\n") || raw.includes("\r")) {
+      throw new Error(`Plugin "${source}" turnMetaProvider line[${i}] must not contain newlines.`);
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) continue;
+    if (trimmed.length > MAX_TURN_META_LINE_CHARS) {
+      throw new Error(
+        `Plugin "${source}" turnMetaProvider line[${i}] exceeds max length (${MAX_TURN_META_LINE_CHARS} chars).`,
+      );
+    }
+    const lower = trimmed.toLowerCase();
+    if (lower.includes("<turn_meta") || lower.includes("</turn_meta")) {
+      throw new Error(
+        `Plugin "${source}" turnMetaProvider line[${i}] contains reserved <turn_meta> tag.`,
+      );
+    }
+    if (trimmed.startsWith("current_date:")) {
+      throw new Error(
+        `Plugin "${source}" turnMetaProvider line[${i}] uses reserved prefix "current_date:".`,
+      );
+    }
+    batchChars += trimmed.length;
+    if (batchChars > remainingChars) {
+      throw new Error(
+        `Plugin "${source}" turnMetaProvider exceeds total turn_meta budget (${MAX_TURN_META_TOTAL_CHARS} chars).`,
+      );
+    }
+    validated.push(trimmed);
+  }
+  return validated;
 }
 
 export class DefaultSessionHost implements SessionHost {
@@ -310,6 +643,8 @@ export class DefaultSessionHost implements SessionHost {
   private readonly bridge: ReturnType<typeof createRuntimeBridge>;
   private readonly fileOpener = createPlatformAttachmentOpener();
   private readonly trustedChannels: ReadonlySet<string>;
+  private readonly untrustedChannelPolicy: TurnTightenPolicy | undefined;
+  private readonly turnMetaTimeoutMs: number;
   private readonly now: () => Date;
 
   private status: HostLifecycleStatus = "created";
@@ -317,31 +652,38 @@ export class DefaultSessionHost implements SessionHost {
   private pendingPrefixRefresh: PrefixRefreshUrgency | null = null;
   private boundaryPrefixRefreshPending = false;
   private prefixGeneration = 0;
+  private toolRegistryVersion = 0;
+  private frozenToolRegistryVersion = -1;
   private requestHeaderLogged = false;
   private lastActualInputTokens = 0;
   private lastDeliveredDate: string;
+  private lastEmittedPluginTurnMeta: readonly string[] | null = null;
 
   private readonly subscribers = new Map<string, SubscriberEntry>();
   private readonly pluginListeners = new Set<PluginListenerEntry>();
+  private readonly prefixProviders = new Set<PrefixProviderEntry>();
+  private readonly turnMetaProviders = new Set<TurnMetaProviderEntry>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
   private readonly taskQueue: ScheduledTask[] = [];
-  private readonly loadedDisposers: Disposer[] = [];
-  private readonly activePluginRevokers: Array<() => void> = [];
-  private readonly activeDisposeClosers: Array<() => void> = [];
+  private readonly hostDisposers: Disposer[] = [];
+  private readonly managedPlugins = new Map<string, ManagedPluginEntry>();
+  private nextPluginOrder = 0;
+  private nextActivationSeq = 0;
+  private activePluginActivationRevoker: (() => void) | null = null;
 
   private startController: AbortController | null = null;
   private startPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
   private stopRequested = false;
   private drainPromise: Promise<void> | null = null;
-  private activeTaskController: AbortController | null = null;
+  private activeWorkController: AbortController | null = null;
+  private activePluginController: AbortController | null = null;
   private activeTurnId: string | null = null;
   private activeTurnWriteFailed = false;
   private activeTurnWriteFailureMessage: string | null = null;
   private auditWriteQueue: Promise<void> = Promise.resolve();
-  private readonly activeCommandControllers = new Set<AbortController>();
-  private readonly activeCommandPromises = new Set<Promise<unknown>>();
-  private readonly pendingEventQueue: HostEvent[] = [];
+  private readonly activeCommands = new Map<string, ActiveCommandRecord>();
+  private readonly pendingEventQueue: PendingEventItem[] = [];
   private dispatchingEvents = false;
   private eventsClosed = false;
 
@@ -352,6 +694,14 @@ export class DefaultSessionHost implements SessionHost {
     this.store = new SegmentedSessionStore(this.sessionDir, this.now);
     this.lastDeliveredDate = formatIsoDate(this.now());
     this.trustedChannels = new Set(config.trustedChannels ?? DEFAULT_TRUSTED_CHANNELS);
+    this.untrustedChannelPolicy = cloneTurnPolicy(config.untrustedChannelPolicy);
+    const configuredTimeout = config.turnMetaTimeoutMs ?? DEFAULT_TURN_META_TIMEOUT_MS;
+    if (!Number.isFinite(configuredTimeout) || configuredTimeout < 1) {
+      throw new Error(
+        `Invalid turnMetaTimeoutMs: expected positive number, got ${configuredTimeout}.`,
+      );
+    }
+    this.turnMetaTimeoutMs = configuredTimeout;
     this.hooks = new HookRunner((hookName, error) => {
       this.reportError(`hook:${hookName}`, error);
     });
@@ -393,7 +743,7 @@ export class DefaultSessionHost implements SessionHost {
         const detail = writeError instanceof Error ? writeError.message : String(writeError);
         this.activeTurnWriteFailureMessage = `Failed to append hook_blocked: ${detail}`;
         this.enterRecoveryRequired(this.activeTurnWriteFailureMessage);
-        this.activeTaskController?.abort();
+        this.activeWorkController?.abort();
         throw writeError;
       }
     });
@@ -423,17 +773,31 @@ export class DefaultSessionHost implements SessionHost {
     this.emitEvent({ type: "state_changed", prev, next });
   }
 
-  private emitEvent(event: HostEvent): void {
-    if (this.eventsClosed) return;
-    const frozenEvent = deepFreeze(event);
-    this.pendingEventQueue.push(frozenEvent);
+  private isPluginGuardActive(guard: PluginEventGuard): boolean {
+    if (this.stopRequested || this.eventsClosed) return false;
+    const entry = this.managedPlugins.get(guard.source);
+    return entry !== undefined && entry.active && entry.activationSeq === guard.activationSeq;
+  }
+
+  private emitEventsBatch(items: readonly PendingEventItem[]): void {
+    if (this.eventsClosed || items.length === 0) return;
+    for (const item of items) {
+      this.pendingEventQueue.push({
+        event: deepFreeze(item.event),
+        ...(item.pluginGuard ? { pluginGuard: item.pluginGuard } : {}),
+      });
+    }
     if (this.dispatchingEvents) return;
 
     this.dispatchingEvents = true;
     try {
       while (this.pendingEventQueue.length > 0 && !this.eventsClosed) {
-        const current = this.pendingEventQueue.shift();
-        if (!current) continue;
+        const item = this.pendingEventQueue.shift();
+        if (!item) continue;
+        if (item.pluginGuard && !this.isPluginGuardActive(item.pluginGuard)) {
+          continue;
+        }
+        const current = item.event;
         for (const sub of [...this.subscribers.values()]) {
           if (!sub.active) continue;
           try {
@@ -462,6 +826,10 @@ export class DefaultSessionHost implements SessionHost {
         this.pendingEventQueue.length = 0;
       }
     }
+  }
+
+  private emitEvent(event: HostEvent, pluginGuard?: PluginEventGuard): void {
+    this.emitEventsBatch([{ event, ...(pluginGuard ? { pluginGuard } : {}) }]);
   }
 
   private hasActiveApprover(): boolean {
@@ -516,20 +884,87 @@ export class DefaultSessionHost implements SessionHost {
 
   private async refreshPrefix(signal: AbortSignal): Promise<void> {
     const startGen = this.prefixGeneration;
-    const systemBlocks = await this.config.prefixProvider(signal);
+    let baseBlocks: readonly SystemBlock[];
+    try {
+      baseBlocks = await this.config.prefixProvider(signal);
+    } catch (error) {
+      if (signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`Host prefixProvider failed: ${detail}`, { cause: error });
+    }
     if (signal.aborted) {
       throw new DOMException("Aborted", "AbortError");
     }
+    const systemBlocks: SystemBlock[] = [...baseBlocks];
+    const orderedPrefixProviders = [...this.prefixProviders].sort((a, b) =>
+      a.pluginOrder !== b.pluginOrder ? a.pluginOrder - b.pluginOrder : a.regIndex - b.regIndex,
+    );
+    for (const entry of orderedPrefixProviders) {
+      if (!entry.active) continue;
+      let contributed: readonly SystemBlock[];
+      try {
+        contributed = await entry.provider(signal);
+      } catch (error) {
+        if (signal.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(`Plugin "${entry.source}" prefixProvider failed: ${detail}`, {
+          cause: error,
+        });
+      }
+      if (signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      for (const block of contributed) {
+        if (block.text.trim().length === 0) continue;
+        systemBlocks.push(block);
+      }
+    }
+    const capturedToolVersion = this.toolRegistryVersion;
     const nextPrefix = freezePrefix({
       systemBlocks,
       tools: this.tools.getSchemas(),
     });
     this.frozenPrefix = nextPrefix;
+    this.frozenToolRegistryVersion = capturedToolVersion;
     if (this.prefixGeneration === startGen) {
       this.pendingPrefixRefresh = null;
       this.boundaryPrefixRefreshPending = false;
     }
     this.emitEvent({ type: "prefix_refreshed", prefixHash: nextPrefix.prefixHash });
+  }
+
+  private async ensurePrefixFreshForModelCall(
+    signal: AbortSignal,
+    options?: { readonly includeNextTurn?: boolean },
+  ): Promise<void> {
+    const includeNextTurn = options?.includeNextTurn ?? true;
+    const toolVersionMismatch =
+      this.frozenPrefix === null || this.frozenToolRegistryVersion !== this.toolRegistryVersion;
+    const needsRefresh =
+      toolVersionMismatch ||
+      (includeNextTurn &&
+        (this.pendingPrefixRefresh === "next_turn" ||
+          (this.boundaryPrefixRefreshPending && this.pendingPrefixRefresh !== null)));
+    if (!needsRefresh) return;
+
+    try {
+      await this.refreshPrefix(signal);
+    } catch (refreshError) {
+      if (signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      this.reportError("prefix:refresh", refreshError);
+      if (
+        this.frozenPrefix === null ||
+        this.frozenToolRegistryVersion !== this.toolRegistryVersion
+      ) {
+        throw refreshError;
+      }
+    }
   }
 
   private async runDisposersLifo(disposers: Disposer[]): Promise<void> {
@@ -544,70 +979,260 @@ export class DefaultSessionHost implements SessionHost {
     }
   }
 
-  private revokePluginWriteApis(): void {
-    for (const revoke of this.activePluginRevokers) {
-      revoke();
+  private runSlotDisposersSync(disposers: Disposer[]): void {
+    while (disposers.length > 0) {
+      const cleanup = disposers.pop();
+      if (!cleanup) continue;
+      try {
+        const res = cleanup();
+        if (res instanceof Promise) {
+          res.catch((error) => {
+            this.reportError("dispose:slot", error);
+          });
+        }
+      } catch (error) {
+        this.reportError("dispose:slot", error);
+      }
     }
   }
 
-  private closePluginDisposeApis(): void {
-    for (const close of this.activeDisposeClosers) {
-      close();
+  private revokeAllPluginWriteApis(): void {
+    this.activePluginActivationRevoker?.();
+    for (const entry of this.managedPlugins.values()) {
+      entry.revokeWrites?.();
     }
-    this.activePluginRevokers.length = 0;
-    this.activeDisposeClosers.length = 0;
   }
 
-  private createPluginApi(
-    pluginName: string,
-    startSignal: AbortSignal,
-    disposers: Disposer[],
-    bufferedNotifications: HostNotification[],
+  private isCommandOriginStillValid(origin: CommandOrigin): boolean {
+    if (
+      this.stopRequested ||
+      this.status === "stopping" ||
+      this.status === "disposed" ||
+      this.status === "recovery_required"
+    ) {
+      return false;
+    }
+    const activeCmd = this.activeCommands.get(origin.commandId);
+    if (!activeCmd || activeCmd.controller.signal.aborted) {
+      return false;
+    }
+    if (origin.isHost) {
+      return true;
+    }
+    const pluginEntry = this.managedPlugins.get(origin.source);
+    return (
+      pluginEntry !== undefined &&
+      pluginEntry.active &&
+      pluginEntry.activationSeq === origin.activationSeq
+    );
+  }
+
+  private rejectQueuedTasksByPluginSource(pluginName: string, reason: string): void {
+    for (let i = this.taskQueue.length - 1; i >= 0; i--) {
+      const task = this.taskQueue[i];
+      if (!task || task.kind === "turn") continue;
+      if (task.origin && !task.origin.isHost && task.origin.source === pluginName) {
+        this.taskQueue.splice(i, 1);
+        if (!task.settled) {
+          task.settled = true;
+          task.reject(new Error(reason));
+        }
+      }
+    }
+  }
+
+  private async deactivatePluginEntry(entry: ManagedPluginEntry): Promise<DeactivationImpact> {
+    const touchedTools = entry.toolNames.length > 0;
+    const touchedPrefixProviders = entry.prefixProviderCount > 0;
+    const touchedTurnMeta = entry.turnMetaProviderCount > 0;
+
+    entry.revokeWrites?.();
+    entry.closeDispose?.();
+    entry.revokeWrites = null;
+    entry.closeDispose = null;
+    entry.active = false;
+    entry.activationSeq = 0;
+
+    const slotDisposers = entry.slotDisposers;
+    entry.slotDisposers = [];
+    this.runSlotDisposersSync(slotDisposers);
+    if (touchedTools) {
+      this.toolRegistryVersion++;
+    }
+
+    entry.toolNames = [];
+    entry.commandNames = [];
+    entry.prefixProviderCount = 0;
+    entry.turnMetaProviderCount = 0;
+
+    this.rejectQueuedTasksByPluginSource(
+      entry.name,
+      `Plugin "${entry.name}" was deactivated before queued command task could execute.`,
+    );
+
+    const inflightPromises: Promise<unknown>[] = [];
+    for (const cmd of this.activeCommands.values()) {
+      if (!cmd.isHost && cmd.source === entry.name) {
+        cmd.controller.abort();
+        if (cmd.promise) {
+          inflightPromises.push(cmd.promise);
+        }
+      }
+    }
+    if (inflightPromises.length > 0) {
+      await Promise.allSettled(inflightPromises);
+    }
+
+    const userDisposers = entry.userDisposers;
+    entry.userDisposers = [];
+    await this.runDisposersLifo(userDisposers);
+
+    return { touchedTools, touchedPrefixProviders, touchedTurnMeta };
+  }
+
+  private async deactivateAllActivePluginsLifo(): Promise<void> {
+    const activeEntries = [...this.managedPlugins.values()]
+      .filter(
+        (entry) =>
+          entry.active || entry.slotDisposers.length > 0 || entry.userDisposers.length > 0,
+      )
+      .sort((a, b) => b.activationSeq - a.activationSeq);
+    for (const entry of activeEntries) {
+      await this.deactivatePluginEntry(entry);
+    }
+  }
+
+  private async activatePluginEntry(
+    entry: ManagedPluginEntry,
+    signal: AbortSignal,
+    bufferedEvents: PendingEventItem[],
     isStarted: () => boolean,
-  ): {
-    readonly api: HostExtensionApi;
-    readonly revokeWrites: () => void;
-    readonly closeDispose: () => void;
-  } {
+  ): Promise<ActivationImpact> {
+    entry.slotDisposers = [];
+    entry.userDisposers = [];
+    entry.toolNames = [];
+    entry.commandNames = [];
+    entry.prefixProviderCount = 0;
+    entry.turnMetaProviderCount = 0;
+    const activationSeq = ++this.nextActivationSeq;
+    entry.activationSeq = activationSeq;
+
+    const pluginName = entry.name;
+    let registrationOpen = true;
     let writeRevoked = false;
     let disposeClosed = false;
+    let committed = false;
+    let published = false;
 
-    const assertActiveWrite = (method: string): void => {
-      if (writeRevoked) {
+    const stagedTools: Array<{ readonly name: string; readonly tool: ToolDefinition }> = [];
+    const stagedToolNames = new Set<string>();
+    const stagedHooks: StagedHookEntry[] = [];
+    const stagedCommands: Array<{ readonly name: string; readonly command: SlashCommandDefinition }> = [];
+    const stagedCommandNames = new Set<string>();
+    const stagedPrefixProviders: PrefixProvider[] = [];
+    const stagedTurnMetaProviders: TurnMetaProvider[] = [];
+    const stagedListeners: Array<(event: HostEvent) => Promise<void> | void> = [];
+    const stagedEvents: StagedPluginBroadcastEvent[] = [];
+    const stagedInvalidations: PrefixRefreshUrgency[] = [];
+
+    const assertRegistrationAllowed = (method: string): void => {
+      if (writeRevoked || !registrationOpen) {
         throw new Error(`Plugin "${pluginName}" API "${method}" has been revoked.`);
       }
     };
 
+    const isReadAllowed = (): boolean => !writeRevoked && entry.activationSeq === activationSeq;
+
     const api: HostExtensionApi = {
       pluginName,
-      startSignal,
+      startSignal: signal,
       registerTool: (tool: ToolDefinition) => {
-        assertActiveWrite("registerTool");
-        this.tools.register(tool);
-        disposers.push(() => {
-          this.tools.unregister(tool.name);
+        assertRegistrationAllowed("registerTool");
+        const toolName = tool.name;
+        const trimmed = toolName.trim();
+        if (trimmed.length === 0) {
+          throw new Error("Tool name must be a non-empty string.");
+        }
+        if (this.tools.has(toolName) || stagedToolNames.has(toolName)) {
+          throw new Error(`Tool "${toolName}" is already registered.`);
+        }
+        const frozenTool: ToolDefinition = Object.freeze({
+          name: toolName,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+          riskLevel: tool.riskLevel,
+          concurrencySafe: tool.concurrencySafe,
+          ...(tool.resolvePolicyTarget
+            ? {
+                resolvePolicyTarget: (args: Readonly<Record<string, unknown>>) =>
+                  tool.resolvePolicyTarget!(args),
+              }
+            : {}),
+          execute: (args: Record<string, unknown>, ctx: ToolExecutionContext) =>
+            tool.execute(args, ctx),
         });
+        stagedToolNames.add(toolName);
+        stagedTools.push({ name: toolName, tool: frozenTool });
       },
-      addHook: (name, handler) => {
-        assertActiveWrite("addHook");
-        const remove = this.hooks.add(name, handler);
-        disposers.push(remove);
+      addHook: <K extends LifecycleHookName>(name: K, handler: LifecycleHookMap[K]) => {
+        assertRegistrationAllowed("addHook");
+        stagedHooks.push({ name, handler } as StagedHookEntry);
       },
       registerCommand: (command) => {
-        assertActiveWrite("registerCommand");
-        const remove = this.commands.register(command, pluginName);
-        disposers.push(remove);
+        assertRegistrationAllowed("registerCommand");
+        const cmdName = command.name;
+        this.commands.validateName(cmdName);
+        if (this.commands.has(cmdName) || stagedCommandNames.has(cmdName)) {
+          throw new Error(`Slash command "/${cmdName}" is already registered.`);
+        }
+        const frozenCommand: SlashCommandDefinition =
+          command.mode === "control"
+            ? Object.freeze({
+                name: cmdName,
+                description: command.description,
+                ...(command.usage !== undefined ? { usage: command.usage } : {}),
+                mode: "control" as const,
+                ...(command.requiresTrustedChannel !== undefined
+                  ? { requiresTrustedChannel: command.requiresTrustedChannel }
+                  : {}),
+                execute: (args: string, ctx: ControlCommandContext) => command.execute(args, ctx),
+              })
+            : Object.freeze({
+                name: cmdName,
+                description: command.description,
+                ...(command.usage !== undefined ? { usage: command.usage } : {}),
+                mode: "inline_expand" as const,
+                ...(command.requiresTrustedChannel !== undefined
+                  ? { requiresTrustedChannel: command.requiresTrustedChannel }
+                  : {}),
+                execute: (args: string, ctx: ExpandCommandContext) => command.execute(args, ctx),
+              });
+        stagedCommandNames.add(cmdName);
+        stagedCommands.push({ name: cmdName, command: frozenCommand });
+      },
+      registerPrefixProvider: (provider) => {
+        assertRegistrationAllowed("registerPrefixProvider");
+        stagedPrefixProviders.push(provider);
+      },
+      registerTurnMetaProvider: (provider) => {
+        assertRegistrationAllowed("registerTurnMetaProvider");
+        stagedTurnMetaProviders.push(provider);
       },
       invalidatePrefix: (urgency) => {
         if (writeRevoked) return;
+        if (!committed) {
+          stagedInvalidations.push(urgency);
+          return;
+        }
         this.markPrefixDirty(urgency);
       },
       notify: (notification) => {
-        if (writeRevoked) return;
+        if (writeRevoked || this.stopRequested) return;
         const safeMetadata =
           notification.metadata !== undefined
             ? cloneAndFreezeJsonObject(notification.metadata, "notification.metadata")
             : undefined;
+        if (writeRevoked || this.stopRequested) return;
         const full: HostNotification = {
           level: notification.level,
           title: notification.title,
@@ -615,40 +1240,214 @@ export class DefaultSessionHost implements SessionHost {
           source: pluginName,
           ...(safeMetadata !== undefined ? { metadata: safeMetadata } : {}),
         };
-        if (!isStarted()) {
-          bufferedNotifications.push(full);
+        const event: StagedPluginBroadcastEvent = { type: "notification", notification: full };
+        if (!committed) {
+          stagedEvents.push(event);
           return;
         }
-        this.emitEvent({ type: "notification", notification: full });
+        const guard: PluginEventGuard = { source: pluginName, activationSeq };
+        if (!isStarted()) {
+          bufferedEvents.push({ event, pluginGuard: guard });
+          return;
+        }
+        if (!published) {
+          stagedEvents.push(event);
+          return;
+        }
+        this.emitEvent(event, guard);
       },
-      readEvents: () => {
-        if (writeRevoked) return Promise.resolve([]);
-        return this.store.loadAll();
+      emitPluginEvent: (topic, payload) => {
+        if (writeRevoked || this.stopRequested) return;
+        assertValidPluginEventTopic(topic);
+        const safePayload =
+          payload !== undefined
+            ? cloneAndFreezeJsonObject(payload, "pluginEvent.payload")
+            : undefined;
+        if (writeRevoked || this.stopRequested) return;
+        const event: StagedPluginBroadcastEvent = {
+          type: "plugin_event",
+          source: pluginName,
+          topic,
+          ...(safePayload !== undefined ? { payload: safePayload } : {}),
+        };
+        if (!committed) {
+          stagedEvents.push(event);
+          return;
+        }
+        const guard: PluginEventGuard = { source: pluginName, activationSeq };
+        if (!isStarted()) {
+          bufferedEvents.push({ event, pluginGuard: guard });
+          return;
+        }
+        if (!published) {
+          stagedEvents.push(event);
+          return;
+        }
+        this.emitEvent(event, guard);
+      },
+      listPlugins: () => {
+        if (!isReadAllowed()) return EMPTY_PLUGIN_META_LIST;
+        return this.listPlugins();
+      },
+      readEvents: async () => {
+        if (!isReadAllowed()) return [];
+        const events = await this.store.loadAll();
+        if (!isReadAllowed()) return [];
+        return events;
+      },
+      readSegments: async (options?: ReadSegmentsOptions) => {
+        if (!isReadAllowed()) return [];
+        const segments = await this.store.loadAllSegments(options);
+        if (!isReadAllowed()) return [];
+        return segments;
       },
       onHostEvent: (listener) => {
-        assertActiveWrite("onHostEvent");
-        const entry: PluginListenerEntry = { listener, active: true };
-        this.pluginListeners.add(entry);
-        disposers.push(() => {
-          entry.active = false;
-          this.pluginListeners.delete(entry);
-        });
+        assertRegistrationAllowed("onHostEvent");
+        stagedListeners.push(listener);
       },
       onDispose: (cleanup) => {
         if (disposeClosed) return;
-        disposers.push(cleanup);
+        entry.userDisposers.push(cleanup);
       },
     };
 
-    return {
-      api,
-      revokeWrites: () => {
-        writeRevoked = true;
-      },
-      closeDispose: () => {
-        disposeClosed = true;
-      },
+    const revokeWrites = (): void => {
+      writeRevoked = true;
+      registrationOpen = false;
     };
+    const closeDispose = (): void => {
+      disposeClosed = true;
+    };
+
+    entry.revokeWrites = revokeWrites;
+    entry.closeDispose = closeDispose;
+    this.activePluginActivationRevoker = revokeWrites;
+
+    try {
+      const setupResult = entry.plugin.setup(api);
+      if (
+        setupResult instanceof Promise ||
+        (typeof setupResult === "object" &&
+          setupResult !== null &&
+          typeof Reflect.get(setupResult, "then") === "function")
+      ) {
+        await setupResult;
+      }
+      registrationOpen = false;
+
+      if (this.stopRequested || signal.aborted || writeRevoked) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+
+      for (const staged of stagedTools) {
+        if (this.tools.has(staged.name)) {
+          throw new Error(`Tool "${staged.name}" is already registered.`);
+        }
+      }
+      for (const staged of stagedCommands) {
+        if (this.commands.has(staged.name)) {
+          throw new Error(`Slash command "/${staged.name}" is already registered.`);
+        }
+      }
+
+      for (const staged of stagedTools) {
+        this.tools.register(staged.tool);
+        const fixedToolName = staged.name;
+        entry.toolNames.push(fixedToolName);
+        entry.slotDisposers.push(() => {
+          this.tools.unregister(fixedToolName);
+        });
+      }
+      for (const hook of stagedHooks) {
+        const remove = this.hooks.add(hook.name, hook.handler);
+        entry.slotDisposers.push(remove);
+      }
+      for (const staged of stagedCommands) {
+        const remove = this.commands.register(staged.command, pluginName);
+        entry.commandNames.push(staged.name);
+        entry.slotDisposers.push(remove);
+      }
+      let nextPrefixRegIndex = 0;
+      for (const provider of stagedPrefixProviders) {
+        const providerEntry: PrefixProviderEntry = {
+          source: pluginName,
+          pluginOrder: entry.order,
+          regIndex: nextPrefixRegIndex++,
+          provider,
+          active: true,
+        };
+        this.prefixProviders.add(providerEntry);
+        entry.prefixProviderCount++;
+        entry.slotDisposers.push(() => {
+          providerEntry.active = false;
+          this.prefixProviders.delete(providerEntry);
+        });
+      }
+      let nextTurnMetaRegIndex = 0;
+      for (const provider of stagedTurnMetaProviders) {
+        const providerEntry: TurnMetaProviderEntry = {
+          source: pluginName,
+          pluginOrder: entry.order,
+          regIndex: nextTurnMetaRegIndex++,
+          provider,
+          active: true,
+        };
+        this.turnMetaProviders.add(providerEntry);
+        entry.turnMetaProviderCount++;
+        entry.slotDisposers.push(() => {
+          providerEntry.active = false;
+          this.turnMetaProviders.delete(providerEntry);
+        });
+      }
+      for (const listener of stagedListeners) {
+        const listenerEntry: PluginListenerEntry = { listener, active: true };
+        this.pluginListeners.add(listenerEntry);
+        entry.slotDisposers.push(() => {
+          listenerEntry.active = false;
+          this.pluginListeners.delete(listenerEntry);
+        });
+      }
+
+      if (stagedTools.length > 0) {
+        this.toolRegistryVersion++;
+      }
+
+      committed = true;
+      entry.active = true;
+      entry.enabled = true;
+
+      for (const urgency of stagedInvalidations) {
+        this.markPrefixDirty(urgency);
+      }
+
+      if (!isStarted()) {
+        const guard: PluginEventGuard = { source: pluginName, activationSeq };
+        for (const event of stagedEvents) {
+          bufferedEvents.push({ event, pluginGuard: guard });
+        }
+        stagedEvents.length = 0;
+      }
+
+      return {
+        touchedTools: stagedTools.length > 0,
+        touchedPrefixProviders: stagedPrefixProviders.length > 0,
+        touchedTurnMeta: stagedTurnMetaProviders.length > 0,
+        activationSeq,
+        stagedEvents: isStarted() ? stagedEvents : [],
+        markPublished: () => {
+          published = true;
+        },
+      };
+    } catch (error) {
+      registrationOpen = false;
+      await this.deactivatePluginEntry(entry);
+      entry.enabled = false;
+      throw error;
+    } finally {
+      if (this.activePluginActivationRevoker === revokeWrites) {
+        this.activePluginActivationRevoker = null;
+      }
+    }
   }
 
   start(): Promise<void> {
@@ -666,7 +1465,8 @@ export class DefaultSessionHost implements SessionHost {
     this.startController = startController;
     this.stopRequested = false;
 
-    const bufferedNotifications: HostNotification[] = [];
+    const bufferedEvents: PendingEventItem[] = [];
+    const startupPublishMarkers: Array<() => void> = [];
     const loadedNames = new Set<string>();
     let started = false;
 
@@ -676,34 +1476,79 @@ export class DefaultSessionHost implements SessionHost {
           throw new DOMException("Aborted", "AbortError");
         }
 
-        for (const builtin of createBuiltinHostCommands()) {
-          this.loadedDisposers.push(this.commands.register(builtin, "host"));
+        const recovery = await this.store.openAndRecover();
+        for (const warning of recovery.warnings) {
+          this.reportError("session:recovery", new Error(warning));
         }
 
+        if (this.stopRequested || startController.signal.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+
+        for (const builtin of createBuiltinHostCommands()) {
+          this.hostDisposers.push(this.commands.register(builtin, "host", true));
+        }
+
+        const disabledSet = new Set<string>();
+        for (const rawName of this.config.disabledPlugins ?? []) {
+          assertValidPluginName(rawName, "disabledPlugins entry");
+          disabledSet.add(rawName);
+        }
+
+        const pendingEntries: ManagedPluginEntry[] = [];
         for (const plugin of this.config.plugins ?? []) {
           if (this.stopRequested || startController.signal.aborted) {
             throw new DOMException("Aborted", "AbortError");
           }
-          const trimmed = plugin.name.trim();
-          if (trimmed.length === 0) {
-            throw new Error("Plugin name must be a non-empty string.");
+          const pluginName = plugin.name;
+          assertValidPluginName(pluginName);
+          if (loadedNames.has(pluginName)) {
+            throw new Error(`Plugin "${pluginName}" is already loaded.`);
           }
-          if (loadedNames.has(plugin.name)) {
-            throw new Error(`Plugin "${plugin.name}" is already loaded.`);
-          }
-          loadedNames.add(plugin.name);
+          loadedNames.add(pluginName);
 
-          const handle = this.createPluginApi(
-            plugin.name,
+          const initiallyDisabled = disabledSet.has(pluginName);
+          const entry: ManagedPluginEntry = {
+            name: pluginName,
+            plugin,
+            order: ++this.nextPluginOrder,
+            enabled: !initiallyDisabled,
+            active: false,
+            activationSeq: 0,
+            slotDisposers: [],
+            userDisposers: [],
+            revokeWrites: null,
+            closeDispose: null,
+            toolNames: [],
+            commandNames: [],
+            prefixProviderCount: 0,
+            turnMetaProviderCount: 0,
+          };
+          this.managedPlugins.set(entry.name, entry);
+          pendingEntries.push(entry);
+        }
+
+        for (const disabledName of disabledSet) {
+          if (!loadedNames.has(disabledName)) {
+            this.reportError(
+              "plugins:config",
+              new Error(`Unknown plugin "${disabledName}" listed in disabledPlugins.`),
+            );
+          }
+        }
+
+        for (const entry of pendingEntries) {
+          if (this.stopRequested || startController.signal.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+          }
+          if (!entry.enabled) continue;
+          const impact = await this.activatePluginEntry(
+            entry,
             startController.signal,
-            this.loadedDisposers,
-            bufferedNotifications,
+            bufferedEvents,
             () => started,
           );
-          this.activePluginRevokers.push(handle.revokeWrites);
-          this.activeDisposeClosers.push(handle.closeDispose);
-
-          await plugin.setup(handle.api);
+          startupPublishMarkers.push(impact.markPublished);
         }
 
         if (this.stopRequested || startController.signal.aborted) {
@@ -720,12 +1565,14 @@ export class DefaultSessionHost implements SessionHost {
           });
           this.lastActualInputTokens = 0;
           this.lastDeliveredDate = formatIsoDate(this.now());
+          this.lastEmittedPluginTurnMeta = null;
         } else {
           this.lastActualInputTokens = recoverColdInputTokens(loaded.events);
           this.lastDeliveredDate = recoverLastDeliveredDate(
             loaded.events,
             formatIsoDate(this.now()),
           );
+          this.lastEmittedPluginTurnMeta = recoverLastPluginTurnMeta(loaded.events);
         }
 
         if (this.stopRequested || startController.signal.aborted) {
@@ -739,27 +1586,41 @@ export class DefaultSessionHost implements SessionHost {
         }
 
         started = true;
+        for (const markPublished of startupPublishMarkers) {
+          markPublished();
+        }
         if (this.startController === startController) {
           this.startController = null;
         }
         if (this.startPromise === promise) {
           this.startPromise = null;
         }
-        this.setStatus("ready");
-
-        for (const notification of bufferedNotifications) {
-          this.emitEvent({ type: "notification", notification });
-        }
+        const prevStatus = this.status;
+        this.status = "ready";
+        this.emitEventsBatch([
+          ...(prevStatus !== "ready"
+            ? [{ event: { type: "state_changed" as const, prev: prevStatus, next: "ready" as const } }]
+            : []),
+          ...bufferedEvents,
+        ]);
       } catch (error) {
-        this.revokePluginWriteApis();
+        this.revokeAllPluginWriteApis();
         if (!startController.signal.aborted) {
           startController.abort();
         }
-        this.closePluginDisposeApis();
-        await this.runDisposersLifo(this.loadedDisposers);
+        await this.deactivateAllActivePluginsLifo();
+        this.managedPlugins.clear();
+        await this.runDisposersLifo(this.hostDisposers);
         this.frozenPrefix = null;
+        this.frozenToolRegistryVersion = -1;
         this.pendingPrefixRefresh = null;
         this.boundaryPrefixRefreshPending = false;
+        this.lastEmittedPluginTurnMeta = null;
+        try {
+          await this.store.releaseLock();
+        } catch (lockError) {
+          this.reportError("session:lock_release", lockError);
+        }
         if (this.startController === startController) {
           this.startController = null;
         }
@@ -801,6 +1662,11 @@ export class DefaultSessionHost implements SessionHost {
         } catch (closeError) {
           this.reportError("attachments:close", closeError);
         }
+        try {
+          await this.store.releaseLock();
+        } catch (lockError) {
+          this.reportError("session:lock_release", lockError);
+        }
         this.setStatus("disposed");
         this.eventsClosed = true;
         for (const sub of this.subscribers.values()) {
@@ -821,34 +1687,55 @@ export class DefaultSessionHost implements SessionHost {
 
       this.cancelAllQueuedTasks("cancelled", "SessionHost is stopping.");
       this.rejectAllPendingApprovals("SessionHost is stopping.");
-      this.activeTaskController?.abort();
-      for (const cmdController of this.activeCommandControllers) {
-        cmdController.abort();
+      this.activeWorkController?.abort();
+      this.activePluginController?.abort();
+      for (const cmd of this.activeCommands.values()) {
+        cmd.controller.abort();
       }
 
       if (this.drainPromise) {
         await this.drainPromise.catch(() => {});
       }
 
-      if (this.activeCommandPromises.size > 0) {
-        await Promise.allSettled([...this.activeCommandPromises]);
+      if (this.activeCommands.size > 0) {
+        const pendingCmds = [...this.activeCommands.values()]
+          .map((c) => c.promise)
+          .filter((p): p is Promise<CommandResult> => p !== null);
+        if (pendingCmds.length > 0) {
+          await Promise.allSettled(pendingCmds);
+        }
       }
 
       await this.auditWriteQueue;
 
-      this.revokePluginWriteApis();
-      this.closePluginDisposeApis();
+      this.revokeAllPluginWriteApis();
 
       for (const entry of this.pluginListeners) {
         entry.active = false;
       }
       this.pluginListeners.clear();
+      for (const entry of this.prefixProviders) {
+        entry.active = false;
+      }
+      this.prefixProviders.clear();
+      for (const entry of this.turnMetaProviders) {
+        entry.active = false;
+      }
+      this.turnMetaProviders.clear();
+      this.lastEmittedPluginTurnMeta = null;
 
-      await this.runDisposersLifo(this.loadedDisposers);
+      await this.deactivateAllActivePluginsLifo();
+      this.managedPlugins.clear();
+      await this.runDisposersLifo(this.hostDisposers);
       try {
         await this.fileOpener.close?.();
       } catch (closeError) {
         this.reportError("attachments:close", closeError);
+      }
+      try {
+        await this.store.releaseLock();
+      } catch (lockError) {
+        this.reportError("session:lock_release", lockError);
       }
 
       this.setStatus("disposed");
@@ -861,16 +1748,17 @@ export class DefaultSessionHost implements SessionHost {
     };
 
     this.stopPromise = Promise.resolve().then(runStop);
+    this.revokeAllPluginWriteApis();
     this.setStatus("stopping");
     if (this.startPromise) {
-      this.revokePluginWriteApis();
       this.startController?.abort();
     }
     this.cancelAllQueuedTasks("cancelled", "SessionHost is stopping.");
     this.rejectAllPendingApprovals("SessionHost is stopping.");
-    this.activeTaskController?.abort();
-    for (const cmdController of this.activeCommandControllers) {
-      cmdController.abort();
+    this.activeWorkController?.abort();
+    this.activePluginController?.abort();
+    for (const cmd of this.activeCommands.values()) {
+      cmd.controller.abort();
     }
     return this.stopPromise;
   }
@@ -930,7 +1818,187 @@ export class DefaultSessionHost implements SessionHost {
       if (next.kind === "turn") {
         await this.executeTurnTask(next);
       } else {
-        await this.executeCompactTask(next);
+        if (next.origin && !this.isCommandOriginStillValid(next.origin)) {
+          if (!next.settled) {
+            next.settled = true;
+            next.reject(
+              new Error(`Command task from "${next.origin.source}" was cancelled before execution.`),
+            );
+          }
+          continue;
+        }
+        if (next.kind === "compact") {
+          await this.executeCompactTask(next);
+        } else {
+          await this.executePluginTask(next);
+        }
+      }
+    }
+  }
+
+  private async executePluginTask(task: QueuedPluginTask): Promise<void> {
+    if (task.settled) return;
+    const controller = new AbortController();
+    this.activePluginController = controller;
+
+    try {
+      if (task.kind === "plugin_load") {
+        assertValidPluginName(task.pluginName);
+        if (this.managedPlugins.has(task.pluginName)) {
+          throw new Error(`Plugin "${task.pluginName}" is already registered.`);
+        }
+        const entry: ManagedPluginEntry = {
+          name: task.pluginName,
+          plugin: task.plugin,
+          order: ++this.nextPluginOrder,
+          enabled: true,
+          active: false,
+          activationSeq: 0,
+          slotDisposers: [],
+          userDisposers: [],
+          revokeWrites: null,
+          closeDispose: null,
+          toolNames: [],
+          commandNames: [],
+          prefixProviderCount: 0,
+          turnMetaProviderCount: 0,
+        };
+        this.managedPlugins.set(entry.name, entry);
+        let impact: ActivationImpact;
+        try {
+          impact = await this.activatePluginEntry(entry, controller.signal, [], () => true);
+        } catch (error) {
+          this.managedPlugins.delete(entry.name);
+          throw error;
+        }
+        if (impact.touchedTools) {
+          this.markPrefixDirty("next_turn");
+        } else if (impact.touchedPrefixProviders) {
+          this.markPrefixDirty(task.prefixRefresh);
+        }
+        impact.markPublished();
+        const guard: PluginEventGuard = { source: entry.name, activationSeq: impact.activationSeq };
+        this.emitEventsBatch([
+          {
+            event: {
+              type: "plugin_changed",
+              pluginName: entry.name,
+              action: "loaded",
+            },
+          },
+          ...impact.stagedEvents.map((event) => ({ event, pluginGuard: guard })),
+        ]);
+        if (!task.settled) {
+          task.settled = true;
+          task.resolve();
+        }
+        return;
+      }
+
+      if (task.kind === "plugin_unload") {
+        assertValidPluginName(task.pluginName);
+        const entry = this.managedPlugins.get(task.pluginName);
+        if (!entry) {
+          if (!task.settled) {
+            task.settled = true;
+            task.resolve(false);
+          }
+          return;
+        }
+        const wasActive = entry.active;
+        const impact: DeactivationImpact = wasActive
+          ? await this.deactivatePluginEntry(entry)
+          : { touchedTools: false, touchedPrefixProviders: false, touchedTurnMeta: false };
+        this.managedPlugins.delete(entry.name);
+        if (impact.touchedTools) {
+          this.markPrefixDirty("next_turn");
+        } else if (impact.touchedPrefixProviders) {
+          this.markPrefixDirty(task.prefixRefresh);
+        }
+        this.emitEvent({
+          type: "plugin_changed",
+          pluginName: entry.name,
+          action: "unloaded",
+        });
+        if (!task.settled) {
+          task.settled = true;
+          task.resolve(true);
+        }
+        return;
+      }
+
+      assertValidPluginName(task.pluginName);
+      const entry = this.managedPlugins.get(task.pluginName);
+      if (!entry) {
+        throw new Error(`Plugin "${task.pluginName}" is not registered.`);
+      }
+      if (task.enabled) {
+        if (entry.active) {
+          entry.enabled = true;
+          if (!task.settled) {
+            task.settled = true;
+            task.resolve(false);
+          }
+          return;
+        }
+        const impact = await this.activatePluginEntry(entry, controller.signal, [], () => true);
+        if (impact.touchedTools) {
+          this.markPrefixDirty("next_turn");
+        } else if (impact.touchedPrefixProviders) {
+          this.markPrefixDirty(task.prefixRefresh);
+        }
+        impact.markPublished();
+        const guard: PluginEventGuard = { source: entry.name, activationSeq: impact.activationSeq };
+        this.emitEventsBatch([
+          {
+            event: {
+              type: "plugin_changed",
+              pluginName: entry.name,
+              action: "enabled",
+            },
+          },
+          ...impact.stagedEvents.map((event) => ({ event, pluginGuard: guard })),
+        ]);
+        if (!task.settled) {
+          task.settled = true;
+          task.resolve(true);
+        }
+        return;
+      }
+
+      if (!entry.active && !entry.enabled) {
+        if (!task.settled) {
+          task.settled = true;
+          task.resolve(false);
+        }
+        return;
+      }
+      const impact: DeactivationImpact = entry.active
+        ? await this.deactivatePluginEntry(entry)
+        : { touchedTools: false, touchedPrefixProviders: false, touchedTurnMeta: false };
+      entry.enabled = false;
+      if (impact.touchedTools) {
+        this.markPrefixDirty("next_turn");
+      } else if (impact.touchedPrefixProviders) {
+        this.markPrefixDirty(task.prefixRefresh);
+      }
+      this.emitEvent({
+        type: "plugin_changed",
+        pluginName: entry.name,
+        action: "disabled",
+      });
+      if (!task.settled) {
+        task.settled = true;
+        task.resolve(true);
+      }
+    } catch (error) {
+      if (!task.settled) {
+        task.settled = true;
+        task.reject(error);
+      }
+    } finally {
+      if (this.activePluginController === controller) {
+        this.activePluginController = null;
       }
     }
   }
@@ -1002,10 +2070,11 @@ export class DefaultSessionHost implements SessionHost {
   private async executeCompactTask(task: QueuedCompactTask): Promise<void> {
     if (task.settled) return;
     const controller = new AbortController();
-    this.activeTaskController = controller;
+    this.activeWorkController = controller;
     this.setStatus("compacting");
 
     try {
+      await this.ensurePrefixFreshForModelCall(controller.signal);
       if (!this.frozenPrefix) {
         throw new Error("SessionHost prefix is not initialized.");
       }
@@ -1023,6 +2092,9 @@ export class DefaultSessionHost implements SessionHost {
 
       if (isEffectiveRelief(result)) {
         this.lastActualInputTokens = 0;
+        if (result.action === "compacted") {
+          this.lastEmittedPluginTurnMeta = null;
+        }
         this.emitEvent({ type: "context_relieved", result });
         if (result.action === "compacted" && this.pendingPrefixRefresh !== null) {
           if (controller.signal.aborted) {
@@ -1032,7 +2104,7 @@ export class DefaultSessionHost implements SessionHost {
               await this.refreshPrefix(controller.signal);
             } catch (refreshError) {
               this.boundaryPrefixRefreshPending = true;
-              if (!isAbortError(refreshError)) {
+              if (!controller.signal.aborted) {
                 this.reportError("prefix:refresh", refreshError);
               }
             }
@@ -1053,17 +2125,136 @@ export class DefaultSessionHost implements SessionHost {
         this.enterRecoveryRequired(error.message);
       }
     } finally {
-      this.activeTaskController = null;
+      if (this.activeWorkController === controller) {
+        this.activeWorkController = null;
+      }
       if (this.status === "compacting" && !this.stopRequested) {
         this.setStatus("ready");
       }
     }
   }
 
+  private async collectPluginTurnMeta(turnSignal: AbortSignal): Promise<readonly string[]> {
+    const orderedTurnMetaProviders = [...this.turnMetaProviders]
+      .filter((entry) => entry.active)
+      .sort((a, b) =>
+        a.pluginOrder !== b.pluginOrder ? a.pluginOrder - b.pluginOrder : a.regIndex - b.regIndex,
+      );
+    if (orderedTurnMetaProviders.length === 0) {
+      return [];
+    }
+
+    const lines: string[] = [];
+    let totalChars = 0;
+    const deadline = Date.now() + this.turnMetaTimeoutMs;
+    const budgetController = new AbortController();
+    const onTurnAbort = (): void => {
+      budgetController.abort();
+    };
+    if (turnSignal.aborted) {
+      budgetController.abort();
+      throw new DOMException("Aborted", "AbortError");
+    }
+    turnSignal.addEventListener("abort", onTurnAbort, { once: true });
+
+    let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const budgetTimeoutPromise = new Promise<"timeout">((resolve) => {
+        budgetTimer = setTimeout(() => {
+          budgetController.abort();
+          resolve("timeout");
+        }, this.turnMetaTimeoutMs);
+      });
+
+      const turnAbortPromise = new Promise<"aborted">((resolve) => {
+        turnSignal.addEventListener("abort", () => resolve("aborted"), { once: true });
+      });
+
+      for (const entry of orderedTurnMetaProviders) {
+        if (!entry.active) continue;
+        if (turnSignal.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        if (Date.now() >= deadline) {
+          if (!budgetController.signal.aborted) {
+            budgetController.abort();
+          }
+          this.reportError(
+            `turn_meta:${entry.source}`,
+            new Error(
+              `Turn meta collection exceeded total budget of ${this.turnMetaTimeoutMs}ms.`,
+            ),
+          );
+          break;
+        }
+
+        const providerPromise = Promise.resolve().then(() =>
+          entry.provider(budgetController.signal),
+        );
+        void providerPromise.catch(() => {});
+
+        const raced = await Promise.race<
+          | { readonly kind: "ok"; readonly value: readonly string[] }
+          | { readonly kind: "error"; readonly error: unknown }
+          | { readonly kind: "timeout" }
+          | { readonly kind: "aborted" }
+        >([
+          providerPromise.then(
+            (value) => ({ kind: "ok" as const, value }),
+            (error) => ({ kind: "error" as const, error }),
+          ),
+          budgetTimeoutPromise.then(() => ({ kind: "timeout" as const })),
+          turnAbortPromise.then(() => ({ kind: "aborted" as const })),
+        ]);
+
+        if (raced.kind === "aborted" || turnSignal.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        if (raced.kind === "timeout" || Date.now() > deadline || budgetController.signal.aborted) {
+          if (!budgetController.signal.aborted) {
+            budgetController.abort();
+          }
+          this.reportError(
+            `turn_meta:${entry.source}`,
+            new Error(
+              `Plugin "${entry.source}" turnMetaProvider timed out after ${this.turnMetaTimeoutMs}ms budget.`,
+            ),
+          );
+          break;
+        }
+        if (raced.kind === "error") {
+          this.reportError(`turn_meta:${entry.source}`, raced.error);
+          continue;
+        }
+
+        try {
+          const batch = validateTurnMetaBatch(
+            raced.value,
+            entry.source,
+            MAX_TURN_META_TOTAL_CHARS - totalChars,
+          );
+          for (const line of batch) {
+            totalChars += line.length;
+            lines.push(line);
+          }
+        } catch (validationError) {
+          this.reportError(`turn_meta:${entry.source}`, validationError);
+        }
+      }
+    } finally {
+      if (budgetTimer !== undefined) {
+        clearTimeout(budgetTimer);
+      }
+      turnSignal.removeEventListener("abort", onTurnAbort);
+    }
+
+    return lines;
+  }
+
   private async executeTurnTask(task: QueuedTurnTask): Promise<void> {
     if (task.finished) return;
     const controller = new AbortController();
-    this.activeTaskController = controller;
+    this.activeWorkController = controller;
     this.activeTurnId = task.turnId;
     this.activeTurnWriteFailed = false;
     this.activeTurnWriteFailureMessage = null;
@@ -1094,9 +2285,12 @@ export class DefaultSessionHost implements SessionHost {
         getState: () => this.getState(),
         getMetrics: () => this.getMetrics(),
         listCommands: () => this.listCommands(),
+        listPlugins: () => this.listPlugins(),
       };
 
-      const expanded = await expandInlineCommands(task.text, this.commands, expandCtx);
+      const expanded = task.skipInlineExpand
+        ? { text: task.text, attachments: [] as readonly UserAttachment[] }
+        : await expandInlineCommands(task.text, this.commands, expandCtx);
       if (controller.signal.aborted) {
         outcome = "aborted";
         return;
@@ -1119,6 +2313,18 @@ export class DefaultSessionHost implements SessionHost {
         ...(this.config.maxImageBytes !== undefined
           ? { maxImageBytes: this.config.maxImageBytes }
           : {}),
+        ...(this.config.maxAttachmentsPerTurn !== undefined
+          ? { maxAttachmentsPerTurn: this.config.maxAttachmentsPerTurn }
+          : {}),
+        ...(this.config.maxTotalInlineAttachmentBytes !== undefined
+          ? { maxTotalInlineAttachmentBytes: this.config.maxTotalInlineAttachmentBytes }
+          : {}),
+        ...(this.config.maxTotalInlineAttachmentTokens !== undefined
+          ? { maxTotalInlineAttachmentTokens: this.config.maxTotalInlineAttachmentTokens }
+          : {}),
+        ...(this.config.maxTotalImageBytes !== undefined
+          ? { maxTotalImageBytes: this.config.maxTotalImageBytes }
+          : {}),
         signal: controller.signal,
       });
 
@@ -1127,20 +2333,7 @@ export class DefaultSessionHost implements SessionHost {
         return;
       }
 
-      if (
-        this.pendingPrefixRefresh === "next_turn" ||
-        (this.boundaryPrefixRefreshPending && this.pendingPrefixRefresh !== null)
-      ) {
-        try {
-          await this.refreshPrefix(controller.signal);
-        } catch (refreshError) {
-          if (isAbortError(refreshError) || controller.signal.aborted) {
-            outcome = "aborted";
-            return;
-          }
-          this.reportError("prefix:refresh", refreshError);
-        }
-      }
+      await this.ensurePrefixFreshForModelCall(controller.signal);
 
       if (controller.signal.aborted) {
         outcome = "aborted";
@@ -1152,24 +2345,53 @@ export class DefaultSessionHost implements SessionHost {
           ? `${normalizedAttachments.textBlocks.join("\n\n")}\n\n${expanded.text}`.trim()
           : expanded.text;
 
-      const userTurnNow = this.now();
-      userMessageDate = formatIsoDate(userTurnNow);
+      const pluginTurnMeta = await this.collectPluginTurnMeta(controller.signal);
+      if (controller.signal.aborted) {
+        outcome = "aborted";
+        return;
+      }
+
+      const turnNow = this.now();
+      const turnTs = turnNow.toISOString();
+      userMessageDate = formatIsoDate(turnNow);
       const injectCrossDayMeta = userMessageDate !== this.lastDeliveredDate;
 
-      let writtenUserEvent: SessionEvent;
+      const hadNonEmptyPluginMeta =
+        this.lastEmittedPluginTurnMeta !== null && this.lastEmittedPluginTurnMeta.length > 0;
+      const emitPluginMeta =
+        pluginTurnMeta.length > 0 && !stringArraysEqual(pluginTurnMeta, this.lastEmittedPluginTurnMeta);
+      const clearedPluginMeta = pluginTurnMeta.length === 0 && hadNonEmptyPluginMeta;
+
+      const turnMetaLines: string[] = [
+        ...(injectCrossDayMeta ? [`current_date: ${userMessageDate}`] : []),
+        ...(emitPluginMeta ? pluginTurnMeta : []),
+      ];
+
       try {
-        writtenUserEvent = await this.store.append({
-          type: "user_message",
-          content: combinedContent,
-          channel: task.channel,
-          ...(injectCrossDayMeta ? { turnMetaLines: [`current_date: ${userMessageDate}`] } : {}),
-          ...(normalizedAttachments.images.length > 0
-            ? { images: normalizedAttachments.images }
-            : {}),
-          ...(normalizedAttachments.attachedPaths.length > 0
-            ? { attachedPaths: normalizedAttachments.attachedPaths }
-            : {}),
-        });
+        await this.store.append(
+          {
+            type: "user_message",
+            content: combinedContent,
+            channel: task.channel,
+            ...(turnMetaLines.length > 0 ? { turnMetaLines } : {}),
+            ...(clearedPluginMeta ? { pluginTurnMetaCleared: true } : {}),
+            ...(normalizedAttachments.images.length > 0
+              ? { images: normalizedAttachments.images }
+              : {}),
+            ...(normalizedAttachments.attachedPaths.length > 0
+              ? { attachedPaths: normalizedAttachments.attachedPaths }
+              : {}),
+          },
+          { ts: turnTs },
+        );
+        if (emitPluginMeta) {
+          this.lastEmittedPluginTurnMeta = pluginTurnMeta;
+        } else if (
+          clearedPluginMeta ||
+          (this.lastEmittedPluginTurnMeta === null && pluginTurnMeta.length === 0)
+        ) {
+          this.lastEmittedPluginTurnMeta = [];
+        }
       } catch (writeError) {
         this.activeTurnWriteFailed = true;
         const detail = writeError instanceof Error ? writeError.message : String(writeError);
@@ -1185,13 +2407,14 @@ export class DefaultSessionHost implements SessionHost {
         return;
       }
 
-      const userTsDate = new Date(writtenUserEvent.ts);
-      if (!Number.isNaN(userTsDate.getTime())) {
-        userMessageDate = formatIsoDate(userTsDate);
-      }
+      const effectiveTurnPolicy = mergeTurnPermissionOverride(
+        this.untrustedChannelPolicy,
+        task.turnPolicySnapshot,
+        trusted,
+      );
 
       const turnExecuteTool = this.bridge.createTurnExecuteTool(
-        task.turnPolicySnapshot,
+        effectiveTurnPolicy,
         this.createTurnApprovalHandler(task.turnId, task.channel),
       );
 
@@ -1215,6 +2438,7 @@ export class DefaultSessionHost implements SessionHost {
             this.activeTurnWriteFailureMessage ?? "SessionHost is in recovery_required state.",
           );
         }
+        await this.ensurePrefixFreshForModelCall(controller.signal, { includeNextTurn: false });
         if (!this.frozenPrefix) {
           throw new Error("SessionHost prefix is not initialized.");
         }
@@ -1236,6 +2460,9 @@ export class DefaultSessionHost implements SessionHost {
             });
             if (isEffectiveRelief(relief)) {
               this.lastActualInputTokens = 0;
+              if (relief.action === "compacted") {
+                this.lastEmittedPluginTurnMeta = null;
+              }
               this.emitEvent({ type: "context_relieved", result: relief });
               if (controller.signal.aborted) {
                 wroteCheckpointOnAbort = true;
@@ -1247,7 +2474,7 @@ export class DefaultSessionHost implements SessionHost {
                   await this.refreshPrefix(controller.signal);
                 } catch (refreshError) {
                   this.boundaryPrefixRefreshPending = true;
-                  if (!isAbortError(refreshError)) {
+                  if (!controller.signal.aborted) {
                     this.reportError("prefix:refresh", refreshError);
                   }
                 }
@@ -1260,7 +2487,7 @@ export class DefaultSessionHost implements SessionHost {
               this.enterRecoveryRequired(reliefError.message);
               throw reliefError;
             }
-            if (isAbortError(reliefError) || controller.signal.aborted) {
+            if (controller.signal.aborted || isAbortError(reliefError)) {
               throw new DOMException("Aborted", "AbortError");
             }
             this.reportError("context:relief", reliefError);
@@ -1271,6 +2498,7 @@ export class DefaultSessionHost implements SessionHost {
           }
         }
 
+        await this.ensurePrefixFreshForModelCall(controller.signal, { includeNextTurn: false });
         const events = await this.store.loadAll();
         const nextHeader: RequestHeaderSnapshot = {
           model: this.config.provider.modelId,
@@ -1362,7 +2590,7 @@ export class DefaultSessionHost implements SessionHost {
         errorMessage = `Loop aborted (${loopState.abortedReason}).`;
       }
     } catch (error) {
-      if (!this.activeTurnWriteFailed && (isAbortError(error) || controller.signal.aborted)) {
+      if (!this.activeTurnWriteFailed && controller.signal.aborted) {
         outcome = "aborted";
       } else {
         outcome = "failed";
@@ -1378,7 +2606,9 @@ export class DefaultSessionHost implements SessionHost {
       }
     } finally {
       this.rejectAllPendingApprovals("Turn ended.");
-      this.activeTaskController = null;
+      if (this.activeWorkController === controller) {
+        this.activeWorkController = null;
+      }
       this.activeTurnId = null;
       this.activeTurnWriteFailed = false;
       this.activeTurnWriteFailureMessage = null;
@@ -1394,7 +2624,10 @@ export class DefaultSessionHost implements SessionHost {
     }
   }
 
-  sendMessage(input: SendMessageInput): Promise<SendMessageReceipt> {
+  private enqueueTurnMessage(
+    input: SendMessageInput,
+    options: { readonly skipInlineExpand: boolean },
+  ): Promise<SendMessageReceipt> {
     if (
       this.status === "created" ||
       this.status === "starting" ||
@@ -1416,6 +2649,13 @@ export class DefaultSessionHost implements SessionHost {
       }
     }
 
+    let turnPolicySnapshot: TurnTightenPolicy | undefined;
+    try {
+      turnPolicySnapshot = cloneTurnPolicy(input.turnPolicy);
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+
     const turnId = crypto.randomUUID();
     const channel = input.channel?.trim() || "cli";
     const deliveryMode = input.deliveryMode ?? "queue";
@@ -1430,10 +2670,11 @@ export class DefaultSessionHost implements SessionHost {
       kind: "turn",
       turnId,
       text: input.text,
+      skipInlineExpand: options.skipInlineExpand,
       attachments: cloneAttachments(input.attachments),
       correlationMeta: safeCorrelationMeta,
       channel,
-      turnPolicySnapshot: cloneTurnPolicy(input.turnPolicy),
+      turnPolicySnapshot,
       finished: false,
     };
 
@@ -1457,12 +2698,16 @@ export class DefaultSessionHost implements SessionHost {
     });
   }
 
-  abort(): void {
-    this.rejectAllPendingApprovals("Turn aborted by user.");
-    this.activeTaskController?.abort();
+  sendMessage(input: SendMessageInput): Promise<SendMessageReceipt> {
+    return this.enqueueTurnMessage(input, { skipInlineExpand: false });
   }
 
-  compact(): Promise<PressureReliefResult> {
+  abort(): void {
+    this.rejectAllPendingApprovals("Turn aborted by user.");
+    this.activeWorkController?.abort();
+  }
+
+  private enqueueCompact(origin?: CommandOrigin): Promise<PressureReliefResult> {
     if (
       this.status === "created" ||
       this.status === "starting" ||
@@ -1478,12 +2723,17 @@ export class DefaultSessionHost implements SessionHost {
     return new Promise<PressureReliefResult>((resolve, reject) => {
       this.taskQueue.push({
         kind: "compact",
+        ...(origin ? { origin } : {}),
         resolve,
         reject,
         settled: false,
       });
       this.ensureDrainScheduled();
     });
+  }
+
+  compact(): Promise<PressureReliefResult> {
+    return this.enqueueCompact();
   }
 
   listCommands(): readonly CommandMeta[] {
@@ -1508,9 +2758,9 @@ export class DefaultSessionHost implements SessionHost {
     const name = rawName.trim().replace(/^\/+/, "");
     const channel = options?.channel?.trim() || "cli";
     const trusted = this.isTrustedChannel(channel);
-    const def = this.commands.get(name);
+    const registered = this.commands.getEntry(name);
 
-    if (!def) {
+    if (!registered) {
       const result: CommandResult = {
         ok: false,
         output: `Unknown command "/${name}". Type /help for available commands.`,
@@ -1524,6 +2774,8 @@ export class DefaultSessionHost implements SessionHost {
       });
       return result;
     }
+
+    const { definition: def, source, isHost } = registered;
 
     if (def.requiresTrustedChannel && !trusted) {
       const result: CommandResult = {
@@ -1540,10 +2792,32 @@ export class DefaultSessionHost implements SessionHost {
       return result;
     }
 
+    const commandId = crypto.randomUUID();
+    const sourceEntry = isHost ? undefined : this.managedPlugins.get(source);
+    const cmdActivationSeq = sourceEntry?.activationSeq ?? 0;
     const cmdController = new AbortController();
-    this.activeCommandControllers.add(cmdController);
+    const record: ActiveCommandRecord = {
+      commandId,
+      isHost,
+      source,
+      activationSeq: cmdActivationSeq,
+      controller: cmdController,
+      promise: null,
+    };
+    this.activeCommands.set(commandId, record);
+
+    let commandFinished = false;
+    const origin: CommandOrigin = {
+      commandId,
+      isHost,
+      source,
+      activationSeq: cmdActivationSeq,
+    };
 
     const assertCommandActive = (): void => {
+      if (commandFinished) {
+        throw new Error(`Command "/${name}" context has been revoked after completion.`);
+      }
       if (
         cmdController.signal.aborted ||
         this.stopRequested ||
@@ -1552,6 +2826,12 @@ export class DefaultSessionHost implements SessionHost {
         this.status === "recovery_required"
       ) {
         throw new Error(`Command "/${name}" aborted because SessionHost is "${this.status}".`);
+      }
+      if (!isHost) {
+        const current = this.managedPlugins.get(source);
+        if (!current || !current.active || current.activationSeq !== cmdActivationSeq) {
+          throw new Error(`Command "/${name}" revoked because plugin "${source}" is no longer active.`);
+        }
       }
     };
 
@@ -1563,16 +2843,43 @@ export class DefaultSessionHost implements SessionHost {
             signal: cmdController.signal,
             channel,
             trustedChannel: trusted,
-            getState: () => this.getState(),
-            getMetrics: () => this.getMetrics(),
-            listCommands: () => this.listCommands(),
+            getState: () => {
+              assertCommandActive();
+              return this.getState();
+            },
+            getMetrics: () => {
+              assertCommandActive();
+              return this.getMetrics();
+            },
+            listCommands: () => {
+              assertCommandActive();
+              return this.listCommands();
+            },
+            listPlugins: () => {
+              assertCommandActive();
+              return this.listPlugins();
+            },
             setPermissionMode: (mode) => {
               assertCommandActive();
               this.setPermissionMode(mode, channel);
             },
             compact: () => {
               assertCommandActive();
-              return this.compact();
+              if (!trusted) {
+                return Promise.reject(
+                  new Error(`Channel "${channel}" is not allowed to call compact.`),
+                );
+              }
+              return this.enqueueCompact(origin);
+            },
+            setPluginEnabled: (pluginName, enabled) => {
+              assertCommandActive();
+              if (!isHost && pluginName.trim() === source && !enabled) {
+                return Promise.reject(
+                  new Error(`Plugin "${source}" cannot disable itself from inside its own command.`),
+                );
+              }
+              return this.enqueuePluginSetEnabled(pluginName, enabled, { channel }, origin);
             },
           };
           const outcome = await def.execute(rawArgs, ctx);
@@ -1582,17 +2889,33 @@ export class DefaultSessionHost implements SessionHost {
           signal: cmdController.signal,
           channel,
           trustedChannel: trusted,
-          getState: () => this.getState(),
-          getMetrics: () => this.getMetrics(),
-          listCommands: () => this.listCommands(),
+          getState: () => {
+            assertCommandActive();
+            return this.getState();
+          },
+          getMetrics: () => {
+            assertCommandActive();
+            return this.getMetrics();
+          },
+          listCommands: () => {
+            assertCommandActive();
+            return this.listCommands();
+          },
+          listPlugins: () => {
+            assertCommandActive();
+            return this.listPlugins();
+          },
         };
         const outcome = await def.execute(rawArgs, ctx);
         assertCommandActive();
-        const receipt = await this.sendMessage({
-          text: outcome.expandedText,
-          ...(outcome.attachments ? { attachments: outcome.attachments } : {}),
-          channel,
-        });
+        const receipt = await this.enqueueTurnMessage(
+          {
+            text: outcome.expandedText,
+            ...(outcome.attachments ? { attachments: outcome.attachments } : {}),
+            channel,
+          },
+          { skipInlineExpand: true },
+        );
         return {
           ok: true,
           output: `Dispatched "/${name}" as turn ${receipt.turnId}.`,
@@ -1605,13 +2928,13 @@ export class DefaultSessionHost implements SessionHost {
       }
     });
 
-    this.activeCommandPromises.add(execPromise);
+    record.promise = execPromise;
     let result: CommandResult;
     try {
       result = await execPromise;
     } finally {
-      this.activeCommandPromises.delete(execPromise);
-      this.activeCommandControllers.delete(cmdController);
+      commandFinished = true;
+      this.activeCommands.delete(commandId);
     }
 
     this.emitEvent({
@@ -1632,8 +2955,125 @@ export class DefaultSessionHost implements SessionHost {
     if (!this.isTrustedChannel(channel)) {
       throw new Error(`Channel "${channel}" is not allowed to list host files.`);
     }
-    const events = await this.store.loadFullHistory();
-    return extractRecentFiles(events, this.config.pathPolicy ?? {}, query, limit);
+    const segments = await this.store.loadAllSegments();
+    return extractRecentFilesFromSegments(segments, this.config.pathPolicy ?? {}, query, limit);
+  }
+
+  listPlugins(): readonly PluginMeta[] {
+    return Object.freeze(
+      [...this.managedPlugins.values()]
+        .sort((a, b) => a.order - b.order)
+        .map((entry) =>
+          deepFreeze<PluginMeta>({
+            name: entry.name,
+            enabled: entry.enabled,
+            active: entry.active,
+            toolNames: [...entry.toolNames],
+            commandNames: [...entry.commandNames],
+            prefixProviderCount: entry.prefixProviderCount,
+            turnMetaProviderCount: entry.turnMetaProviderCount,
+          }),
+        ),
+    );
+  }
+
+  private assertPluginControlAllowed(operation: string, channel: string): void {
+    if (
+      this.status === "created" ||
+      this.status === "starting" ||
+      this.status === "stopping" ||
+      this.status === "recovery_required" ||
+      this.status === "disposed"
+    ) {
+      throw new Error(`Cannot ${operation} while SessionHost is in status "${this.status}".`);
+    }
+    if (!this.isTrustedChannel(channel)) {
+      throw new Error(`Channel "${channel}" is not allowed to call ${operation}.`);
+    }
+  }
+
+  loadPlugin(plugin: HostPlugin, options?: PluginControlOptions): Promise<void> {
+    const channel = options?.channel?.trim() || "cli";
+    let pluginName: string;
+    try {
+      this.assertPluginControlAllowed("loadPlugin", channel);
+      pluginName = plugin.name;
+      assertValidPluginName(pluginName);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const prefixRefresh = options?.prefixRefresh ?? "next_turn";
+    return new Promise<void>((resolve, reject) => {
+      this.taskQueue.push({
+        kind: "plugin_load",
+        pluginName,
+        plugin,
+        prefixRefresh,
+        resolve,
+        reject,
+        settled: false,
+      });
+      this.ensureDrainScheduled();
+    });
+  }
+
+  unloadPlugin(pluginName: string, options?: PluginControlOptions): Promise<boolean> {
+    const channel = options?.channel?.trim() || "cli";
+    try {
+      this.assertPluginControlAllowed("unloadPlugin", channel);
+      assertValidPluginName(pluginName);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const prefixRefresh = options?.prefixRefresh ?? "next_turn";
+    return new Promise<boolean>((resolve, reject) => {
+      this.taskQueue.push({
+        kind: "plugin_unload",
+        pluginName,
+        prefixRefresh,
+        resolve,
+        reject,
+        settled: false,
+      });
+      this.ensureDrainScheduled();
+    });
+  }
+
+  private enqueuePluginSetEnabled(
+    pluginName: string,
+    enabled: boolean,
+    options?: PluginControlOptions,
+    origin?: CommandOrigin,
+  ): Promise<boolean> {
+    const channel = options?.channel?.trim() || "cli";
+    try {
+      this.assertPluginControlAllowed("setPluginEnabled", channel);
+      assertValidPluginName(pluginName);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const prefixRefresh = options?.prefixRefresh ?? "next_turn";
+    return new Promise<boolean>((resolve, reject) => {
+      this.taskQueue.push({
+        kind: "plugin_set_enabled",
+        pluginName,
+        enabled,
+        prefixRefresh,
+        ...(origin ? { origin } : {}),
+        resolve,
+        reject,
+        settled: false,
+      });
+      this.ensureDrainScheduled();
+    });
+  }
+
+  setPluginEnabled(
+    pluginName: string,
+    enabled: boolean,
+    options?: PluginControlOptions,
+  ): Promise<boolean> {
+    return this.enqueuePluginSetEnabled(pluginName, enabled, options);
   }
 
   getState(): HostState {
@@ -1651,6 +3091,7 @@ export class DefaultSessionHost implements SessionHost {
       pendingApprovals: [...this.pendingApprovals.values()].map((entry) => entry.view),
       tools: this.tools.getSchemas(),
       commands: this.commands.list(),
+      plugins: this.listPlugins(),
     };
   }
 

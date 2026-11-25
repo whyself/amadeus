@@ -18,7 +18,12 @@ import type {
   PluginApi,
   ToolRiskLevel,
 } from "../runtime/types.ts";
-import type { SessionEvent, SessionMetrics } from "../session/types.ts";
+import type {
+  ReadSegmentsOptions,
+  SessionEvent,
+  SessionMetrics,
+  SessionSegmentEvents,
+} from "../session/types.ts";
 
 export type HostLifecycleStatus =
   | "created"
@@ -84,6 +89,9 @@ export interface ApprovalRequestView {
   readonly concurrencySafe: boolean;
   readonly reasons: readonly string[];
   readonly forced: boolean;
+  readonly targetToolName?: string;
+  readonly targetDigest?: string;
+  readonly sessionMemoryAllowed: boolean;
 }
 
 export interface PendingApprovalView {
@@ -130,11 +138,13 @@ export interface ExpandCommandContext {
   readonly getState: () => HostState;
   readonly getMetrics: () => Promise<SessionMetrics>;
   readonly listCommands: () => readonly CommandMeta[];
+  readonly listPlugins: () => readonly PluginMeta[];
 }
 
 export interface ControlCommandContext extends ExpandCommandContext {
   readonly setPermissionMode: (mode: PermissionMode) => void;
   readonly compact: () => Promise<PressureReliefResult>;
+  readonly setPluginEnabled: (pluginName: string, enabled: boolean) => Promise<boolean>;
 }
 
 export interface ControlCommandOutcome {
@@ -177,6 +187,27 @@ export type PrefixProvider = (
   signal: AbortSignal,
 ) => Promise<readonly SystemBlock[]> | readonly SystemBlock[];
 
+export type TurnMetaProvider = (
+  signal: AbortSignal,
+) => Promise<readonly string[]> | readonly string[];
+
+export type PluginChangeAction = "loaded" | "unloaded" | "enabled" | "disabled";
+
+export interface PluginMeta {
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly active: boolean;
+  readonly toolNames: readonly string[];
+  readonly commandNames: readonly string[];
+  readonly prefixProviderCount: number;
+  readonly turnMetaProviderCount: number;
+}
+
+export interface PluginControlOptions {
+  readonly channel?: string;
+  readonly prefixRefresh?: PrefixRefreshUrgency;
+}
+
 export interface HostState {
   readonly sessionId: string;
   readonly activeSegment: number;
@@ -190,6 +221,7 @@ export interface HostState {
   readonly pendingApprovals: readonly PendingApprovalView[];
   readonly tools: readonly ToolSchema[];
   readonly commands: readonly CommandMeta[];
+  readonly plugins: readonly PluginMeta[];
 }
 
 export type EffectivePressureReliefResult = Exclude<
@@ -245,6 +277,17 @@ export type HostEvent =
     }
   | { readonly type: "prefix_refreshed"; readonly prefixHash: string }
   | {
+      readonly type: "plugin_changed";
+      readonly pluginName: string;
+      readonly action: PluginChangeAction;
+    }
+  | {
+      readonly type: "plugin_event";
+      readonly source: string;
+      readonly topic: string;
+      readonly payload?: JsonObject;
+    }
+  | {
       readonly type: "command_result";
       readonly command: string;
       readonly channel: string;
@@ -272,9 +315,14 @@ export interface HostSubscription {
 export interface HostExtensionApi extends PluginApi {
   readonly startSignal: AbortSignal;
   registerCommand(command: SlashCommandDefinition): void;
+  registerPrefixProvider(provider: PrefixProvider): void;
+  registerTurnMetaProvider(provider: TurnMetaProvider): void;
   invalidatePrefix(urgency: PrefixRefreshUrgency): void;
   notify(notification: Omit<HostNotification, "source">): void;
+  emitPluginEvent(topic: string, payload?: JsonObject): void;
+  listPlugins(): readonly PluginMeta[];
   readEvents(): Promise<readonly SessionEvent[]>;
+  readSegments(options?: ReadSegmentsOptions): Promise<readonly SessionSegmentEvents[]>;
   onHostEvent(listener: (event: HostEvent) => Promise<void> | void): void;
 }
 
@@ -294,13 +342,20 @@ export interface SessionHostConfig {
   readonly permissionPolicy: PermissionPolicyConfig;
   readonly pathPolicy?: PathPolicyConfig;
   readonly trustedChannels?: readonly string[];
+  readonly untrustedChannelPolicy?: TurnTightenPolicy;
   readonly contextPressure: ContextPressureConfig;
   readonly loopGuard: LoopGuardConfig;
   readonly truncation?: Omit<ToolTruncationConfig, "offloadDir" | "onOffloaded">;
   readonly plugins?: readonly HostPlugin[];
+  readonly disabledPlugins?: readonly string[];
+  readonly turnMetaTimeoutMs?: number;
   readonly maxInlineAttachmentBytes?: number;
   readonly maxInlineAttachmentTokens?: number;
   readonly maxImageBytes?: number;
+  readonly maxAttachmentsPerTurn?: number;
+  readonly maxTotalInlineAttachmentBytes?: number;
+  readonly maxTotalInlineAttachmentTokens?: number;
+  readonly maxTotalImageBytes?: number;
   readonly onError?: HostErrorHandler;
   readonly now?: () => Date;
 }
@@ -319,6 +374,15 @@ export interface SessionHost {
     rawArgs?: string,
     options?: RunCommandOptions,
   ): Promise<CommandResult>;
+
+  listPlugins(): readonly PluginMeta[];
+  loadPlugin(plugin: HostPlugin, options?: PluginControlOptions): Promise<void>;
+  unloadPlugin(pluginName: string, options?: PluginControlOptions): Promise<boolean>;
+  setPluginEnabled(
+    pluginName: string,
+    enabled: boolean,
+    options?: PluginControlOptions,
+  ): Promise<boolean>;
 
   listRecentFiles(
     query?: string,

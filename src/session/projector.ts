@@ -156,7 +156,7 @@ function appendOmittedImagesNote(
   missingPaths: readonly string[] | undefined,
 ): string {
   if (!missingPaths || missingPaths.length === 0) return content;
-  const note = missingPaths.map((p) => `[Image omitted: "${p}" not found]`).join("\n");
+  const note = missingPaths.map(() => "[Image omitted: unavailable]").join("\n");
   return content.length > 0 ? `${content}\n${note}` : note;
 }
 
@@ -317,6 +317,11 @@ function prepareReconstructionSlice(
   if (!target || target.type !== "assistant_message") {
     throw new Error(
       `Cannot reconstruct request: seq ${targetAssistantSeq} is not an assistant_message.`,
+    );
+  }
+  if (target.carriedFrom !== undefined) {
+    throw new Error(
+      `Cannot reconstruct request: seq ${targetAssistantSeq} is a carried copy from segment ${target.carriedFrom.segment} (seq ${target.carriedFrom.seq}); reconstruct from its origin segment instead.`,
     );
   }
   const prefix = events.filter((ev) => ev.seq < targetAssistantSeq);

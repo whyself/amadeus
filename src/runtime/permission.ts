@@ -193,7 +193,8 @@ export class PermissionGate {
       return Promise.resolve({ allowed: true });
     }
 
-    const forced = turnOverride?.forcedAsk === true;
+    const forced =
+      turnOverride?.forcedAsk === true || params.turnPolicy?.disableFullAccess === true;
 
     if (!forced && this.mode === "full_access") {
       return Promise.resolve({ allowed: true });

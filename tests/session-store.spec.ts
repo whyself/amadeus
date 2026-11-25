@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as fsPromises from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -13,6 +14,8 @@ import {
   reconstructRequestAt,
   runAgentLoop,
   SegmentedSessionStore,
+  SessionLockError,
+  SessionRecoveryError,
 } from "../src/index.ts";
 import type {
   LlmStreamChunk,
@@ -344,9 +347,8 @@ describe("AgentLoop + JsonlSessionStore 端到端闭环", () => {
     const filePath = await createTempSessionPath();
     const sessionDir = path.dirname(filePath);
     const store = new JsonlSessionStore(filePath);
-    const pngBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString(
-      "base64",
-    );
+    const pngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 
     const userImgRef = await persistImageBlob(
       path.join(sessionDir, "blobs"),
@@ -611,5 +613,379 @@ describe("SegmentedSessionStore 切段、崩溃前滚与 100% 请求重建", () 
     expect(recoveredStore.getActiveSegment().segment).toBe(2);
     expect(recoveredActive.events.some((e) => e.type === "segment_started")).toBe(true);
     expect(recoveredActive.events.some((e) => e.type === "assistant_message" && e.content === "seg2 reply")).toBe(true);
+
+    const carriedAssistant = seg2Events.find(
+      (e) => e.type === "assistant_message" && e.carriedFrom !== undefined,
+    );
+    expect(carriedAssistant).toBeDefined();
+    expect(() => reconstructRequestAt(seg2Events, carriedAssistant?.seq ?? 0)).toThrow(/carried copy/);
+    await store.releaseLock();
+  });
+
+  test("独占写锁、纯只读查询、孤儿候选段屏蔽、损坏封存链拒绝、图片 SHA-256 校验与封存游标分页", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "amadeus-seg-lock-"));
+    tempDirs.push(dir);
+    const fixedDate = new Date(2026, 10, 25, 10, 0, 0);
+    const store1 = new SegmentedSessionStore(dir, () => fixedDate);
+    const report1 = await store1.openAndRecover();
+    expect(report1.activeSegment).toBe(1);
+
+    const store2 = new SegmentedSessionStore(dir, () => fixedDate);
+    let lockErr: unknown;
+    try {
+      await store2.openAndRecover();
+    } catch (e) {
+      lockErr = e;
+    }
+    expect(lockErr).toBeInstanceOf(SessionLockError);
+
+    let writeErr: unknown;
+    try {
+      await store2.append({ type: "user_message", content: "blocked", channel: "cli" });
+    } catch (e) {
+      writeErr = e;
+    }
+    expect(writeErr).toBeInstanceOf(SessionLockError);
+
+    const pngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+    const imgRef = await persistImageBlob(
+      store1.blobDir,
+      { mediaType: "image/png", dataBase64: pngBase64 },
+      dir,
+    );
+    expect(imgRef.sha256).toHaveLength(64);
+    const loadedImg = await loadImageRef(imgRef, dir);
+    expect(loadedImg.dataBase64).toBe(pngBase64);
+
+    await store1.append({ type: "session_created", model: "m-1", workspace: dir });
+    const u1 = await store1.append({
+      type: "user_message",
+      content: "with img",
+      channel: "cli",
+      images: [imgRef],
+    });
+    await store1.rotateSegment({
+      coveredUpToSeq: u1.seq,
+      handoffSummary: "seg1 summary",
+      compactionModel: "m-1",
+      compactionUsage: { uncachedInputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 },
+      retainedEvents: [],
+    });
+    const u2 = await store1.append({ type: "user_message", content: "seg2 msg", channel: "cli" });
+    await store1.rotateSegment({
+      coveredUpToSeq: u2.seq,
+      handoffSummary: "seg2 summary",
+      compactionModel: "m-1",
+      compactionUsage: { uncachedInputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 },
+      retainedEvents: [],
+    });
+    await store1.append({ type: "user_message", content: "seg3 active", channel: "cli" });
+    await store1.releaseLock();
+
+    const orphanPath = path.join(store1.segmentsDir, "0004_2026-11-25.jsonl");
+    await writeFile(
+      orphanPath,
+      `${JSON.stringify({
+        id: "orphan-1",
+        seq: 1,
+        parentId: null,
+        ts: fixedDate.toISOString(),
+        type: "segment_started",
+        segment: 4,
+        prevSegment: 3,
+        prevFile: "segments/0003_2026-11-25.jsonl",
+        handoffSummary: "orphan",
+        coveredUpToSeq: 1,
+        compactionModel: "m-1",
+      })}\n`,
+      "utf8",
+    );
+
+    await rm(store1.pointerPath, { force: true });
+    const readOnlyStore = new SegmentedSessionStore(dir, () => fixedDate);
+    const allSegs = await readOnlyStore.loadAllSegments();
+    expect(allSegs.map((s) => [s.segment, s.sealed])).toEqual([
+      [1, true],
+      [2, true],
+      [3, false],
+    ]);
+    expect(await readFile(store1.pointerPath, "utf8").catch(() => null)).toBeNull();
+
+    const sealedPage1 = await readOnlyStore.loadAllSegments({
+      sealedOnly: true,
+      afterSegment: 0,
+      limit: 1,
+    });
+    expect(sealedPage1.map((s) => s.segment)).toEqual([1]);
+    const sealedPage2 = await readOnlyStore.loadAllSegments({
+      sealedOnly: true,
+      afterSegment: 1,
+      limit: 5,
+    });
+    expect(sealedPage2.map((s) => s.segment)).toEqual([2]);
+
+    const recoverStore = new SegmentedSessionStore(dir, () => fixedDate);
+    const recoveryReport = await recoverStore.openAndRecover();
+    expect(recoveryReport.activeSegment).toBe(3);
+    expect(recoveryReport.recoveredPointer).toBe(true);
+    expect(recoveryReport.warnings.some((w) => w.includes("0004_2026-11-25.jsonl"))).toBe(true);
+    expect(await readFile(store1.pointerPath, "utf8")).toContain('"activeSegment": 3');
+
+    await writeFile(path.join(dir, imgRef.path), Buffer.from("tampered-bytes"));
+    const seg1Loaded = await recoverStore.loadAllSegments({ limit: 1 });
+    const degraded = await projectToLlmMessagesWithImages(seg1Loaded[0]?.events ?? [], dir);
+    const firstMsg = degraded[0];
+    expect(firstMsg?.role).toBe("user");
+    expect(firstMsg?.content).toContain("[Image omitted: unavailable]");
+    expect(firstMsg?.content).not.toContain("blobs/");
+    await recoverStore.releaseLock();
+
+    await writeFile(
+      path.join(store1.segmentsDir, "0001_2026-11-26.jsonl"),
+      `${JSON.stringify({
+        id: "dup-root",
+        seq: 1,
+        parentId: null,
+        ts: fixedDate.toISOString(),
+        type: "session_created",
+        model: "m-1",
+        workspace: dir,
+      })}\n`,
+      "utf8",
+    );
+    const corruptStore = new SegmentedSessionStore(dir, () => fixedDate);
+    let recErr: unknown;
+    try {
+      await corruptStore.openAndRecover();
+    } catch (e) {
+      recErr = e;
+    }
+    expect(recErr).toBeInstanceOf(SessionRecoveryError);
+    await corruptStore.releaseLock();
+  });
+
+  test("v6 复审回归：写锁交接游标重同步、封存报错后禁止续写旧段、反链核验摘要与坏图片摘要不丢消息", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "amadeus-seg-v6-"));
+    tempDirs.push(dir);
+    const fixedDate = new Date(2026, 10, 25, 11, 0, 0);
+
+    const storeA = new SegmentedSessionStore(dir, () => fixedDate);
+    await storeA.openAndRecover();
+    const e1 = await storeA.append({ type: "user_message", content: "from A1", channel: "cli" });
+    expect(e1.seq).toBe(1);
+    await storeA.releaseLock();
+
+    const storeB = new SegmentedSessionStore(dir, () => fixedDate);
+    await storeB.openAndRecover();
+    const e2 = await storeB.append({ type: "user_message", content: "from B2", channel: "cli" });
+    expect(e2.seq).toBe(2);
+    expect(e2.parentId).toBe(e1.id);
+    await storeB.releaseLock();
+
+    await storeA.openAndRecover();
+    const e3 = await storeA.append({ type: "user_message", content: "from A3", channel: "cli" });
+    expect(e3.seq).toBe(3);
+    expect(e3.parentId).toBe(e2.id);
+
+    const badShaEvent = await storeA.append({
+      type: "user_message",
+      content: "keep this text despite bad sha",
+      channel: "cli",
+      images: [{ path: "blobs/missing.png", mediaType: "image/png", sha256: "not-a-valid-hex" }],
+    });
+    const activeLoaded = await storeA.loadActive();
+    expect(activeLoaded.events.some((ev) => ev.id === badShaEvent.id)).toBe(true);
+    const projected = await projectToLlmMessagesWithImages(activeLoaded.events, dir);
+    const lastProjected = projected[projected.length - 1];
+    expect(lastProjected?.role).toBe("user");
+    expect(lastProjected?.content).toContain("keep this text despite bad sha");
+    expect(lastProjected?.content).toContain("[Image omitted: unavailable]");
+
+    const rotated = await storeA.rotateSegment({
+      coveredUpToSeq: e3.seq,
+      handoffSummary: "official summary v1",
+      compactionModel: "m-1",
+      compactionUsage: { uncachedInputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 },
+      retainedEvents: [],
+    });
+    await storeA.releaseLock();
+
+    const seg2Raw = await readFile(rotated.nextFilePath, "utf8");
+    const tamperedSeg2 = seg2Raw.replace("official summary v1", "tampered summary");
+    await writeFile(rotated.nextFilePath, tamperedSeg2, "utf8");
+    const tamperCheck = new SegmentedSessionStore(dir, () => fixedDate);
+    let tamperErr: unknown;
+    try {
+      await tamperCheck.openAndRecover();
+    } catch (e) {
+      tamperErr = e;
+    }
+    expect(tamperErr).toBeInstanceOf(SessionRecoveryError);
+    await tamperCheck.releaseLock();
+
+    const tamperedModelSeg2 = seg2Raw.replace('"compactionModel":"m-1"', '"compactionModel":"m-evil"');
+    await writeFile(rotated.nextFilePath, tamperedModelSeg2, "utf8");
+    const tamperModelCheck = new SegmentedSessionStore(dir, () => fixedDate);
+    let tamperModelErr: unknown;
+    try {
+      await tamperModelCheck.openAndRecover();
+    } catch (e) {
+      tamperModelErr = e;
+    }
+    expect(tamperModelErr).toBeInstanceOf(SessionRecoveryError);
+    await tamperModelCheck.releaseLock();
+    await writeFile(rotated.nextFilePath, seg2Raw, "utf8");
+
+    const dirLockFail = await mkdtemp(path.join(os.tmpdir(), "amadeus-seg-lockfail-"));
+    tempDirs.push(dirLockFail);
+    const lockFailStore = new SegmentedSessionStore(dirLockFail, () => fixedDate);
+    const realOpen = fsPromises.open;
+    const openSpy = spyOn(fsPromises, "open").mockImplementation(async (filePath, flags, mode) => {
+      const handle = await realOpen(filePath, flags, mode);
+      if (String(filePath) === lockFailStore.lockPath && flags === "wx") {
+        Reflect.set(handle, "writeFile", async () => {
+          throw new Error("simulated disk full during lock write");
+        });
+      }
+      return handle;
+    });
+    let lockInitErr: unknown;
+    try {
+      await lockFailStore.openAndRecover();
+    } catch (e) {
+      lockInitErr = e;
+    } finally {
+      openSpy.mockRestore();
+    }
+    expect(lockInitErr).toBeInstanceOf(SessionLockError);
+    expect(lockFailStore.isLockHeld()).toBe(false);
+    expect(await readFile(lockFailStore.lockPath, "utf8").catch(() => null)).toBeNull();
+    await lockFailStore.openAndRecover();
+    await lockFailStore.releaseLock();
+
+    const dir2 = await mkdtemp(path.join(os.tmpdir(), "amadeus-seg-v6-seal-"));
+    tempDirs.push(dir2);
+    const storeSeal = new SegmentedSessionStore(dir2, () => fixedDate);
+    await storeSeal.openAndRecover();
+    const u1 = await storeSeal.append({ type: "user_message", content: "m1", channel: "cli" });
+    const innerActiveStore = Reflect.get(storeSeal, "activeStore") as JsonlSessionStore;
+    const origAppendBatch = innerActiveStore.appendBatch.bind(innerActiveStore);
+    let injectOnce = true;
+    Reflect.set(innerActiveStore, "appendBatch", async (payloads: Parameters<JsonlSessionStore["appendBatch"]>[0]) => {
+      const res = await origAppendBatch(payloads);
+      if (injectOnce) {
+        injectOnce = false;
+        throw new Error("simulated failure after seal committed");
+      }
+      return res;
+    });
+    let rotateErr: unknown;
+    try {
+      await storeSeal.rotateSegment({
+        coveredUpToSeq: u1.seq,
+        handoffSummary: "seal summary",
+        compactionModel: "m-1",
+        compactionUsage: { uncachedInputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 },
+        retainedEvents: [],
+      });
+    } catch (e) {
+      rotateErr = e;
+    }
+    expect(rotateErr).toBeInstanceOf(Error);
+    const afterRecoverWrite = await storeSeal.append({
+      type: "user_message",
+      content: "must land in segment 2",
+      channel: "cli",
+    });
+    expect(storeSeal.getActiveSegment().segment).toBe(2);
+    expect(afterRecoverWrite.content).toBe("must land in segment 2");
+    const verifiedSegments = await storeSeal.loadAllSegments();
+    expect(verifiedSegments.map((s) => [s.segment, s.sealed])).toEqual([
+      [1, true],
+      [2, false],
+    ]);
+    await storeSeal.releaseLock();
+
+    const dirBadPtr = await mkdtemp(path.join(os.tmpdir(), "amadeus-seg-badptr-"));
+    tempDirs.push(dirBadPtr);
+    await writeFile(path.join(dirBadPtr, "notes.txt"), "user text\n", "utf8");
+    await writeFile(
+      path.join(dirBadPtr, "current.json"),
+      JSON.stringify({ version: 1, activeSegment: 1, activeFile: "notes.txt" }),
+      "utf8",
+    );
+    const badPtrStore = new SegmentedSessionStore(dirBadPtr, () => fixedDate);
+    let badPtrErr: unknown;
+    try {
+      await badPtrStore.openAndRecover();
+    } catch (e) {
+      badPtrErr = e;
+    }
+    expect(badPtrErr).toBeInstanceOf(SessionRecoveryError);
+    await badPtrStore.releaseLock();
+    expect(await readFile(path.join(dirBadPtr, "notes.txt"), "utf8")).toBe("user text\n");
+
+    const dirBadHead = await mkdtemp(path.join(os.tmpdir(), "amadeus-seg-badhead-"));
+    tempDirs.push(dirBadHead);
+    const badHeadStore = new SegmentedSessionStore(dirBadHead, () => fixedDate);
+    await badHeadStore.openAndRecover();
+    const h1 = await badHeadStore.append({ type: "user_message", content: "h1", channel: "cli" });
+    const rotHead = await badHeadStore.rotateSegment({
+      coveredUpToSeq: h1.seq,
+      handoffSummary: "head summary",
+      compactionModel: "m-1",
+      compactionUsage: { uncachedInputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 },
+      retainedEvents: [],
+    });
+    await badHeadStore.releaseLock();
+    const origSeg2 = await readFile(rotHead.nextFilePath, "utf8");
+    await writeFile(rotHead.nextFilePath, `{corrupt-first-line\n${origSeg2}`, "utf8");
+    const checkBadHead = new SegmentedSessionStore(dirBadHead, () => fixedDate);
+    let badHeadErr: unknown;
+    try {
+      await checkBadHead.openAndRecover();
+    } catch (e) {
+      badHeadErr = e;
+    }
+    expect(badHeadErr).toBeInstanceOf(SessionRecoveryError);
+    await checkBadHead.releaseLock();
+
+    const outsideSegmentsDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-outside-segs-"));
+    tempDirs.push(outsideSegmentsDir);
+    const dirJunction = await mkdtemp(path.join(os.tmpdir(), "amadeus-seg-junction-"));
+    tempDirs.push(dirJunction);
+    await symlink(
+      outsideSegmentsDir,
+      path.join(dirJunction, "segments"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const junctionStore = new SegmentedSessionStore(dirJunction, () => fixedDate);
+    let junctionErr: unknown;
+    try {
+      await junctionStore.openAndRecover();
+    } catch (e) {
+      junctionErr = e;
+    }
+    expect(junctionErr).toBeInstanceOf(SessionRecoveryError);
+    await junctionStore.releaseLock();
+
+    const danglingTarget = path.join(outsideSegmentsDir, "nonexistent-target-dir");
+    const dirDanglingJunction = await mkdtemp(path.join(os.tmpdir(), "amadeus-seg-dangling-"));
+    tempDirs.push(dirDanglingJunction);
+    await symlink(
+      danglingTarget,
+      path.join(dirDanglingJunction, "segments"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const danglingStore = new SegmentedSessionStore(dirDanglingJunction, () => fixedDate);
+    let danglingErr: unknown;
+    try {
+      await danglingStore.openAndRecover();
+    } catch (e) {
+      danglingErr = e;
+    }
+    expect(danglingErr).toBeInstanceOf(SessionRecoveryError);
+    await danglingStore.releaseLock();
   });
 });

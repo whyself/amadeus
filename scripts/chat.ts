@@ -998,9 +998,16 @@ async function main(): Promise<void> {
             notifyIfAllTurnsIdle();
             break;
           }
+          case "plugin_changed":
+            flushInlineStream();
+            process.stdout.write(
+              `${ANSI_CYAN}[plugin] ${event.pluginName} ${event.action}${ANSI_RESET}\n`,
+            );
+            break;
           case "state_changed":
           case "prefix_refreshed":
           case "command_result":
+          case "plugin_event":
             break;
         }
       },

@@ -7,6 +7,7 @@ import {
   createPlatformAttachmentOpener,
   createSessionHost,
   expandInlineCommands,
+  extractRecentFiles,
   hasCompleteImageFrame,
   HookRunner,
   JsonlSessionStore,
@@ -21,14 +22,17 @@ import {
 } from "../src/index.ts";
 import type {
   AttachmentFileOpener,
+  ControlCommandContext,
   EventEnvelope,
   HostEvent,
+  HostExtensionApi,
   HostPlugin,
   LlmStreamChunk,
   LlmUsage,
   ModelProvider,
   ModelStreamParams,
   PrefixProvider,
+  SessionEvent,
   SessionEventPayload,
   SessionHost,
   SessionHostConfig,
@@ -635,6 +639,7 @@ describe("SessionHost 两档前缀换血、冷启动恢复与跨午夜日期", (
           content: "past midnight answer",
           stopReason: "stop",
         });
+        await coldStore.releaseLock();
 
         coldClock = new Date(2026, 10, 25, 0, 5, 0);
         const { provider: coldProvider, calls: coldCalls } = createScriptedProvider([
@@ -678,6 +683,7 @@ describe("SessionHost 两档前缀换血、冷启动恢复与跨午夜日期", (
         compactionUsage: makeUsage(95_000, 100),
         retainedEvents: [],
       });
+      await store.releaseLock();
 
       const { provider, calls } = createScriptedProvider([
         () => yieldChunks(textChunks("normal-reply")),
@@ -708,6 +714,7 @@ describe("SessionHost 两档前缀换血、冷启动恢复与跨午夜日期", (
         await store.append({ type: "assistant_message", content: `reply ${i} ${"y".repeat(400)}`, stopReason: "stop" });
       }
       await store.append({ type: "usage_recorded", usage: makeUsage(80_000, 100), source: "turn" });
+      await store.releaseLock();
 
       let providerCalls = 0;
       const { provider } = createScriptedProvider([
@@ -1285,6 +1292,7 @@ describe("SessionHost 插件事务生命周期与默认装配闭环", () => {
           getState: () => host.getState(),
           getMetrics: () => host.getMetrics(),
           listCommands: () => host.listCommands(),
+          listPlugins: () => host.listPlugins(),
         },
       );
       expect(res.text).toBe("hello `/help` and /help");
@@ -1783,6 +1791,7 @@ describe("SessionHost 审核回归防线（P0/P1/P2）", () => {
         await store.append({ type: "user_message", content: `hist ${i} ${"x".repeat(350)}`, channel: "cli" });
         await store.append({ type: "assistant_message", content: `ans ${i} ${"y".repeat(350)}`, stopReason: "stop" });
       }
+      await store.releaseLock();
 
       let prefixVersion = 1;
       let invalidatePrefixFn!: (u: "next_turn" | "on_boundary") => void;
@@ -2993,6 +3002,1568 @@ describe("SessionHost 审核回归防线（P0/P1/P2）", () => {
       await host.stop();
     } finally {
       await rm(externalDir, { recursive: true, force: true });
+      await dirs.cleanup();
+    }
+  });
+
+  test("插件 registerPrefixProvider 按确定性顺序拼接静态前缀、联动两档刷新与原子失败保护", async () => {
+    const dirs = await createTempEnv();
+    try {
+      let browserPromptVersion = 1;
+      let memoryPromptVersion = 1;
+      let failMemoryRefresh = false;
+      let invalidateBrowser!: (u: "next_turn" | "on_boundary") => void;
+      let invalidateMemory!: (u: "next_turn" | "on_boundary") => void;
+      let registerAfterStop!: () => void;
+      const reportedErrors: Array<{ readonly source: string; readonly message: string }> = [];
+
+      const browserPlugin: HostPlugin = {
+        name: "browser-plugin",
+        setup(api) {
+          invalidateBrowser = (u) => api.invalidatePrefix(u);
+          registerAfterStop = () => api.registerPrefixProvider(() => [{ text: "LATE_BLOCK" }]);
+          api.registerPrefixProvider(() => [
+            { text: "   " },
+            { text: `BROWSER_ENV_V${browserPromptVersion}` },
+          ]);
+        },
+      };
+
+      const memoryPlugin: HostPlugin = {
+        name: "memory-plugin",
+        setup(api) {
+          invalidateMemory = (u) => api.invalidatePrefix(u);
+          api.registerPrefixProvider(async () => {
+            if (failMemoryRefresh) {
+              throw new Error("memory index unreadable");
+            }
+            return [{ text: `MEMORY_INDEX_V${memoryPromptVersion}`, cacheControl: "ephemeral" }];
+          });
+        },
+      };
+
+      const { provider, calls } = createScriptedProvider([
+        () => yieldChunks(textChunks(`reply-1 ${"x".repeat(360)}`, makeUsage(300, 30))),
+        () => yieldChunks(textChunks(`reply-2 ${"y".repeat(360)}`, makeUsage(300, 30))),
+        () => yieldChunks(textChunks(`reply-3 ${"z".repeat(360)}`, makeUsage(300, 30))),
+        () => yieldChunks(textChunks(VALID_SUMMARY_TEXT, makeUsage(200, 40))),
+        () => yieldChunks(textChunks("reply-4", makeUsage(200, 30))),
+      ]);
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [browserPlugin, memoryPlugin],
+          prefixProvider: () => [{ text: "CORE_PROMPT", cacheControl: "ephemeral" }],
+          contextPressure: {
+            contextWindow: 100_000,
+            maxOutputTokens: 2_000,
+            outputReserveBuffer: 2_000,
+            keepRecentTurns: 1,
+            retainRatio: 0.01,
+          },
+          onError: (source, error) => {
+            reportedErrors.push({
+              source,
+              message: error instanceof Error ? error.message : String(error),
+            });
+          },
+        }),
+      );
+      const { waitTurn } = collectEvents(host);
+      await host.start();
+
+      const t1 = await host.sendMessage({ text: `turn-1 ${"a".repeat(320)}` });
+      await waitTurn(t1.turnId);
+      expect(calls[0]?.system).toEqual([
+        { text: "CORE_PROMPT", cacheControl: "ephemeral" },
+        { text: "BROWSER_ENV_V1" },
+        { text: "MEMORY_INDEX_V1", cacheControl: "ephemeral" },
+      ]);
+
+      browserPromptVersion = 2;
+      failMemoryRefresh = true;
+      invalidateBrowser("next_turn");
+      const t2 = await host.sendMessage({ text: `turn-2 ${"b".repeat(320)}` });
+      await waitTurn(t2.turnId);
+      expect(calls[1]?.system).toEqual([
+        { text: "CORE_PROMPT", cacheControl: "ephemeral" },
+        { text: "BROWSER_ENV_V1" },
+        { text: "MEMORY_INDEX_V1", cacheControl: "ephemeral" },
+      ]);
+      expect(
+        reportedErrors.some(
+          (e) =>
+            e.source === "prefix:refresh" &&
+            e.message.includes('Plugin "memory-plugin" prefixProvider failed'),
+        ),
+      ).toBe(true);
+
+      failMemoryRefresh = false;
+      const t3 = await host.sendMessage({ text: `turn-3 ${"c".repeat(320)}` });
+      await waitTurn(t3.turnId);
+      expect(calls[2]?.system).toEqual([
+        { text: "CORE_PROMPT", cacheControl: "ephemeral" },
+        { text: "BROWSER_ENV_V2" },
+        { text: "MEMORY_INDEX_V1", cacheControl: "ephemeral" },
+      ]);
+
+      memoryPromptVersion = 2;
+      invalidateMemory("on_boundary");
+      const compactRes = await host.compact();
+      expect(compactRes.action).toBe("compacted");
+      expect(calls[3]?.system).toEqual([
+        { text: "CORE_PROMPT", cacheControl: "ephemeral" },
+        { text: "BROWSER_ENV_V2" },
+        { text: "MEMORY_INDEX_V1", cacheControl: "ephemeral" },
+      ]);
+
+      const t4 = await host.sendMessage({ text: "turn-4 after compact" });
+      await waitTurn(t4.turnId);
+      expect(calls[4]?.system).toEqual([
+        { text: "CORE_PROMPT", cacheControl: "ephemeral" },
+        { text: "BROWSER_ENV_V2" },
+        { text: "MEMORY_INDEX_V2", cacheControl: "ephemeral" },
+      ]);
+
+      const seg2History = await host.getHistory();
+      const lastAssistant = [...seg2History]
+        .reverse()
+        .find((e) => e.type === "assistant_message");
+      const finalCall = calls[4];
+      expect(lastAssistant).toBeDefined();
+      expect(finalCall).toBeDefined();
+      if (lastAssistant && finalCall) {
+        const reconstructed = await reconstructRequestAtWithImages(
+          seg2History,
+          lastAssistant.seq,
+          dirs.sessionDir,
+        );
+        expect(reconstructed.system).toEqual(finalCall.system);
+      }
+
+      await host.stop();
+      expect(() => registerAfterStop()).toThrow(/revoked/);
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("启动期插件 registerPrefixProvider 抛错时事务回滚且不残留已注册提供方", async () => {
+    const dirs = await createTempEnv();
+    try {
+      let shouldFail = true;
+      let disposedCount = 0;
+
+      const flakyPlugin: HostPlugin = {
+        name: "flaky-prefix",
+        setup(api) {
+          api.onDispose(() => {
+            disposedCount++;
+          });
+          api.registerPrefixProvider(() => {
+            if (shouldFail) {
+              throw new Error("boom during startup prefix");
+            }
+            return [{ text: "FLAKY_PREFIX_OK" }];
+          });
+        },
+      };
+
+      const { provider, calls } = createScriptedProvider([
+        () => yieldChunks(textChunks("recovered")),
+      ]);
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [flakyPlugin],
+          prefixProvider: () => [{ text: "BASE_PREFIX" }],
+        }),
+      );
+
+      await expectRejects(host.start(), /Plugin "flaky-prefix" prefixProvider failed/);
+      expect(host.getState().status).toBe("created");
+      expect(disposedCount).toBe(1);
+
+      shouldFail = false;
+      const { waitTurn } = collectEvents(host);
+      await host.start();
+      expect(host.getState().status).toBe("ready");
+
+      const t1 = await host.sendMessage({ text: "hello" });
+      await waitTurn(t1.turnId);
+      expect(calls[0]?.system).toEqual([
+        { text: "BASE_PREFIX" },
+        { text: "FLAKY_PREFIX_OK" },
+      ]);
+
+      await host.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("插件只读 readSegments 跨全部分段返回已封存旧段与活跃段，停机撤权后返回空数组", async () => {
+    const dirs = await createTempEnv();
+    try {
+      let readSegmentsFn: (() => ReturnType<SegmentedSessionStore["loadAllSegments"]>) | null = null;
+      let readEventsFn: (() => ReturnType<SegmentedSessionStore["loadAll"]>) | null = null;
+
+      const inspectorPlugin: HostPlugin = {
+        name: "segment-inspector",
+        setup(api) {
+          readSegmentsFn = () => api.readSegments();
+          readEventsFn = () => api.readEvents();
+        },
+      };
+
+      const { provider } = createScriptedProvider([
+        () => yieldChunks(textChunks(`reply-1 ${"x".repeat(320)}`)),
+        () => yieldChunks(textChunks(`reply-2 ${"y".repeat(320)}`)),
+        () => yieldChunks(textChunks(`reply-3 ${"z".repeat(320)}`)),
+        () => yieldChunks(textChunks(VALID_SUMMARY_TEXT)),
+        () => yieldChunks(textChunks("reply-4 after compact")),
+      ]);
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [inspectorPlugin],
+          contextPressure: {
+            contextWindow: 12_000,
+            maxOutputTokens: 2_000,
+            outputReserveBuffer: 2_000,
+            keepRecentTurns: 1,
+            retainRatio: 0.01,
+          },
+        }),
+      );
+      const { waitTurn } = collectEvents(host);
+      await host.start();
+
+      const t1 = await host.sendMessage({ text: `turn-1 ${"a".repeat(320)}` });
+      await waitTurn(t1.turnId);
+      const t2 = await host.sendMessage({ text: `turn-2 ${"b".repeat(320)}` });
+      await waitTurn(t2.turnId);
+      const t3 = await host.sendMessage({ text: `turn-3 ${"c".repeat(320)}` });
+      await waitTurn(t3.turnId);
+
+      const compactRes = await host.compact();
+      expect(compactRes.action).toBe("compacted");
+
+      const t4 = await host.sendMessage({ text: "turn-4 in seg2" });
+      await waitTurn(t4.turnId);
+
+      expect(readSegmentsFn).not.toBeNull();
+      expect(readEventsFn).not.toBeNull();
+      const activeOnly = await readEventsFn!();
+      const allSegments = await readSegmentsFn!();
+
+      expect(activeOnly.some((ev) => ev.type === "segment_started" && ev.segment === 2)).toBe(true);
+      expect(
+        activeOnly.some((ev) => ev.type === "user_message" && ev.content.startsWith("turn-1 ")),
+      ).toBe(false);
+
+      expect(allSegments.map((s) => s.segment)).toEqual([1, 2]);
+      expect(
+        allSegments[0]?.events.some(
+          (ev) => ev.type === "user_message" && ev.content.startsWith("turn-1 "),
+        ),
+      ).toBe(true);
+      expect(allSegments[0]?.events.some((ev) => ev.type === "segment_sealed")).toBe(true);
+      expect(
+        allSegments[1]?.events.some(
+          (ev) => ev.type === "user_message" && ev.content === "turn-4 in seg2",
+        ),
+      ).toBe(true);
+
+      await host.stop();
+      expect(await readSegmentsFn!()).toEqual([]);
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("插件运行期热开关与动态增删：同步回收工具/指令/前缀/元信息/钩子，重开保持确定顺序与可重建", async () => {
+    const dirs = await createTempEnv();
+    try {
+      let disposeCount = 0;
+      let hookInvocations = 0;
+      const leakedApis: Array<{
+        readonly invalidate: () => void;
+        readonly read: () => Promise<readonly unknown[]>;
+      }> = [];
+
+      const alphaPlugin: HostPlugin = {
+        name: "alpha-memory",
+        setup(api) {
+          leakedApis.push({
+            invalidate: () => api.invalidatePrefix("next_turn"),
+            read: () => api.readEvents(),
+          });
+          api.registerTool({
+            name: "alpha_recall",
+            description: "recall alpha memory",
+            inputSchema: { type: "object", properties: {} },
+            riskLevel: "read_only",
+            concurrencySafe: true,
+            execute: async () => "alpha-hit",
+          });
+          api.registerCommand({
+            name: "alpha",
+            description: "alpha command",
+            mode: "control",
+            execute: () => ({ kind: "reply", ok: true, output: "alpha-ok" }),
+          });
+          api.registerPrefixProvider(() => [{ text: "ALPHA_MEMORY_PREFIX" }]);
+          api.registerTurnMetaProvider(() => ["alpha_state: warm"]);
+          api.addHook("before_llm", () => {
+            hookInvocations++;
+            return undefined;
+          });
+          api.onDispose(() => {
+            disposeCount++;
+          });
+        },
+      };
+
+      const betaPlugin: HostPlugin = {
+        name: "beta-browser",
+        setup(api) {
+          api.registerPrefixProvider(() => [{ text: "BETA_BROWSER_PREFIX" }]);
+        },
+      };
+
+      const gammaPlugin: HostPlugin = {
+        name: "gamma-dynamic",
+        setup(api) {
+          api.registerTool({
+            name: "gamma_ping",
+            description: "ping gamma",
+            inputSchema: { type: "object", properties: {} },
+            riskLevel: "read_only",
+            concurrencySafe: true,
+            execute: async () => "pong",
+          });
+          api.registerPrefixProvider(() => [{ text: "GAMMA_PREFIX" }]);
+        },
+      };
+
+      const brokenPlugin: HostPlugin = {
+        name: "broken-plugin",
+        setup(api) {
+          api.registerTool({
+            name: "temp_orphan_tool",
+            description: "should roll back",
+            inputSchema: { type: "object", properties: {} },
+            riskLevel: "read_only",
+            concurrencySafe: true,
+            execute: async () => "never",
+          });
+          api.registerPrefixProvider(() => [{ text: "NEVER_LEAK_PREFIX" }]);
+          throw new Error("broken setup");
+        },
+      };
+
+      const { provider, calls } = createScriptedProvider([
+        () => yieldChunks(textChunks("r1-only-beta")),
+        () => yieldChunks(textChunks("r2-alpha-enabled")),
+        () => yieldChunks(textChunks("r3-alpha-disabled")),
+        () => yieldChunks(textChunks("r4-alpha-reenabled-and-gamma")),
+        () => yieldChunks(textChunks("r5-alpha-and-beta-again")),
+      ]);
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [alphaPlugin, betaPlugin],
+          disabledPlugins: ["alpha-memory"],
+          prefixProvider: () => [{ text: "CORE_PREFIX", cacheControl: "ephemeral" }],
+        }),
+      );
+      const { events, waitTurn } = collectEvents(host);
+      await host.start();
+
+      expect(host.listPlugins().map((p) => [p.name, p.enabled, p.active])).toEqual([
+        ["alpha-memory", false, false],
+        ["beta-browser", true, true],
+      ]);
+      expect(host.getState().tools.map((t) => t.name)).toEqual([]);
+
+      const t1 = await host.sendMessage({ text: "turn 1" });
+      await waitTurn(t1.turnId);
+      expect(calls[0]?.system).toEqual([
+        { text: "CORE_PREFIX", cacheControl: "ephemeral" },
+        { text: "BETA_BROWSER_PREFIX" },
+      ]);
+      expect(hookInvocations).toBe(0);
+
+      await expectRejects(
+        host.setPluginEnabled("alpha-memory", true, { channel: "telegram" }),
+        /not allowed/,
+      );
+      const untrustedCmd = await host.runCommand("plugins", "enable alpha-memory", {
+        channel: "telegram",
+      });
+      expect(untrustedCmd.ok).toBe(false);
+
+      const cmdEnable = await host.runCommand("plugins", "enable alpha-memory", {
+        channel: "cli",
+      });
+      expect(cmdEnable.ok).toBe(true);
+      expect(host.getState().pendingPrefixRefresh).toBe("next_turn");
+      expect(host.getState().tools.map((t) => t.name)).toEqual(["alpha_recall"]);
+      expect((await host.runCommand("alpha", "", { channel: "cli" })).output).toBe("alpha-ok");
+
+      const t2 = await host.sendMessage({ text: "turn 2" });
+      await waitTurn(t2.turnId);
+      expect(calls[1]?.system).toEqual([
+        { text: "CORE_PREFIX", cacheControl: "ephemeral" },
+        { text: "ALPHA_MEMORY_PREFIX" },
+        { text: "BETA_BROWSER_PREFIX" },
+      ]);
+      expect(calls[1]?.tools.map((t) => t.name)).toEqual(["alpha_recall"]);
+      expect(calls[1]?.messages[calls[1].messages.length - 1]?.content).toContain(
+        "alpha_state: warm",
+      );
+      expect(hookInvocations).toBe(1);
+      const hashWithAlphaAndBeta = host.getState().prefixHash;
+
+      const oldApi = leakedApis[0];
+      const disabledChanged = await host.setPluginEnabled("alpha-memory", false);
+      expect(disabledChanged).toBe(true);
+      expect(await host.setPluginEnabled("alpha-memory", false)).toBe(false);
+      expect(disposeCount).toBe(1);
+      expect(host.getState().tools).toEqual([]);
+      expect((await host.runCommand("alpha", "", { channel: "cli" })).ok).toBe(false);
+      expect(await oldApi?.read()).toEqual([]);
+      oldApi?.invalidate();
+
+      const t3 = await host.sendMessage({ text: "turn 3" });
+      await waitTurn(t3.turnId);
+      expect(calls[2]?.system).toEqual([
+        { text: "CORE_PREFIX", cacheControl: "ephemeral" },
+        { text: "BETA_BROWSER_PREFIX" },
+      ]);
+      expect(calls[2]?.tools).toEqual([]);
+      expect(hookInvocations).toBe(1);
+
+      await expectRejects(host.loadPlugin(brokenPlugin), /broken setup/);
+      expect(host.listPlugins().some((p) => p.name === "broken-plugin")).toBe(false);
+      expect(host.getState().tools).toEqual([]);
+
+      expect(await host.setPluginEnabled("alpha-memory", true)).toBe(true);
+      await host.loadPlugin(gammaPlugin);
+      expect(await host.unloadPlugin("gamma-dynamic")).toBe(true);
+      expect(await host.unloadPlugin("gamma-dynamic")).toBe(false);
+      await host.loadPlugin(gammaPlugin);
+
+      const t4 = await host.sendMessage({ text: "turn 4" });
+      await waitTurn(t4.turnId);
+      expect(calls[3]?.system).toEqual([
+        { text: "CORE_PREFIX", cacheControl: "ephemeral" },
+        { text: "ALPHA_MEMORY_PREFIX" },
+        { text: "BETA_BROWSER_PREFIX" },
+        { text: "GAMMA_PREFIX" },
+      ]);
+      expect(calls[3]?.tools.map((t) => t.name)).toEqual(["alpha_recall", "gamma_ping"]);
+      expect(calls[3]?.messages[calls[3].messages.length - 1]?.content).toContain(
+        "alpha_state: warm",
+      );
+
+      expect(await host.unloadPlugin("gamma-dynamic")).toBe(true);
+      const t5 = await host.sendMessage({ text: "turn 5" });
+      await waitTurn(t5.turnId);
+      expect(host.getState().prefixHash).toBe(hashWithAlphaAndBeta);
+
+      const pluginsListRes = await host.runCommand("plugins", "", { channel: "cli" });
+      expect(pluginsListRes.ok).toBe(true);
+      expect(pluginsListRes.output).toContain("alpha-memory [on]");
+      expect(pluginsListRes.output).toContain("beta-browser [on]");
+
+      const history = await host.getHistory();
+      const assistantEvents = history.filter((e) => e.type === "assistant_message");
+      expect(assistantEvents).toHaveLength(5);
+      for (let i = 0; i < assistantEvents.length; i++) {
+        const ev = assistantEvents[i];
+        const call = calls[i];
+        if (!ev || !call) continue;
+        const rec = await reconstructRequestAtWithImages(history, ev.seq, dirs.sessionDir);
+        expect(rec.system).toEqual(call.system);
+        expect(rec.tools).toEqual(call.tools);
+        expect(rec.messages).toEqual(call.messages);
+      }
+
+      const pluginEvents = events
+        .filter((e) => e.type === "plugin_changed")
+        .map((e) => `${e.pluginName}:${e.action}`);
+      expect(pluginEvents).toEqual([
+        "alpha-memory:enabled",
+        "alpha-memory:disabled",
+        "alpha-memory:enabled",
+        "gamma-dynamic:loaded",
+        "gamma-dynamic:unloaded",
+        "gamma-dynamic:loaded",
+        "gamma-dynamic:unloaded",
+      ]);
+
+      await host.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("回合进行中触发插件热开关严格串行等待回合落盘，停机取消排队插件任务", async () => {
+    const dirs = await createTempEnv();
+    try {
+      let releaseTool!: () => void;
+      const toolRunning = new Promise<void>((resolve) => {
+        releaseTool = resolve;
+      });
+      let toolEntered!: () => void;
+      const toolEnteredPromise = new Promise<void>((resolve) => {
+        toolEntered = resolve;
+      });
+      let disposedDuringTurn = false;
+      let toolFinished = false;
+
+      const slowPlugin: HostPlugin = {
+        name: "slow-tool-plugin",
+        setup(api) {
+          api.registerTool({
+            name: "slow_work",
+            description: "slow tool",
+            inputSchema: { type: "object", properties: {} },
+            riskLevel: "read_only",
+            concurrencySafe: true,
+            execute: async () => {
+              toolEntered();
+              await toolRunning;
+              toolFinished = true;
+              return "finished-safely";
+            },
+          });
+          api.onDispose(() => {
+            if (!toolFinished) {
+              disposedDuringTurn = true;
+            }
+          });
+        },
+      };
+
+      const { provider } = createScriptedProvider([
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "c_slow",
+              name: "slow_work",
+              argumentsDelta: "{}",
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("all done")),
+      ]);
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [slowPlugin],
+        }),
+      );
+      const { waitTurn } = collectEvents(host);
+      await host.start();
+
+      const receipt = await host.sendMessage({ text: "run slow tool" });
+      await toolEnteredPromise;
+
+      const disablePromise = host.setPluginEnabled("slow-tool-plugin", false);
+      expect(host.listPlugins()[0]?.active).toBe(true);
+
+      releaseTool();
+      const finished = await waitTurn(receipt.turnId);
+      expect(finished.outcome).toBe("completed");
+      expect(await disablePromise).toBe(true);
+      expect(disposedDuringTurn).toBe(false);
+      expect(host.listPlugins()[0]?.active).toBe(false);
+
+      let releaseSlowSetup!: () => void;
+      let setupEntered!: () => void;
+      const setupEnteredPromise = new Promise<void>((resolve) => {
+        setupEntered = resolve;
+      });
+      let slowSetupAborted = false;
+      let lateDisposeRan = false;
+      const slowSetupPlugin: HostPlugin = {
+        name: "slow-setup",
+        async setup(api) {
+          setupEntered();
+          await new Promise<void>((resolve) => {
+            releaseSlowSetup = resolve;
+            api.startSignal.addEventListener("abort", () => {
+              slowSetupAborted = true;
+              resolve();
+            });
+          });
+          api.onDispose(() => {
+            lateDisposeRan = true;
+          });
+        },
+      };
+
+      const loadSlowPromise = host.loadPlugin(slowSetupPlugin);
+      await setupEnteredPromise;
+      const queuedEnablePromise = host.setPluginEnabled("slow-tool-plugin", true);
+      const stopPromise = host.stop();
+      releaseSlowSetup();
+
+      await expectRejects(loadSlowPromise);
+      await expectRejects(queuedEnablePromise, /stopping/);
+      await stopPromise;
+
+      expect(slowSetupAborted).toBe(true);
+      expect(lateDisposeRan).toBe(true);
+      expect(host.getState().status).toBe("disposed");
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("v5 审核回归（P1-1~P1-5）：事务暂存发布、运行期撤槽、在途命令防死锁卸载、工具版本门禁、深拷贝 turnPolicy 与非可信通道强制审批", async () => {
+    const dirs = await createTempEnv();
+    try {
+      let leakedApi: HostExtensionApi | null = null;
+      let leakedCmdCtx: ControlCommandContext | null = null;
+      let inflightCmdAborted = false;
+      let inflightCmdExitedBeforeDispose = false;
+      let inflightCmdExited = false;
+      let releaseCmd!: () => void;
+      let cmdStarted!: () => void;
+      const cmdStartedPromise = new Promise<void>((r) => {
+        cmdStarted = r;
+      });
+      const cmdReleasePromise = new Promise<void>((r) => {
+        releaseCmd = r;
+      });
+
+      const observedDuringFailingSetup: { toolVisible: boolean; notifications: number } = {
+        toolVisible: false,
+        notifications: 0,
+      };
+
+      const dynamicToolPlugin: HostPlugin = {
+        name: "dyn-plug",
+        setup(api) {
+          leakedApi = api;
+          api.registerTool({
+            name: "dyn_meta_tool",
+            description: "read_only meta tool gated by pre_tool_use",
+            inputSchema: { type: "object", properties: { action: { type: "string" } } },
+            riskLevel: "read_only",
+            concurrencySafe: true,
+            execute: async () => "meta-ok",
+          });
+          api.addHook("pre_tool_use", (ctx) => {
+            if (ctx.call.name === "dyn_meta_tool") {
+              return { decision: "ask", reason: "MCP dynamic write requires confirmation" };
+            }
+            return undefined;
+          });
+          api.registerCommand({
+            name: "dynwait",
+            description: "async control command",
+            mode: "control",
+            execute: async (_args, ctx) => {
+              leakedCmdCtx = ctx;
+              cmdStarted();
+              await new Promise<void>((resolve) => {
+                ctx.signal.addEventListener("abort", () => {
+                  inflightCmdAborted = true;
+                  resolve();
+                });
+                void cmdReleasePromise.then(resolve);
+              });
+              inflightCmdExited = true;
+              return { kind: "reply", ok: true, output: "done" };
+            },
+          });
+          api.registerCommand({
+            name: "selfoff",
+            description: "attempt self disable",
+            mode: "control",
+            execute: async (_args, ctx) => {
+              await ctx.setPluginEnabled("dyn-plug", false);
+              return { kind: "reply", ok: true, output: "disabled" };
+            },
+          });
+          api.onDispose(() => {
+            inflightCmdExitedBeforeDispose = inflightCmdExited;
+          });
+        },
+      };
+
+      let failPrefix = false;
+      const flakyPrefixPlugin: HostPlugin = {
+        name: "flaky-prefix",
+        setup(api) {
+          api.registerPrefixProvider(() => {
+            if (failPrefix) {
+              throw new Error("prefix boom");
+            }
+            return [{ text: "FLAKY_OK" }];
+          });
+        },
+      };
+
+      const { provider, calls } = createScriptedProvider([
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "c_untrusted_meta",
+              name: "dyn_meta_tool",
+              argumentsDelta: '{"action":"send"}',
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("untrusted-meta-done")),
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "c_policy_snap",
+              name: "dyn_meta_tool",
+              argumentsDelta: '{"action":"secret"}',
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("policy-snap-done")),
+        () => yieldChunks(textChunks("after-prefix-recovered")),
+      ]);
+
+      const hostErrors: string[] = [];
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          permissionPolicy: { mode: "full_access", deny: [], ask: [], allow: [] },
+          plugins: [dynamicToolPlugin, flakyPrefixPlugin],
+          onError: (src) => hostErrors.push(src),
+        }),
+      );
+      const { events, waitTurn } = collectEvents(host);
+      await host.start();
+
+      expect(() =>
+        leakedApi?.registerTool({
+          name: "late_tool",
+          description: "should fail",
+          inputSchema: { type: "object", properties: {} },
+          riskLevel: "read_only",
+          concurrencySafe: true,
+          execute: async () => "no",
+        }),
+      ).toThrow(/revoked/);
+
+      const failingPlugin: HostPlugin = {
+        name: "failing-stage",
+        async setup(api) {
+          api.registerTool({
+            name: "ghost_tool",
+            description: "must not leak",
+            inputSchema: { type: "object", properties: {} },
+            riskLevel: "read_only",
+            concurrencySafe: true,
+            execute: async () => "ghost",
+          });
+          api.notify({ level: "info", title: "ghost", body: "must not fire" });
+          observedDuringFailingSetup.toolVisible = host
+            .getState()
+            .tools.some((t) => t.name === "ghost_tool");
+          observedDuringFailingSetup.notifications = events.filter(
+            (e) => e.type === "notification" && e.notification.source === "failing-stage",
+          ).length;
+          throw new Error("stage abort");
+        },
+      };
+      await expectRejects(host.loadPlugin(failingPlugin), /stage abort/);
+      expect(observedDuringFailingSetup).toEqual({ toolVisible: false, notifications: 0 });
+      expect(
+        events.some((e) => e.type === "notification" && e.notification.source === "failing-stage"),
+      ).toBe(false);
+
+      expect((await host.runCommand("compact", "", { channel: "telegram" })).ok).toBe(false);
+
+      const approvalSub = host.subscribe(
+        (ev) => {
+          if (ev.type === "approval_requested") {
+            expect(ev.request.forced).toBe(true);
+            approvalSub.resolveApproval?.(ev.approvalId, { decision: "allow" });
+          }
+        },
+        { canApprove: true, approverId: "local-ui" },
+      );
+
+      const tUntrusted = await host.sendMessage({
+        text: "call mcp meta from telegram",
+        channel: "telegram",
+      });
+      const fUntrusted = await waitTurn(tUntrusted.turnId);
+      expect(fUntrusted.outcome).toBe("completed");
+      expect(events.some((e) => e.type === "approval_requested" && e.channel === "telegram")).toBe(
+        true,
+      );
+      approvalSub.unsubscribe();
+
+      const mutableRegex = /secret/g;
+      const mutableDeny: Array<{ tool: string; argPattern?: RegExp; reason: string }> = [
+        { tool: "dyn_meta_tool", argPattern: mutableRegex, reason: "blocked-secret" },
+      ];
+      const tPolicy = await host.sendMessage({
+        text: "test immutable turn policy",
+        channel: "cli",
+        turnPolicy: { deny: mutableDeny },
+      });
+      mutableDeny[0] = { tool: "other", reason: "tampered" };
+      mutableRegex.lastIndex = 999;
+      const fPolicy = await waitTurn(tPolicy.turnId);
+      expect(fPolicy.outcome).toBe("completed");
+      const historyAfterPolicy = await host.getHistory();
+      expect(
+        historyAfterPolicy.some((e) => e.type === "hook_blocked" && e.reason === "blocked-secret"),
+      ).toBe(true);
+
+      const selfOffRes = await host.runCommand("selfoff", "", { channel: "cli" });
+      expect(selfOffRes.ok).toBe(false);
+      expect(selfOffRes.output).toContain("cannot disable itself");
+
+      const runningCmdPromise = host.runCommand("dynwait", "", { channel: "cli" });
+      await cmdStartedPromise;
+      const disablePromise = host.setPluginEnabled("dyn-plug", false, {
+        prefixRefresh: "on_boundary",
+      });
+      expect(await disablePromise).toBe(true);
+      releaseCmd();
+      await runningCmdPromise;
+      expect(inflightCmdAborted).toBe(true);
+      expect(inflightCmdExitedBeforeDispose).toBe(true);
+      expect(() => leakedCmdCtx?.setPermissionMode("default")).toThrow(/revoked/);
+
+      failPrefix = true;
+      const tFailToolPrefix = await host.sendMessage({ text: "must block stale tool schema" });
+      const fFailToolPrefix = await waitTurn(tFailToolPrefix.turnId);
+      expect(fFailToolPrefix.outcome).toBe("failed");
+      expect(calls.length).toBe(4);
+
+      failPrefix = false;
+      const tRecovered = await host.sendMessage({ text: "now prefix refreshes cleanly" });
+      const fRecovered = await waitTurn(tRecovered.turnId);
+      expect(fRecovered.outcome).toBe("completed");
+      expect(calls[4]?.tools).toEqual([]);
+
+      await host.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("v5 审核回归（P1-2 & P2）：turnMeta 超时竞速、显式清空冷恢复、单时钟采样、防二次展开与反引号匹配", async () => {
+    const dirs = await createTempEnv();
+    try {
+      let metaLines: readonly string[] = ["mcp: github=connected"];
+      let hangMeta = false;
+      let fakeNow = new Date(2026, 10, 25, 23, 59, 58);
+
+      const metaPlugin: HostPlugin = {
+        name: "meta-plug",
+        setup(api) {
+          api.registerTurnMetaProvider(async (signal) => {
+            if (hangMeta) {
+              await new Promise<void>((resolve) => {
+                signal.addEventListener("abort", () => resolve(), { once: true });
+              });
+              return ["late: ignored"];
+            }
+            return metaLines;
+          });
+          api.registerCommand({
+            name: "macro",
+            description: "expand to text containing /inner",
+            mode: "inline_expand",
+            execute: () => ({ kind: "expand", expandedText: "expanded /inner literally" }),
+          });
+          api.registerCommand({
+            name: "inner",
+            description: "must not double-expand",
+            mode: "inline_expand",
+            execute: () => ({ kind: "expand", expandedText: "DOUBLE_EXPANDED" }),
+          });
+        },
+      };
+
+      const { provider, calls } = createScriptedProvider([
+        () => yieldChunks(textChunks("r1")),
+        () => yieldChunks(textChunks("r2")),
+        () => yieldChunks(textChunks("r3")),
+        () => yieldChunks(textChunks("r4")),
+      ]);
+
+      const errors: string[] = [];
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [metaPlugin],
+          disabledPlugins: ["ghost-unknown"],
+          turnMetaTimeoutMs: 40,
+          now: () => fakeNow,
+          onError: (src) => errors.push(src),
+        }),
+      );
+      const { waitTurn } = collectEvents(host);
+      await host.start();
+      expect(errors).toContain("plugins:config");
+
+      const t1 = await host.sendMessage({
+        text: "check ``code with `/inner` inside`` and /inner outside",
+      });
+      await waitTurn(t1.turnId);
+      const msg1 = calls[0]?.messages[calls[0].messages.length - 1]?.content ?? "";
+      expect(msg1).toContain("``code with `/inner` inside``");
+      expect(msg1).toContain("DOUBLE_EXPANDED");
+      expect(msg1).toContain("mcp: github=connected");
+
+      metaLines = [];
+      fakeNow = new Date(2026, 10, 26, 0, 0, 2);
+      const t2 = await host.sendMessage({ text: "cross day and cleared meta" });
+      await waitTurn(t2.turnId);
+
+      const cmdRes = await host.runCommand("macro", "", { channel: "cli" });
+      expect(cmdRes.ok).toBe(true);
+      await waitTurn(cmdRes.output.match(/turn ([a-f0-9-]+)/)?.[1] ?? "");
+      const msg3 = calls[2]?.messages[calls[2].messages.length - 1]?.content ?? "";
+      expect(msg3).toContain("expanded /inner literally");
+      expect(msg3).not.toContain("DOUBLE_EXPANDED");
+
+      hangMeta = true;
+      const t4 = await host.sendMessage({ text: "slow meta must timeout without hanging" });
+      const f4 = await waitTurn(t4.turnId);
+      expect(f4.outcome).toBe("completed");
+      expect(errors.some((e) => e.startsWith("turn_meta:"))).toBe(true);
+
+      await host.stop();
+
+      metaLines = ["mcp: github=connected"];
+      hangMeta = false;
+      const { provider: coldProvider, calls: coldCalls } = createScriptedProvider([
+        () => yieldChunks(textChunks("cold-r1")),
+      ]);
+      const coldHost = createSessionHost(
+        makeBaseConfig(dirs, coldProvider, {
+          plugins: [metaPlugin],
+          now: () => fakeNow,
+        }),
+      );
+      const coldCollector = collectEvents(coldHost);
+      await coldHost.start();
+      const tc = await coldHost.sendMessage({ text: "after cold restart meta must re-emit" });
+      await coldCollector.waitTurn(tc.turnId);
+      const coldMsg = coldCalls[0]?.messages[coldCalls[0].messages.length - 1]?.content ?? "";
+      expect(coldMsg).toContain("mcp: github=connected");
+      await coldHost.stop();
+
+      const budgetResult = await normalizeAttachments(
+        [
+          {
+            kind: "image_data",
+            image: {
+              mediaType: "image/png",
+              dataBase64: " ".repeat(500),
+            },
+          },
+        ],
+        {
+          workspaceDir: dirs.workspaceDir,
+          sessionDir: dirs.sessionDir,
+          blobDir: path.join(dirs.sessionDir, "blobs"),
+          pathPolicy: {},
+          trustedChannel: true,
+          maxImageBytes: 64,
+          signal: new AbortController().signal,
+        },
+      ).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+      expect(budgetResult).toContain("raw base64 input exceeds limit");
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("v6 复审回归：禁保留名 host、同步 setup 关窗、可变定义名快照卸载、非可信插件 compact 拦截、turnMeta 同步超时、重复 callId 与反引号转义", async () => {
+    const dirs = await createTempEnv();
+    try {
+      let microtaskError: unknown = null;
+      let syncBlockMeta = false;
+      let lastSyncMetaSignal: AbortSignal | null = null;
+
+      class PrototypeTool {
+        name = "mut_tool";
+        readonly description = "mutable name tool";
+        readonly inputSchema = { type: "object" as const, properties: {} };
+        readonly riskLevel = "read_only" as const;
+        readonly concurrencySafe = true;
+        private readonly suffix = "from-proto";
+
+        async execute(): Promise<string> {
+          return `ok-${this.suffix}`;
+        }
+      }
+
+      class PrototypeCommand {
+        name = "mutcmd";
+        readonly description = "mutable name cmd";
+        readonly mode = "control" as const;
+        private readonly label = "proto-cmd";
+
+        async execute(args: string, ctx: ControlCommandContext) {
+          if (args.trim() === "echo") {
+            return { kind: "reply" as const, ok: true, output: this.label };
+          }
+          await ctx.compact();
+          return { kind: "reply" as const, ok: true, output: "compacted" };
+        }
+      }
+
+      const mutableToolDef = new PrototypeTool();
+      const mutableCmdDef = new PrototypeCommand();
+
+      const trickyPlugin: HostPlugin = {
+        name: "tricky-plug",
+        setup(api) {
+          api.registerTool(mutableToolDef);
+          api.registerCommand(mutableCmdDef);
+          api.registerCommand({
+            name: "ping",
+            description: "expand ping",
+            mode: "inline_expand",
+            execute: () => ({ kind: "expand", expandedText: "PONG" }),
+          });
+          api.registerTurnMetaProvider((signal) => {
+            if (syncBlockMeta) {
+              lastSyncMetaSignal = signal;
+              const until = Date.now() + 45;
+              while (Date.now() < until) {
+                void 0;
+              }
+              return ["sync_late: must_drop"];
+            }
+            return ["sync_ok: 1"];
+          });
+          api.onHostEvent((ev) => {
+            if (ev.type === "state_changed" && ev.next === "stopping") {
+              api.notify({ level: "info", title: "late", body: "must be blocked on stopping" });
+            }
+          });
+          queueMicrotask(() => {
+            try {
+              api.registerCommand({
+                name: "latecmd",
+                description: "should fail",
+                mode: "control",
+                execute: () => ({ kind: "reply", ok: true, output: "late" }),
+              });
+            } catch (err) {
+              microtaskError = err;
+            }
+          });
+        },
+      };
+
+      const { provider, calls } = createScriptedProvider([
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "c_proto",
+              name: "mut_tool",
+              argumentsDelta: "{}",
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("r1")),
+        () => yieldChunks(textChunks("r2")),
+      ]);
+
+      const errors: string[] = [];
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [trickyPlugin],
+          turnMetaTimeoutMs: 15,
+          onError: (src) => errors.push(src),
+        }),
+      );
+      const { events, waitTurn } = collectEvents(host);
+      await host.start();
+      await Promise.resolve();
+
+      expect(microtaskError).toBeInstanceOf(Error);
+      expect(host.listCommands().some((c) => c.name === "latecmd")).toBe(false);
+
+      await expectRejects(
+        host.loadPlugin({ name: "host", setup() {} }),
+        /reserved/,
+      );
+
+      const protoCmdEcho = await host.runCommand("mutcmd", "echo", { channel: "cli" });
+      expect(protoCmdEcho).toEqual({ ok: true, output: "proto-cmd" });
+
+      const untrustedPluginCompact = await host.runCommand("mutcmd", "", { channel: "telegram" });
+      expect(untrustedPluginCompact.ok).toBe(false);
+      expect(untrustedPluginCompact.output).toContain("not allowed to call compact");
+
+      const t1 = await host.sendMessage({
+        text: "escaped \\`not code /ping and \\`still text and `inline /ping` end",
+      });
+      await waitTurn(t1.turnId);
+      const msg1 = calls[0]?.messages[calls[0].messages.length - 1]?.content ?? "";
+      expect(msg1).toContain("escaped \\`not code PONG and \\`still text and `inline /ping` end");
+      const historyAfterProtoTool = await host.getHistory();
+      expect(
+        historyAfterProtoTool.some((e) => e.type === "tool_result" && e.content === "ok-from-proto"),
+      ).toBe(true);
+
+      syncBlockMeta = true;
+      const t2 = await host.sendMessage({ text: "sync slow turnMeta must be dropped" });
+      await waitTurn(t2.turnId);
+      const msg2 = calls[2]?.messages[calls[2].messages.length - 1]?.content ?? "";
+      expect(msg2).not.toContain("sync_late: must_drop");
+      expect((lastSyncMetaSignal as AbortSignal | null)?.aborted).toBe(true);
+      expect(errors.some((e) => e.startsWith("turn_meta:"))).toBe(true);
+
+      mutableToolDef.name = "mutated_tool_after_register";
+      mutableCmdDef.name = "mutated_cmd_after_register";
+      expect(await host.setPluginEnabled("tricky-plug", false)).toBe(true);
+      expect(host.getState().tools.some((t) => t.name === "mut_tool")).toBe(false);
+      expect(host.listCommands().some((c) => c.name === "mutcmd")).toBe(false);
+
+      expect(await host.setPluginEnabled("tricky-plug", true)).toBe(true);
+
+      await mkdir(dirs.workspaceDir, { recursive: true });
+      const fileFail = path.join(dirs.workspaceDir, "fail-call.txt");
+      const fileOk = path.join(dirs.workspaceDir, "ok-call.txt");
+      await writeFile(fileFail, "fail", "utf8");
+      await writeFile(fileOk, "ok", "utf8");
+      const dupEvents: readonly SessionEvent[] = [
+        {
+          id: "a1",
+          seq: 1,
+          parentId: null,
+          ts: "2026-11-25T10:00:00.000Z",
+          type: "assistant_message",
+          content: "",
+          toolCalls: [
+            { id: "dup_1", name: "read_file", argumentsJson: JSON.stringify({ path: fileFail }) },
+            { id: "dup_1", name: "read_file", argumentsJson: JSON.stringify({ path: fileOk }) },
+          ],
+          stopReason: "tool_use",
+        },
+        {
+          id: "t1",
+          seq: 2,
+          parentId: "a1",
+          ts: "2026-11-25T10:00:01.000Z",
+          type: "tool_result",
+          callId: "dup_1",
+          toolName: "read_file",
+          content: "Error",
+          isError: true,
+          durationMs: 1,
+        },
+        {
+          id: "t2",
+          seq: 3,
+          parentId: "t1",
+          ts: "2026-11-25T10:00:02.000Z",
+          type: "tool_result",
+          callId: "dup_1",
+          toolName: "read_file",
+          content: "ok",
+          isError: false,
+          durationMs: 1,
+        },
+      ];
+      const recent = extractRecentFiles(dupEvents, {});
+      expect(recent.map((r) => r.path)).toEqual([path.resolve(fileOk)]);
+
+      if (process.platform === "win32") {
+        const silentWorkerPath = path.join(dirs.workspaceDir, "silent-worker.ts");
+        await writeFile(silentWorkerPath, "self.onmessage = () => {};\n", "utf8");
+        const opener = createPlatformAttachmentOpener({
+          shutdownTimeoutMs: 40,
+          workerScriptUrl: Bun.pathToFileURL(silentWorkerPath).href,
+        });
+        const openPromise = opener.open(fileOk);
+        await expectRejects(opener.close?.() ?? Promise.resolve(), /Timed out/);
+        await expectRejects(openPromise, /Timed out/);
+      }
+
+      await host.stop();
+      expect(
+        events.some(
+          (e) => e.type === "notification" && e.notification.body === "must be blocked on stopping",
+        ),
+      ).toBe(false);
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("插件静默事件广播（emitPluginEvent）与可选依赖可见性（listPlugins）：纯 JSON 冻结、事务暂存、撤权丢弃与依赖自动降级", async () => {
+    const dirs = await createTempEnv();
+    try {
+      const receivedByConsumer: Array<{
+        readonly source: string;
+        readonly topic: string;
+        readonly payload?: unknown;
+      }> = [];
+      const capturedApis: {
+        producer: HostExtensionApi | null;
+        consumer: HostExtensionApi | null;
+      } = { producer: null, consumer: null };
+      let collabActive = false;
+      const depChecksAtSetup: Array<{ readonly name: string; readonly enabled: boolean }> = [];
+
+      const producerPlugin: HostPlugin = {
+        name: "memory-core",
+        setup(api) {
+          capturedApis.producer = api;
+          const mutablePayload = { segment: 1, nested: { ready: true } };
+          api.emitPluginEvent("memory.bootstrapped", mutablePayload);
+          mutablePayload.segment = 999;
+          mutablePayload.nested.ready = false;
+          api.onHostEvent((ev) => {
+            if (ev.type === "state_changed" && ev.next === "stopping") {
+              api.emitPluginEvent("memory.late_on_stop", { ignored: true });
+            }
+          });
+        },
+      };
+
+      const consumerPlugin: HostPlugin = {
+        name: "memory-daydream",
+        setup(api) {
+          capturedApis.consumer = api;
+          for (const p of api.listPlugins()) {
+            depChecksAtSetup.push({ name: p.name, enabled: p.enabled });
+          }
+          const coreMeta = api.listPlugins().find((p) => p.name === "memory-core");
+          collabActive = coreMeta?.enabled === true;
+          api.onHostEvent((ev) => {
+            if (ev.type === "plugin_changed" && ev.pluginName === "memory-core") {
+              collabActive = ev.action === "loaded" || ev.action === "enabled";
+            }
+            if (ev.type === "plugin_event") {
+              receivedByConsumer.push({
+                source: ev.source,
+                topic: ev.topic,
+                ...(ev.payload !== undefined ? { payload: ev.payload } : {}),
+              });
+            }
+          });
+        },
+      };
+
+      const { provider } = createScriptedProvider([]);
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [producerPlugin, consumerPlugin],
+        }),
+      );
+      const { events } = collectEvents(host);
+      await host.start();
+
+      expect(depChecksAtSetup).toEqual([
+        { name: "memory-core", enabled: true },
+        { name: "memory-daydream", enabled: true },
+      ]);
+      expect(collabActive).toBe(true);
+      expect(receivedByConsumer).toEqual([
+        {
+          source: "memory-core",
+          topic: "memory.bootstrapped",
+          payload: { segment: 1, nested: { ready: true } },
+        },
+      ]);
+      expect(events.some((e) => e.type === "notification")).toBe(false);
+
+      const firstPluginEv = events.find((e) => e.type === "plugin_event");
+      expect(firstPluginEv?.type).toBe("plugin_event");
+      expect(Object.isFrozen(firstPluginEv)).toBe(true);
+      if (firstPluginEv?.type === "plugin_event" && firstPluginEv.payload) {
+        expect(Object.isFrozen(firstPluginEv.payload)).toBe(true);
+      }
+
+      expect(() => capturedApis.producer?.emitPluginEvent("BadTopic")).toThrow(
+        /Invalid plugin event topic/,
+      );
+      expect(() => capturedApis.producer?.emitPluginEvent("bad topic")).toThrow(
+        /Invalid plugin event topic/,
+      );
+      expect(() => capturedApis.producer?.emitPluginEvent("")).toThrow(
+        /Invalid plugin event topic/,
+      );
+      expect(() =>
+        capturedApis.producer?.emitPluginEvent("memory.bad_fn", { fn: () => 1 } as never),
+      ).toThrow(/Invalid JSON/);
+      class NonPlain {
+        x = 1;
+      }
+      expect(() =>
+        capturedApis.producer?.emitPluginEvent("memory.bad_class", new NonPlain() as never),
+      ).toThrow(/expected a plain JSON object/);
+
+      capturedApis.producer?.emitPluginEvent("memory.indexed", { count: 3 });
+      expect(receivedByConsumer[1]).toEqual({
+        source: "memory-core",
+        topic: "memory.indexed",
+        payload: { count: 3 },
+      });
+
+      const failingStagePlugin: HostPlugin = {
+        name: "failing-emitter",
+        setup(api) {
+          api.emitPluginEvent("failing.should_drop", { leaked: true });
+          throw new Error("boom in setup");
+        },
+      };
+      await expectRejects(host.loadPlugin(failingStagePlugin), /boom in setup/);
+      expect(receivedByConsumer.some((e) => e.topic === "failing.should_drop")).toBe(false);
+
+      const dynamicOrder: string[] = [];
+      const orderSub = host.subscribe((ev) => {
+        if (ev.type === "plugin_changed" && ev.pluginName === "dynamic-emitter") {
+          dynamicOrder.push(`changed:${ev.action}`);
+        } else if (ev.type === "plugin_event" && ev.source === "dynamic-emitter") {
+          dynamicOrder.push(`event:${ev.topic}`);
+        }
+      });
+      await host.loadPlugin({
+        name: "dynamic-emitter",
+        setup(api) {
+          api.emitPluginEvent("dynamic.ready");
+        },
+      });
+      orderSub.unsubscribe();
+      expect(dynamicOrder).toEqual(["changed:loaded", "event:dynamic.ready"]);
+
+      const revokedProducer = capturedApis.producer;
+      expect(await host.setPluginEnabled("memory-core", false)).toBe(true);
+      expect(collabActive).toBe(false);
+      expect(revokedProducer?.listPlugins()).toEqual([]);
+      revokedProducer?.emitPluginEvent("memory.after_disable", { nope: true });
+      expect(receivedByConsumer.some((e) => e.topic === "memory.after_disable")).toBe(false);
+
+      expect(await host.setPluginEnabled("memory-core", true)).toBe(true);
+      expect(collabActive).toBe(true);
+
+      await host.stop();
+      expect(capturedApis.consumer?.listPlugins()).toEqual([]);
+      expect(receivedByConsumer.some((e) => e.topic === "memory.late_on_stop")).toBe(false);
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("v7 终审回归：防 getter 变身 host、统一暂存与实时事件边界、拒绝访问器 payload、listPlugins 外层冻结与前置消费者降级、turnMeta 间歇超预算中止", async () => {
+    const dirs = await createTempEnv();
+    try {
+      const startupOrder: string[] = [];
+      const observed: {
+        consumerSawAtSetup: { readonly enabled: boolean; readonly active: boolean } | null;
+        consumerSawAtReady: { readonly enabled: boolean; readonly active: boolean } | null;
+        disabledDepActiveAtReady: boolean;
+        missingDepFound: boolean;
+        firstProviderSignal: AbortSignal | null;
+        stopTriggeredPromise: Promise<void> | null;
+      } = {
+        consumerSawAtSetup: null,
+        consumerSawAtReady: null,
+        disabledDepActiveAtReady: true,
+        missingDepFound: true,
+        firstProviderSignal: null,
+        stopTriggeredPromise: null,
+      };
+      let slowErrorTriggered = false;
+
+      const consumerFirst: HostPlugin = {
+        name: "consumer-first",
+        setup(api) {
+          const list = api.listPlugins();
+          expect(Object.isFrozen(list)).toBe(true);
+          const dep = list.find((p) => p.name === "provider-second");
+          observed.consumerSawAtSetup = dep ? { enabled: dep.enabled, active: dep.active } : null;
+          api.onHostEvent((ev) => {
+            if (ev.type === "state_changed" && ev.next === "ready") {
+              startupOrder.push("ready");
+              const readyList = api.listPlugins();
+              const readyDep = readyList.find((p) => p.name === "provider-second");
+              observed.consumerSawAtReady = readyDep
+                ? { enabled: readyDep.enabled, active: readyDep.active }
+                : null;
+              observed.disabledDepActiveAtReady =
+                readyList.find((p) => p.name === "disabled-dep")?.active ?? false;
+              observed.missingDepFound = readyList.some((p) => p.name === "nonexistent-dep");
+              api.emitPluginEvent("consumer.realtime_on_ready");
+            } else if (ev.type === "plugin_event") {
+              startupOrder.push(`ev:${ev.topic}`);
+            }
+          });
+        },
+      };
+
+      const providerSecond: HostPlugin = {
+        name: "provider-second",
+        setup(api) {
+          api.emitPluginEvent("provider.staged_at_start");
+          api.registerTurnMetaProvider((sig) => {
+            observed.firstProviderSignal = sig;
+            if (slowErrorTriggered) {
+              throw new Error("first-meta-boom");
+            }
+            return ["m1: ok"];
+          });
+          api.registerTurnMetaProvider(() => ["m2: second"]);
+        },
+      };
+
+      const disabledDep: HostPlugin = {
+        name: "disabled-dep",
+        setup() {},
+      };
+
+      const { provider } = createScriptedProvider([() => yieldChunks(textChunks("ok"))]);
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [consumerFirst, providerSecond, disabledDep],
+          disabledPlugins: ["disabled-dep"],
+          turnMetaTimeoutMs: 15,
+          onError: (src) => {
+            if (src === "turn_meta:provider-second" && slowErrorTriggered) {
+              const until = Date.now() + 30;
+              while (Date.now() < until) {
+                void 0;
+              }
+            }
+          },
+        }),
+      );
+      const { waitTurn } = collectEvents(host);
+      await host.start();
+
+      expect(Object.isFrozen(host.listPlugins())).toBe(true);
+      expect(observed.consumerSawAtSetup).toEqual({ enabled: true, active: false });
+      expect(observed.consumerSawAtReady).toEqual({ enabled: true, active: true });
+      expect(observed.disabledDepActiveAtReady).toBe(false);
+      expect(observed.missingDepFound).toBe(false);
+      expect(startupOrder).toEqual([
+        "ready",
+        "ev:provider.staged_at_start",
+        "ev:consumer.realtime_on_ready",
+      ]);
+
+      let nameReads = 0;
+      let shapeshiftApi: HostExtensionApi | null = null;
+      const shapeshiftPlugin: HostPlugin = {
+        get name() {
+          nameReads++;
+          return nameReads === 1 ? "safe-shape" : "host";
+        },
+        setup(api) {
+          shapeshiftApi = api;
+          queueMicrotask(() => {
+            api.emitPluginEvent("shape.from_microtask");
+          });
+        },
+      };
+
+      const shapeOrder: string[] = [];
+      const subShape = host.subscribe((ev) => {
+        if (ev.type === "plugin_changed" && ev.pluginName === "safe-shape") {
+          shapeOrder.push(`changed:${ev.action}`);
+        } else if (ev.type === "plugin_event" && ev.source === "safe-shape") {
+          shapeOrder.push(`ev:${ev.topic}`);
+        }
+      });
+      await host.loadPlugin(shapeshiftPlugin);
+      await Promise.resolve();
+      subShape.unsubscribe();
+      expect(host.listPlugins().some((p) => p.name === "host")).toBe(false);
+      expect(host.listPlugins().some((p) => p.name === "safe-shape")).toBe(true);
+      expect(shapeOrder).toEqual(["changed:loaded", "ev:shape.from_microtask"]);
+
+      let getterInvoked = false;
+      const accessorPayload = {};
+      Object.defineProperty(accessorPayload, "trap", {
+        enumerable: true,
+        get() {
+          getterInvoked = true;
+          return "evil";
+        },
+      });
+      expect(() =>
+        (shapeshiftApi as HostExtensionApi | null)?.emitPluginEvent(
+          "shape.accessor",
+          accessorPayload as never,
+        ),
+      ).toThrow(/accessor or non-enumerable properties are not allowed/);
+      expect(getterInvoked).toBe(false);
+
+      const arrayWithExtraAccessor: unknown[] = [1];
+      Object.defineProperty(arrayWithExtraAccessor, "sneaky", {
+        enumerable: true,
+        get() {
+          getterInvoked = true;
+          return "evil";
+        },
+      });
+      expect(() =>
+        (shapeshiftApi as HostExtensionApi | null)?.emitPluginEvent("shape.arr_extra", {
+          items: arrayWithExtraAccessor,
+        } as never),
+      ).toThrow(/non-index own property/);
+      expect(getterInvoked).toBe(false);
+
+      slowErrorTriggered = true;
+      const t1 = await host.sendMessage({ text: "trigger inter-provider budget timeout" });
+      await waitTurn(t1.turnId);
+      expect(observed.firstProviderSignal?.aborted).toBe(true);
+
+      const stopOnLoadEvents: string[] = [];
+      host.subscribe((ev) => {
+        if (ev.type === "plugin_changed" && ev.pluginName === "stop-on-load") {
+          stopOnLoadEvents.push("plugin_changed");
+          observed.stopTriggeredPromise = host.stop();
+        } else if (ev.type === "state_changed" && ev.next === "stopping") {
+          stopOnLoadEvents.push("stopping");
+        } else if (ev.type === "plugin_event" && ev.source === "stop-on-load") {
+          stopOnLoadEvents.push(`leaked:${ev.topic}`);
+        }
+      });
+      await host.loadPlugin({
+        name: "stop-on-load",
+        setup(api) {
+          api.emitPluginEvent("stop.must_drop");
+        },
+      });
+      if (observed.stopTriggeredPromise) {
+        await observed.stopTriggeredPromise;
+      } else {
+        await host.stop();
+      }
+      expect(stopOnLoadEvents).toEqual(["plugin_changed", "stopping"]);
+      const revokedList = (shapeshiftApi as HostExtensionApi | null)?.listPlugins();
+      expect(revokedList).toEqual([]);
+      expect(Object.isFrozen(revokedList)).toBe(true);
+    } finally {
       await dirs.cleanup();
     }
   });
