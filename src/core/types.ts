@@ -28,6 +28,7 @@ export interface ToolExecutionOutcome {
   readonly output: string;
   readonly isError: boolean;
   readonly images?: readonly ImageInput[];
+  readonly offloadPath?: string;
 }
 
 export interface ToolResultRecord extends ToolExecutionOutcome {

@@ -102,6 +102,7 @@ async function runSingleToolSafely(
       output: outcome.output,
       isError: outcome.isError,
       ...(outcome.images && outcome.images.length > 0 ? { images: outcome.images } : {}),
+      ...(outcome.offloadPath ? { offloadPath: outcome.offloadPath } : {}),
       durationMs: Math.round(performance.now() - startedAt),
     };
   } catch (error) {

@@ -114,6 +114,7 @@ export class HookRunner {
       output: context.output,
       isError: context.isError,
       ...(context.images && context.images.length > 0 ? { images: context.images } : {}),
+      ...(context.offloadPath ? { offloadPath: context.offloadPath } : {}),
     };
     for (const handler of [...this.postToolUse]) {
       try {
@@ -124,9 +125,19 @@ export class HookRunner {
           output: current.output,
           isError: current.isError,
           ...(current.images && current.images.length > 0 ? { images: current.images } : {}),
+          ...(current.offloadPath ? { offloadPath: current.offloadPath } : {}),
         });
         if (next !== undefined) {
-          current = next;
+          const preservedOffloadPath =
+            !("offloadPath" in next) && current.offloadPath !== undefined
+              ? current.offloadPath
+              : next.offloadPath;
+          current = {
+            output: next.output,
+            isError: next.isError,
+            ...(next.images && next.images.length > 0 ? { images: next.images } : {}),
+            ...(preservedOffloadPath !== undefined ? { offloadPath: preservedOffloadPath } : {}),
+          };
         }
       } catch (error) {
         this.notifyError("post_tool_use", error);

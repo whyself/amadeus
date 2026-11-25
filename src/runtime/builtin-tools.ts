@@ -2,7 +2,11 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import { cp, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { ImageMediaType } from "../core/types.ts";
+import {
+  DEFAULT_MAX_IMAGE_BYTES,
+  detectImageMediaType,
+  readFileWithByteLimit,
+} from "./image-validation.ts";
 import { evaluatePathAccess } from "./path-policy.ts";
 import { mergeTightenOnly } from "./permission.ts";
 import type {
@@ -32,23 +36,30 @@ export interface BuiltinToolsOptions {
   readonly maxImageBytes?: number;
   readonly maxReadLines?: number;
   readonly maxSearchResults?: number;
+  readonly maxSearchVisitedEntries?: number;
+  readonly maxSearchDurationMs?: number;
   readonly now?: () => Date;
   readonly moveToTrash?: (targetPath: string) => Promise<void>;
 }
 
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
-const DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const DEFAULT_MAX_READ_LINES = 800;
 const DEFAULT_MAX_SEARCH_RESULTS = 50;
-const SKIPPED_SEARCH_DIRS = new Set([".git", "node_modules", "dist", ".next", ".turbo"]);
-
-const IMAGE_EXT_TO_MEDIA_TYPE: Readonly<Record<string, ImageMediaType>> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-};
+const DEFAULT_MAX_SEARCH_VISITED_ENTRIES = 5_000;
+const DEFAULT_MAX_SEARCH_DURATION_MS = 10_000;
+const SKIPPED_SEARCH_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  ".next",
+  ".turbo",
+  ".cache",
+  "__pycache__",
+  ".venv",
+  "venv",
+  "target",
+  "build",
+]);
 
 function requireStringArg(args: Record<string, unknown>, key: string): string {
   const value = args[key];
@@ -257,6 +268,8 @@ function createListDirTool(): ToolDefinition {
 function createSearchFilesTool(
   maxFileBytes: number,
   maxSearchResults: number,
+  maxVisitedEntries: number,
+  maxDurationMs: number,
   pathPolicy: PathPolicyConfig,
 ): ToolDefinition {
   return {
@@ -279,22 +292,49 @@ function createSearchFilesTool(
       const query = requireStringArg(args, "query").toLowerCase();
       const limit = Math.min(optionalPositiveInt(args, "maxResults") ?? maxSearchResults, 200);
       const matches: string[] = [];
+      const startedAt = performance.now();
+      let visitedEntries = 0;
+      let stopReason: "entries" | "timeout" | "aborted" | null = null;
 
-      const walk = async (dir: string): Promise<void> => {
-        if (ctx.signal.aborted || matches.length >= limit) return;
-        const entries = await readdir(dir, { withFileTypes: true });
+      const shouldStop = (): boolean => {
+        if (matches.length >= limit) return true;
+        if (ctx.signal.aborted) {
+          stopReason = "aborted";
+          return true;
+        }
+        if (visitedEntries >= maxVisitedEntries) {
+          stopReason = "entries";
+          return true;
+        }
+        if (performance.now() - startedAt >= maxDurationMs) {
+          stopReason = "timeout";
+          return true;
+        }
+        return false;
+      };
+
+      const walk = async (dir: string, isRoot: boolean): Promise<void> => {
+        if (shouldStop()) return;
+        let entries;
+        try {
+          entries = await readdir(dir, { withFileTypes: true });
+        } catch (error) {
+          if (isRoot) throw error;
+          return;
+        }
         const sorted = [...entries].sort((a, b) =>
           a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
         );
 
         for (const entry of sorted) {
-          if (ctx.signal.aborted || matches.length >= limit) return;
+          if (shouldStop()) return;
+          visitedEntries++;
           const full = path.join(dir, entry.name);
           if (evaluatePathAccess(full, "read", pathPolicy).decision === "deny") continue;
 
           if (entry.isDirectory()) {
             if (SKIPPED_SEARCH_DIRS.has(entry.name)) continue;
-            await walk(full);
+            await walk(full, false);
             continue;
           }
 
@@ -305,6 +345,7 @@ function createSearchFilesTool(
             if (matches.length >= limit) return;
           }
 
+          if (shouldStop()) return;
           let info;
           try {
             info = await stat(full);
@@ -333,7 +374,18 @@ function createSearchFilesTool(
         }
       };
 
-      await walk(rootDir);
+      await walk(rootDir, true);
+      const elapsedMs = Math.round(performance.now() - startedAt);
+      if (stopReason === "aborted") {
+        throw new Error("Search aborted.");
+      }
+      if (stopReason === "entries" || stopReason === "timeout") {
+        const note =
+          stopReason === "entries"
+            ? `[search truncated: reached max ${maxVisitedEntries} entries (${elapsedMs}ms); narrow the path to a specific subdirectory]`
+            : `[search truncated: reached time limit ${maxDurationMs}ms after ${visitedEntries} entries; narrow the path to a specific subdirectory]`;
+        return matches.length > 0 ? `${matches.join("\n")}\n${note}` : note;
+      }
       return matches.length > 0 ? matches.join("\n") : "No matches found.";
     },
   };
@@ -455,86 +507,6 @@ function createEditFileTool(maxFileBytes: number): ToolDefinition {
   };
 }
 
-function hasCompleteImageFrame(bytes: Uint8Array, mediaType: ImageMediaType): boolean {
-  switch (mediaType) {
-    case "image/png": {
-      if (bytes.length < 33) return false;
-      const hasIhdr =
-        bytes[12] === 0x49 && bytes[13] === 0x48 && bytes[14] === 0x44 && bytes[15] === 0x52;
-      const tail = Buffer.from(bytes.subarray(Math.max(0, bytes.length - 16)));
-      return hasIhdr && tail.includes(Buffer.from([0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]));
-    }
-    case "image/jpeg": {
-      let end = bytes.length;
-      while (end > 2 && bytes[end - 1] === 0x00) end--;
-      return end >= 4 && bytes[end - 2] === 0xff && bytes[end - 1] === 0xd9;
-    }
-    case "image/gif":
-      return bytes.length >= 14 && bytes[bytes.length - 1] === 0x3b;
-    case "image/webp": {
-      if (bytes.length < 20) return false;
-      const riffSize = Buffer.from(bytes).readUInt32LE(4);
-      return riffSize >= 12 && riffSize + 8 <= bytes.length;
-    }
-  }
-}
-
-function detectImageMediaType(bytes: Uint8Array, filePath: string): ImageMediaType {
-  const ext = path.extname(filePath).toLowerCase();
-  const expected = IMAGE_EXT_TO_MEDIA_TYPE[ext];
-  if (!expected) {
-    throw new Error(
-      `Unsupported image extension "${ext || "(none)"}"; supported: .png, .jpg, .jpeg, .webp, .gif.`,
-    );
-  }
-  const isPng =
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47;
-  const isJpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  const isGif =
-    bytes.length >= 6 &&
-    bytes[0] === 0x47 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x38;
-  const isWebp =
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50;
-
-  const actual: ImageMediaType | null = isPng
-    ? "image/png"
-    : isJpeg
-      ? "image/jpeg"
-      : isGif
-        ? "image/gif"
-        : isWebp
-          ? "image/webp"
-          : null;
-
-  if (!actual) {
-    throw new Error(`File "${filePath}" does not have a valid image header.`);
-  }
-  if (actual !== expected) {
-    throw new Error(
-      `Image extension "${ext}" (${expected}) does not match file content (${actual}) for "${filePath}".`,
-    );
-  }
-  if (!hasCompleteImageFrame(bytes, actual)) {
-    throw new Error(`Image "${filePath}" appears to be corrupted or truncated.`);
-  }
-  return actual;
-}
-
 function normalizeForProtectedCompare(filePath: string): string {
   const resolved = path.resolve(filePath).replace(/[\\/]+$/, "");
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -618,7 +590,7 @@ function createReadImageTool(maxImageBytes: number): ToolDefinition {
           `Image "${resolved}" exceeds max image size (${info.size} > ${maxImageBytes} bytes).`,
         );
       }
-      const bytes = await readFile(resolved);
+      const bytes = await readFileWithByteLimit(resolved, maxImageBytes, resolved);
       const mediaType = detectImageMediaType(bytes, resolved);
       return {
         output: `Loaded image "${resolved}" (${mediaType}, ${bytes.length} bytes).`,
@@ -733,6 +705,16 @@ function createMovePathGuard(pathPolicy: PathPolicyConfig): PreToolUseHook {
     }
     const sourceDecision = evaluatePathAccess(source, "write", pathPolicy);
     const destDecision = evaluatePathAccess(destination, "write", pathPolicy);
+    if (
+      sourceDecision.decision === "ask" &&
+      destDecision.decision === "ask" &&
+      sourceDecision.reason !== destDecision.reason
+    ) {
+      return {
+        decision: "ask",
+        reason: `${sourceDecision.reason}; ${destDecision.reason}`,
+      };
+    }
     const combined = mergeTightenOnly(sourceDecision, [destDecision]);
     return combined.decision === "allow" ? undefined : combined;
   };
@@ -761,6 +743,9 @@ export function createBuiltinToolsPlugin(options: BuiltinToolsOptions = {}): Age
   const maxImageBytes = options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
   const maxReadLines = options.maxReadLines ?? DEFAULT_MAX_READ_LINES;
   const maxSearchResults = options.maxSearchResults ?? DEFAULT_MAX_SEARCH_RESULTS;
+  const maxSearchVisitedEntries =
+    options.maxSearchVisitedEntries ?? DEFAULT_MAX_SEARCH_VISITED_ENTRIES;
+  const maxSearchDurationMs = options.maxSearchDurationMs ?? DEFAULT_MAX_SEARCH_DURATION_MS;
   const now = options.now ?? (() => new Date());
   const pathPolicy = options.pathPolicy ?? {};
   const moveToTrash = options.moveToTrash ?? defaultMoveToWindowsRecycleBin;
@@ -805,7 +790,15 @@ export function createBuiltinToolsPlugin(options: BuiltinToolsOptions = {}): Age
       api.registerTool(withRiskOverride(createReadImageTool(maxImageBytes)));
       api.registerTool(withRiskOverride(createListDirTool()));
       api.registerTool(
-        withRiskOverride(createSearchFilesTool(maxFileBytes, maxSearchResults, pathPolicy)),
+        withRiskOverride(
+          createSearchFilesTool(
+            maxFileBytes,
+            maxSearchResults,
+            maxSearchVisitedEntries,
+            maxSearchDurationMs,
+            pathPolicy,
+          ),
+        ),
       );
       api.registerTool(withRiskOverride(createWriteFileTool(maxFileBytes)));
       api.registerTool(withRiskOverride(createEditFileTool(maxFileBytes)));

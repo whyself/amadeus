@@ -78,6 +78,7 @@ export function createToolTruncationHook(config: ToolTruncationConfig): PostTool
     return {
       output: combined,
       isError,
+      offloadPath,
       ...(images && images.length > 0 ? { images } : {}),
     };
   };

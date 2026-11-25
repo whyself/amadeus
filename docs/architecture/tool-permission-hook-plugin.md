@@ -1,5 +1,5 @@
 ---
-date: 2026-11-22
+date: 2026-11-24
 code:
   - src/runtime/types.ts
   - src/runtime/tool-registry.ts
@@ -9,6 +9,7 @@ code:
   - src/runtime/plugin-host.ts
   - src/runtime/bridge.ts
   - src/runtime/builtin-tools.ts
+  - src/runtime/image-validation.ts
 ---
 
 # Tool Permission Hook Plugin
@@ -27,6 +28,7 @@ Amadeus 的能力扩展与安全裁决底座，由四个正交且零重框架依
 - `src/runtime/plugin-host.ts`：`PluginHost`（最小能力闭包、`setup()` 失败 LIFO 原子回滚与逆序卸载）。
 - `src/runtime/bridge.ts`：`createRuntimeBridge`（零侵入包装 `runAgentLoop` 依赖回调）。
 - `src/runtime/builtin-tools.ts`：`createBuiltinToolsPlugin`（9 个默认内置工具、可覆盖的默认权限等级与逐工具特制的内置 `pre_tool_use` 路径审查钩子）。
+- `src/runtime/image-validation.ts`：共享图片校验与有界读盘工具（强制校验有限非负安全整数上限，执行魔数、扩展名/媒体类型匹配及 PNG chunk/CRC32、JPEG SOF/SOS 实际熵字节/EOI、GIF 非空图像子块、WebP RIFF/VP8 首分区长度/VP8L 版本与 ANMF 嵌套帧结构校验，供 `read_image`、`SessionHost` 图片附件与事件存储共用）。
 
 ### 核心设计约束与不变量
 
@@ -45,8 +47,8 @@ Amadeus 的能力扩展与安全裁决底座，由四个正交且零重框架依
    - **单调收紧不变量**：静态策略与所有 `pre_tool_use` Hook 的决策按 **`deny > ask > allow`** 合并，始终取最严结果。任何插件或 Hook 均无权把 `deny` 或 `ask` 放宽为 `allow`。
    - **规则匹配与默认基线**：规则支持工具名精确匹配、`prefix*` 前缀通配与 `*` 全局通配，并可选附加参数正则匹配。匹配优先级固定为 `deny` → `ask` → `allow` → `riskLevel` 默认基线（`read_only` 默认 `allow`，`local_write` 与 `external_effect` 默认 `ask`）；默认工具的 `riskLevel` 支持在外部装配插件时按工具名覆写；未知工具直接 `deny`。
    - **双运行模式与零会话耦合**：
-     - `mode: "default"`：命中 `ask` 时经由内部串行队列调用注入的 `requestApproval` 回调（并发工具同时触发多次 `ask` 时严格逐一询问，静态与 Hook 同为 `ask` 时优先展示 Hook 提供的具体风险说明），向外只索要纯粹的 `allow` 或 `deny` 裁决；无审批回调（如无人值守场景）按 Fail-Closed 转为 `deny`。
-     - `mode: "full_access"`：自动跳过所有 `ask` 审批直接放行；静态 `deny` 与 `pre_tool_use` 动态 `deny` 仍具绝对否决权。
+     - `mode: "default"`：命中 `ask` 时经由内部串行队列调用注入的 `requestApproval` 回调（并发工具同时触发多次 `ask` 时严格逐一询问，透传调用参数、工具定义与汇总后的 `reasons` 列表，不生成 UI 展示文案），向外只索要纯粹的 `allow` 或 `deny` 裁决；无审批回调（如无人值守场景）按 Fail-Closed 转为 `deny`。
+     - `mode: "full_access"`：自动跳过普通 `ask` 审批直接放行；静态 `deny`、`pre_tool_use` 动态 `deny` 仍具绝对否决权，且单回合强制审批 `turnPolicy.ask`（`forced: true`，见 [Session Host](./session-host.md)）仍必须走审批。
      - 审批记忆（如按工具名或按目录在单次会话内免再问）全部归属外层会话或通道组装层，不进入 `PermissionGate` 内核。
    - **逐工具内置 `pre_tool_use` 审查与文件域路径策略**：每个默认内置工具在插件内部绑定专属的 `pre_tool_use` 审查函数（支持外部按工具名替换自定义 Hook 或显式关闭，也可在外部继续叠加全局 `pre_tool_use` 钩子）；文件工具默认复用 `path-policy.ts` 的无强制工作区三层路径授权（Windows 下结合真实路径解析与大小写不敏感比对防 `..` 与符号链接穿越）：
      - 敏感凭证路径（`.env`、`.ssh`、私钥、浏览器凭证目录）、系统目录（如 `C:\Windows`、`C:\Program Files`）与受保护只读路径（如核心记忆文件与运行期会话日志目录）永远硬 `deny`，写/移/删操作同时拦截包含受保护路径的祖先目录，在 `full_access` 模式下同样不可绕过；

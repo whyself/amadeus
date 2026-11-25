@@ -36,7 +36,7 @@ export type DecisionRank = "allow" | "ask" | "deny";
 
 export type PermissionDecision =
   | { readonly decision: "allow"; readonly reason?: string }
-  | { readonly decision: "ask"; readonly promptTitle: string; readonly riskDetail: string }
+  | { readonly decision: "ask"; readonly reason: string }
   | { readonly decision: "deny"; readonly reason: string };
 
 export interface DenyRule {
@@ -48,7 +48,7 @@ export interface DenyRule {
 export interface AskRule {
   readonly tool: string;
   readonly argPattern?: RegExp;
-  readonly riskDetail: string;
+  readonly reason: string;
 }
 
 export interface AllowRule {
@@ -73,8 +73,13 @@ export interface ApprovalRequest {
   readonly call: ToolCallIntent;
   readonly args: Readonly<Record<string, unknown>>;
   readonly tool: ToolDefinition;
-  readonly promptTitle: string;
-  readonly riskDetail: string;
+  readonly reasons: readonly string[];
+  readonly forced?: boolean;
+}
+
+export interface TurnPermissionOverride {
+  readonly deny?: readonly DenyRule[];
+  readonly ask?: readonly AskRule[];
 }
 
 export type ApprovalResponse =
@@ -112,6 +117,7 @@ export interface PostToolUseHookContext {
   readonly output: string;
   readonly isError: boolean;
   readonly images?: readonly ImageInput[];
+  readonly offloadPath?: string;
 }
 
 export interface OnTurnEndHookContext {

@@ -85,7 +85,7 @@ describe("PermissionGate & PathPolicy", () => {
     expect(matchesToolPattern("read_file", "read_file")).toBe(true);
     expect(matchesToolPattern("read_file", "read_file_v2")).toBe(false);
 
-    const askBase = { decision: "ask" as const, promptTitle: "ask", riskDetail: "risk" };
+    const askBase = { decision: "ask" as const, reason: "risk" };
     expect(mergeTightenOnly(askBase, [{ decision: "allow" }])).toEqual(askBase);
 
     const denyHook = { decision: "deny" as const, reason: "blocked" };
@@ -96,7 +96,7 @@ describe("PermissionGate & PathPolicy", () => {
     const gate = new PermissionGate({
       mode: "default",
       deny: [],
-      ask: [{ tool: "mcp__github__*", riskDetail: "writes to github" }],
+      ask: [{ tool: "mcp__github__*", reason: "writes to github" }],
       allow: [],
     });
 
@@ -142,9 +142,7 @@ describe("PermissionGate & PathPolicy", () => {
       call,
       args: { title: "sensitive" },
       tool: writeTool,
-      hookDecisions: [
-        { decision: "ask", promptTitle: "dynamic check", riskDetail: "hook tightened" },
-      ],
+      hookDecisions: [{ decision: "ask", reason: "hook tightened" }],
       requestApproval: () => {
         askCount++;
         return Promise.resolve({ decision: "deny", reason: "rejected by user" });
@@ -159,7 +157,7 @@ describe("PermissionGate & PathPolicy", () => {
     const gate = new PermissionGate({
       mode: "full_access",
       deny: [{ tool: "mcp__github__*", argPattern: /DROP/i, reason: "dangerous arg" }],
-      ask: [{ tool: "mcp__github__*", riskDetail: "external" }],
+      ask: [{ tool: "mcp__github__*", reason: "external" }],
       allow: [],
     });
 
@@ -597,7 +595,7 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
     const gate = new PermissionGate({
       mode: "default",
       deny: [],
-      ask: [{ tool: "demo", riskDetail: "needs confirmation" }],
+      ask: [{ tool: "demo", reason: "needs confirmation" }],
       allow: [],
     });
     let inFlight = 0;
@@ -822,7 +820,7 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
     expect(trashProtectedAncestor.isError).toBe(true);
     expect(trashProtectedAncestor.output).toContain("permission denied");
 
-    let seenRiskDetail = "";
+    let seenReasons: readonly string[] = [];
     const defaultGate = new PermissionGate({ mode: "default", deny: [], ask: [], allow: [] });
     await defaultGate.authorize({
       call: { id: "a1", name: "move_file", argumentsJson: "{}" },
@@ -831,17 +829,24 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
       hookDecisions: [
         {
           decision: "ask",
-          promptTitle: "Allow write outside configured directories?",
-          riskDetail: "Write operation targets outside allowedRoots.",
+          reason: "Write operation targets outside allowedRoots.",
+        },
+        {
+          decision: "ask",
+          reason: "Secondary hook requires confirmation.",
         },
       ],
       signal,
       requestApproval: (req) => {
-        seenRiskDetail = req.riskDetail;
+        seenReasons = req.reasons;
         return Promise.resolve({ decision: "deny" });
       },
     });
-    expect(seenRiskDetail).toContain("outside allowedRoots");
+    expect(seenReasons).toEqual([
+      "Write operation targets outside allowedRoots.",
+      "Secondary hook requires confirmation.",
+      'Tool "move_file" has risk level "local_write" and requires confirmation.',
+    ]);
 
     const customTools = new ToolRegistry();
     const customHooks = new HookRunner();
@@ -890,5 +895,45 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
     );
     expect(trashOk.isError).toBe(false);
     expect(trashed).toEqual([existingPath]);
+  });
+
+  test("search_files 在触达访问条目上限或中止信号时提前停止而不卡死", async () => {
+    const root = await makeTempDir();
+    for (let i = 0; i < 12; i++) {
+      await writeFile(path.join(root, `file_${String(i).padStart(2, "0")}.txt`), `line ${i}`, "utf8");
+    }
+
+    const tools = new ToolRegistry();
+    const hooks = new HookRunner();
+    const host = new PluginHost(tools, hooks);
+    await host.load(
+      createBuiltinToolsPlugin({
+        pathPolicy: { allowedRoots: [root] },
+        maxSearchVisitedEntries: 4,
+      }),
+    );
+
+    const searchTool = tools.get("search_files");
+    expect(searchTool).toBeDefined();
+    if (!searchTool) return;
+
+    const truncated = await searchTool.execute(
+      { path: root, query: "nonexistent" },
+      { signal: new AbortController().signal },
+    );
+    expect(typeof truncated === "string" ? truncated : "").toContain("search truncated");
+
+    const aborted = new AbortController();
+    aborted.abort();
+    let abortErr: unknown;
+    try {
+      await searchTool.execute(
+        { path: root, query: "line" },
+        { signal: aborted.signal },
+      );
+    } catch (error) {
+      abortErr = error;
+    }
+    expect(abortErr instanceof Error ? abortErr.message : "").toContain("Search aborted");
   });
 });

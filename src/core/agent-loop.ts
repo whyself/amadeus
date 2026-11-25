@@ -80,6 +80,10 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
     await deps.onEvent({ type: "turn_start", iteration });
 
     const ctx = await deps.getContext();
+    if (deps.signal.aborted) {
+      await deps.onEvent({ type: "loop_aborted", reason: "user_abort" });
+      return;
+    }
     const timeoutSignal = AbortSignal.timeout(deps.guard.turnTimeoutMs);
     const turnSignal = AbortSignal.any([deps.signal, timeoutSignal]);
     const accumulator = new StreamAccumulator();

@@ -6,6 +6,7 @@ import type {
   PermissionMode,
   PermissionPolicyConfig,
   ToolDefinition,
+  TurnPermissionOverride,
 } from "./types.ts";
 
 const DECISION_SEVERITY: Readonly<Record<DecisionRank, number>> = {
@@ -60,8 +61,7 @@ export function evaluateStaticPolicy(
     if (matchesToolPattern(rule.tool, call.name) && testArgPattern(rule.argPattern, call.argumentsJson)) {
       return {
         decision: "ask",
-        promptTitle: `Allow calling ${call.name}?`,
-        riskDetail: rule.riskDetail,
+        reason: rule.reason,
       };
     }
   }
@@ -78,9 +78,59 @@ export function evaluateStaticPolicy(
 
   return {
     decision: "ask",
-    promptTitle: `Confirm ${call.name}`,
-    riskDetail: `Tool "${call.name}" has risk level "${tool.riskLevel}" and requires confirmation.`,
+    reason: `Tool "${call.name}" has risk level "${tool.riskLevel}" and requires confirmation.`,
   };
+}
+
+function evaluateTurnOverride(
+  call: ToolCallIntent,
+  override: TurnPermissionOverride | undefined,
+): { readonly decision: PermissionDecision; readonly forcedAsk: boolean } | null {
+  if (!override) return null;
+  if (override.deny) {
+    for (const rule of override.deny) {
+      if (matchesToolPattern(rule.tool, call.name) && testArgPattern(rule.argPattern, call.argumentsJson)) {
+        return { decision: { decision: "deny", reason: rule.reason }, forcedAsk: false };
+      }
+    }
+  }
+  if (override.ask) {
+    for (const rule of override.ask) {
+      if (matchesToolPattern(rule.tool, call.name) && testArgPattern(rule.argPattern, call.argumentsJson)) {
+        return { decision: { decision: "ask", reason: rule.reason }, forcedAsk: true };
+      }
+    }
+  }
+  return null;
+}
+
+function collectAskReasons(
+  staticDecision: PermissionDecision,
+  hookDecisions: readonly (PermissionDecision | undefined)[],
+  turnDecision?: PermissionDecision,
+): readonly string[] {
+  const reasons: string[] = [];
+  const seen = new Set<string>();
+  const pushReason = (reason: string): void => {
+    const trimmed = reason.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    reasons.push(trimmed);
+  };
+
+  if (turnDecision?.decision === "ask") {
+    pushReason(turnDecision.reason);
+  }
+  for (const decision of hookDecisions) {
+    if (decision?.decision === "ask") {
+      pushReason(decision.reason);
+    }
+  }
+  if (staticDecision.decision === "ask") {
+    pushReason(staticDecision.reason);
+  }
+
+  return reasons;
 }
 
 export type AuthorizationOutcome =
@@ -117,15 +167,25 @@ export class PermissionGate {
     readonly args: Readonly<Record<string, unknown>>;
     readonly tool: ToolDefinition;
     readonly hookDecisions: readonly (PermissionDecision | undefined)[];
+    readonly turnPolicy?: TurnPermissionOverride;
     readonly requestApproval?: ApprovalHandler;
     readonly signal: AbortSignal;
   }): Promise<AuthorizationOutcome> {
     const staticDecision = evaluateStaticPolicy(params.call, params.tool, this.policy);
+    const turnOverride = evaluateTurnOverride(params.call, params.turnPolicy);
     const hookStrictest = mergeTightenOnly({ decision: "allow" }, params.hookDecisions);
-    const finalDecision = mergeTightenOnly(staticDecision, [hookStrictest]);
+    const finalDecision = mergeTightenOnly(staticDecision, [
+      turnOverride?.decision,
+      hookStrictest,
+    ]);
 
     if (finalDecision.decision === "deny") {
-      const source = hookStrictest.decision === "deny" ? "pre_tool_use" : "permission_policy";
+      const source =
+        turnOverride?.decision.decision === "deny"
+          ? "turn_policy"
+          : hookStrictest.decision === "deny"
+            ? "pre_tool_use"
+            : "permission_policy";
       return Promise.resolve({ allowed: false, hookName: source, reason: finalDecision.reason });
     }
 
@@ -133,8 +193,18 @@ export class PermissionGate {
       return Promise.resolve({ allowed: true });
     }
 
-    if (this.mode === "full_access") {
+    const forced = turnOverride?.forcedAsk === true;
+
+    if (!forced && this.mode === "full_access") {
       return Promise.resolve({ allowed: true });
+    }
+
+    if (params.signal.aborted) {
+      return Promise.resolve({
+        allowed: false,
+        hookName: "user_approval",
+        reason: `Tool "${params.call.name}" approval aborted.`,
+      });
     }
 
     if (!params.requestApproval) {
@@ -146,7 +216,11 @@ export class PermissionGate {
     }
 
     const requestApproval = params.requestApproval;
-    const effectiveAsk = hookStrictest.decision === "ask" ? hookStrictest : finalDecision;
+    const reasons = collectAskReasons(
+      staticDecision,
+      params.hookDecisions,
+      turnOverride?.decision,
+    );
     return this.enqueueApproval(async (): Promise<AuthorizationOutcome> => {
       if (params.signal.aborted) {
         return {
@@ -155,7 +229,7 @@ export class PermissionGate {
           reason: `Tool "${params.call.name}" approval aborted.`,
         };
       }
-      if (this.mode === "full_access") {
+      if (!forced && this.mode === "full_access") {
         return { allowed: true };
       }
 
@@ -164,8 +238,8 @@ export class PermissionGate {
           call: params.call,
           args: params.args,
           tool: params.tool,
-          promptTitle: effectiveAsk.promptTitle,
-          riskDetail: effectiveAsk.riskDetail,
+          reasons,
+          ...(forced ? { forced: true } : {}),
         },
         params.signal,
       );

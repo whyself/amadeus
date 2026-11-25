@@ -88,6 +88,15 @@ export { createBuiltinToolsPlugin } from "./runtime/builtin-tools.ts";
 export type { BuiltinToolName, BuiltinToolsOptions } from "./runtime/builtin-tools.ts";
 export { HookRunner } from "./runtime/hooks.ts";
 export type { HookErrorHandler } from "./runtime/hooks.ts";
+export {
+  assertValidByteLimit,
+  DEFAULT_MAX_IMAGE_BYTES,
+  detectImageHeaderMediaType,
+  detectImageMediaType,
+  hasCompleteImageFrame,
+  readFileWithByteLimit,
+  validateImageBytes,
+} from "./runtime/image-validation.ts";
 export { evaluatePathAccess, isSensitivePath } from "./runtime/path-policy.ts";
 export {
   evaluateStaticPolicy,
@@ -130,6 +139,7 @@ export type {
   ToolReturnValue,
   ToolRichOutput,
   ToolRiskLevel,
+  TurnPermissionOverride,
 } from "./runtime/types.ts";
 
 export {

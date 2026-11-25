@@ -199,8 +199,7 @@ export function evaluatePathAccess(
     }
     return {
       decision: "ask",
-      promptTitle: `Allow ${operation} outside configured directories?`,
-      riskDetail: `${operation === "write" ? "Write" : "Read"} operation targets "${path.resolve(targetPath)}" outside allowedRoots.`,
+      reason: `${operation === "write" ? "Write" : "Read"} operation targets "${path.resolve(targetPath)}" outside allowedRoots.`,
     };
   }
 
