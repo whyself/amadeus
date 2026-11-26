@@ -2,7 +2,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { completeCliInput, extractAtAttachments } from "../scripts/chat.ts";
+import {
+  completeCliInput,
+  extractAtAttachments,
+  loadCliPluginsConfig,
+  parseCliPluginsYaml,
+  resolvePluginConfigPath,
+  saveCliPluginsConfig,
+  setCliPluginEnabledInConfig,
+  updateCliPluginSetting,
+} from "../scripts/chat.ts";
+import type { CliPluginsConfig } from "../scripts/chat.ts";
 
 const tempDirs: string[] = [];
 
@@ -114,5 +124,141 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
       { kind: "file", path: draggedPlain },
       { kind: "image_path", path: draggedSpaced },
     ]);
+  });
+
+  test("补全 /plugins 子命令、插件名、配置键与枚举值", async () => {
+    const root = await makeTempDir();
+    const ctx = {
+      commands: ["/help", "/plugins", "/browser", "/mcp"],
+      plugins: ["mcp", "browser"],
+      sessionsDir: path.join(root, "sessions"),
+      workspaceDir: root,
+      recentFiles: [],
+    };
+
+    expect(completeCliInput("/plugins ", ctx)).toEqual([
+      ["list", "enable", "disable", "config", "set", "reload", "init"],
+      "",
+    ]);
+    expect(completeCliInput("/plugins en", ctx)).toEqual([["enable"], "en"]);
+    expect(completeCliInput("/plugins enable ", ctx)).toEqual([["mcp", "browser"], ""]);
+    expect(completeCliInput("/plugins disable b", ctx)).toEqual([["browser"], "b"]);
+    expect(completeCliInput("/plugins set browser ", ctx)).toEqual([
+      [
+        "defaultMode",
+        "groupColor",
+        "profileDir",
+        "executablePath",
+        "allowedDomains",
+        "allowPrivateNetwork",
+      ],
+      "",
+    ]);
+    expect(completeCliInput("/plugins set browser defaultMode h", ctx)).toEqual([
+      ["headless", "headed"],
+      "h",
+    ]);
+    expect(completeCliInput("/plugins set browser groupColor p", ctx)).toEqual([
+      ["pink", "purple"],
+      "p",
+    ]);
+    expect(completeCliInput("/plugins set browser allowPrivateNetwork t", ctx)).toEqual([
+      ["true"],
+      "t",
+    ]);
+    expect(completeCliInput("/plugins set mcp c", ctx)).toEqual([["configFile"], "c"]);
+    expect(completeCliInput("/plugins set mind ", ctx)).toEqual([
+      ["dataDir", "injectSoul", "injectMemory", "autoDaydream"],
+      "",
+    ]);
+    expect(completeCliInput("/plugins set mind autoDaydream f", ctx)).toEqual([["false"], "f"]);
+    expect(completeCliInput("/mind ", ctx)).toEqual([["status", "sync", "toggle"], ""]);
+    expect(completeCliInput("/mind toggle s", ctx)).toEqual([["soul"], "s"]);
+  });
+
+  test("plugins.yaml 解析、持久化往返、顺序保留、配置修改与非法值拦截", async () => {
+    const root = await makeTempDir();
+    const pluginsYamlPath = path.join(root, "plugins.yaml");
+    const defaults: CliPluginsConfig = {
+      plugins: [
+        { id: "mcp", enabled: true, config: { configFile: "./mcp.json" } },
+        {
+          id: "browser",
+          enabled: true,
+          config: {
+            profileDir: path.join(root, "browser-profile"),
+            defaultMode: "headless",
+            groupColor: "purple",
+            allowPrivateNetwork: false,
+          },
+        },
+      ],
+    };
+
+    const missing = await loadCliPluginsConfig(pluginsYamlPath, defaults);
+    expect(missing.existsOnDisk).toBe(false);
+    expect(missing.config).toEqual(defaults);
+
+    const toggled = setCliPluginEnabledInConfig(defaults, "browser", false);
+    const updatedMode = updateCliPluginSetting(toggled, "browser", "defaultMode", "headed");
+    const updatedDomains = updateCliPluginSetting(
+      updatedMode.nextConfig,
+      "browser",
+      "allowedDomains",
+      "example.com, *.github.com",
+    );
+    const updatedMcp = updateCliPluginSetting(
+      updatedDomains.nextConfig,
+      "mcp",
+      "configFile",
+      "./custom-mcp.json",
+    );
+
+    await saveCliPluginsConfig(pluginsYamlPath, updatedMcp.nextConfig);
+    const loaded = await loadCliPluginsConfig(pluginsYamlPath, defaults);
+    expect(loaded.existsOnDisk).toBe(true);
+    expect(loaded.config.plugins.map((entry) => entry.id)).toEqual(["mcp", "browser"]);
+    const browserEntry = loaded.config.plugins.find((entry) => entry.id === "browser");
+    expect(browserEntry?.enabled).toBe(false);
+    if (browserEntry?.id === "browser") {
+      expect(browserEntry.config.defaultMode).toBe("headed");
+      expect(browserEntry.config.allowedDomains).toEqual(["example.com", "*.github.com"]);
+    }
+    expect(resolvePluginConfigPath("./custom-mcp.json", pluginsYamlPath)).toBe(
+      path.join(root, "custom-mcp.json"),
+    );
+
+    const clearedDomains = updateCliPluginSetting(
+      loaded.config,
+      "browser",
+      "allowedDomains",
+      "clear",
+    );
+    const clearedBrowser = clearedDomains.nextConfig.plugins.find((entry) => entry.id === "browser");
+    if (clearedBrowser?.id === "browser") {
+      expect(clearedBrowser.config.allowedDomains).toBeUndefined();
+    }
+
+    const customOrder = parseCliPluginsYaml(
+      [
+        "plugins:",
+        "  - id: browser",
+        "    enabled: true",
+        "    config:",
+        "      groupColor: cyan",
+      ].join("\n"),
+      defaults,
+    );
+    expect(customOrder.plugins.map((entry) => entry.id)).toEqual(["browser", "mcp"]);
+
+    expect(() =>
+      parseCliPluginsYaml("plugins:\n  - id: unknown_plugin\n    enabled: true\n", defaults),
+    ).toThrow(/Invalid plugins\[0\]\.id/);
+    expect(() =>
+      parseCliPluginsYaml("plugins:\n  - id: browser\n    config:\n      badKey: 1\n", defaults),
+    ).toThrow(/Unknown key "badKey"/);
+    expect(() =>
+      updateCliPluginSetting(defaults, "browser", "defaultMode", "invalid"),
+    ).toThrow(/defaultMode/);
   });
 });

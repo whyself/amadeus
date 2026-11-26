@@ -1,4 +1,6 @@
+import { YAML } from "bun";
 import { existsSync, readdirSync, statSync } from "node:fs";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -7,6 +9,7 @@ import {
   createBrowserPlugin,
   createDefaultSessionHost,
   createMcpPlugin,
+  createMindPlugin,
   createModelProvider,
   FileMcpTokenStore,
   formatIsoDate,
@@ -14,6 +17,7 @@ import {
   MCP_CALL_TOOL_NAME,
   parseLeadingCommand,
   ProviderError,
+  resolveDefaultMindDataDir,
   sanitizeTerminalAndMetaText,
   totalInputTokens,
 } from "../src/index.ts";
@@ -29,6 +33,7 @@ import type {
   ModelProviderConfig,
   PermissionMode,
   PermissionPolicyConfig,
+  PluginMeta,
   ProviderProtocol,
   SessionHost,
   UserAttachment,
@@ -37,6 +42,15 @@ import type {
 const IMAGE_ATTACHMENT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const CLI_BUILTIN_COMMANDS: readonly string[] = ["/stop", "/abort", "/new", "/exit", "/quit"];
 const PERMISSION_MODES: readonly string[] = ["default", "full_access"];
+const PLUGINS_SUBCOMMANDS: readonly string[] = [
+  "list",
+  "enable",
+  "disable",
+  "config",
+  "set",
+  "reload",
+  "init",
+];
 const MCP_SUBCOMMANDS: readonly string[] = [
   "status",
   "login",
@@ -54,7 +68,9 @@ const BROWSER_SUBCOMMANDS: readonly string[] = [
   "tabs",
   "close",
 ];
-const BROWSER_GROUP_COLORS = new Set<BrowserTabGroupColor>([
+const MIND_SUBCOMMANDS: readonly string[] = ["status", "sync", "toggle"];
+const MIND_TOGGLE_TARGETS: readonly string[] = ["soul", "memory", "daydream"];
+const BROWSER_GROUP_COLORS: readonly BrowserTabGroupColor[] = [
   "grey",
   "blue",
   "red",
@@ -64,7 +80,22 @@ const BROWSER_GROUP_COLORS = new Set<BrowserTabGroupColor>([
   "purple",
   "cyan",
   "orange",
-]);
+];
+const BROWSER_GROUP_COLOR_SET = new Set<BrowserTabGroupColor>(BROWSER_GROUP_COLORS);
+const BROWSER_MODES: readonly ("headless" | "headed")[] = ["headless", "headed"];
+const BOOLEAN_LITERAL_VALUES: readonly string[] = ["true", "false"];
+const PLUGIN_CONFIG_KEYS: Readonly<Record<CliPluginId, readonly string[]>> = {
+  mind: ["dataDir", "injectSoul", "injectMemory", "autoDaydream"],
+  mcp: ["configFile"],
+  browser: [
+    "defaultMode",
+    "groupColor",
+    "profileDir",
+    "executablePath",
+    "allowedDomains",
+    "allowPrivateNetwork",
+  ],
+};
 const AT_TRAILING_PUNCT_RE = /[.,;:!?)\]}>]+$/;
 const AT_STOP_CHAR_RE = /[\s，。；：！？（）【】《》、]/;
 const AT_PRECEDING_WORD_RE = /[a-zA-Z0-9._+-]/;
@@ -77,25 +108,63 @@ const ANSI_GREEN = "\x1b[32m";
 const ANSI_RED = "\x1b[31m";
 
 const CORE_SYSTEM_PROMPT = [
-  "You are Amadeus, a Windows-native personal assistant.",
-  "Reply in concise Simplified Chinese unless the user asks for another language.",
-  "Always trust the currently declared tool definitions over older conversation turns, and call available tools directly for local files, current time, MCP services, or web browsing.",
+  "你是 Amadeus，一个 Windows 原生个人助手。",
+  "除非用户指定其他语言，默认使用简洁的简体中文回复。",
+  "始终以当前声明的工具定义为准（优先于较早轮次的对话假设），涉及本地文件、当前时间、MCP 服务或网页浏览时直接调用可用工具。",
 ].join("\n");
 
-interface CliArgs {
-  readonly sessionName: string;
-  readonly permissionMode?: PermissionMode;
-  readonly mcpConfigPath?: string;
+export type CliPluginId = "mind" | "mcp" | "browser";
+
+const KNOWN_PLUGIN_IDS: readonly CliPluginId[] = ["mind", "mcp", "browser"];
+
+export interface CliMindPluginConfig {
+  readonly dataDir: string;
+  readonly injectSoul: boolean;
+  readonly injectMemory: boolean;
+  readonly autoDaydream: boolean;
 }
 
-interface BrowserEnvConfig {
-  readonly enabled: boolean;
+export interface CliMcpPluginConfig {
+  readonly configFile: string;
+}
+
+export interface CliBrowserPluginConfig {
   readonly executablePath?: string;
   readonly profileDir: string;
   readonly defaultMode: "headless" | "headed";
   readonly groupColor: BrowserTabGroupColor;
   readonly allowedDomains?: readonly string[];
   readonly allowPrivateNetwork: boolean;
+}
+
+export type CliPluginEntry =
+  | {
+      readonly id: "mind";
+      readonly enabled: boolean;
+      readonly config: CliMindPluginConfig;
+    }
+  | {
+      readonly id: "mcp";
+      readonly enabled: boolean;
+      readonly config: CliMcpPluginConfig;
+    }
+  | {
+      readonly id: "browser";
+      readonly enabled: boolean;
+      readonly config: CliBrowserPluginConfig;
+    };
+
+export interface CliPluginsConfig {
+  readonly plugins: readonly CliPluginEntry[];
+}
+
+interface CliArgs {
+  readonly sessionName: string;
+  readonly permissionMode?: PermissionMode;
+  readonly mcpConfigPath?: string;
+  readonly pluginsConfigPath?: string;
+  readonly enablePlugins: readonly CliPluginId[];
+  readonly disablePlugins: readonly CliPluginId[];
 }
 
 interface EnvConfig {
@@ -105,9 +174,46 @@ interface EnvConfig {
   readonly maxOutputTokens: number;
   readonly workspaceDir: string;
   readonly dataDir: string;
+  readonly pluginsConfigPath: string;
   readonly mcpConfigPath: string;
   readonly mcpTokenPath: string;
-  readonly browser: BrowserEnvConfig;
+  readonly mindDefaults: {
+    readonly enabled: boolean;
+    readonly config: CliMindPluginConfig;
+  };
+  readonly browserDefaults: {
+    readonly enabled: boolean;
+    readonly config: CliBrowserPluginConfig;
+  };
+  readonly mcpDefaults: {
+    readonly enabled: boolean;
+    readonly config: CliMcpPluginConfig;
+  };
+}
+
+function isCliPluginId(raw: string): raw is CliPluginId {
+  return raw === "mind" || raw === "mcp" || raw === "browser";
+}
+
+function parseCliPluginId(raw: string, flagName: string): CliPluginId {
+  const normalized = raw.trim().toLowerCase();
+  if (isCliPluginId(normalized)) return normalized;
+  throw new Error(
+    `Invalid ${flagName} "${raw}": expected one of ${KNOWN_PLUGIN_IDS.join(" | ")}.`,
+  );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function parseStrictBoolean(raw: string, label: string): boolean {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true" || normalized === "yes") return true;
+  if (normalized === "0" || normalized === "false" || normalized === "no") return false;
+  throw new Error(`Invalid boolean for ${label}: expected true/false, got "${raw}".`);
 }
 
 function resolveDefaultMcpTokenPath(): string {
@@ -123,6 +229,9 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   let sessionName = "";
   let permissionMode: PermissionMode | undefined;
   let mcpConfigPath: string | undefined;
+  let pluginsConfigPath: string | undefined;
+  const enablePlugins: CliPluginId[] = [];
+  const disablePlugins: CliPluginId[] = [];
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -137,6 +246,12 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       }
     } else if (token === "--mcp-config" && argv[i + 1]) {
       mcpConfigPath = argv[++i];
+    } else if (token === "--plugins-config" && argv[i + 1]) {
+      pluginsConfigPath = argv[++i];
+    } else if (token === "--enable-plugin" && argv[i + 1]) {
+      enablePlugins.push(parseCliPluginId(argv[++i] ?? "", "--enable-plugin"));
+    } else if (token === "--disable-plugin" && argv[i + 1]) {
+      disablePlugins.push(parseCliPluginId(argv[++i] ?? "", "--disable-plugin"));
     }
   }
 
@@ -145,6 +260,9 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     sessionName: sanitized.length > 0 ? sanitized : "main",
     ...(permissionMode ? { permissionMode } : {}),
     ...(mcpConfigPath ? { mcpConfigPath } : {}),
+    ...(pluginsConfigPath ? { pluginsConfigPath } : {}),
+    enablePlugins,
+    disablePlugins,
   };
 }
 
@@ -159,11 +277,9 @@ function parsePositiveIntEnv(key: string, fallback: number): number {
 }
 
 function parseBooleanEnv(key: string, fallback: boolean): boolean {
-  const raw = process.env[key]?.trim().toLowerCase();
+  const raw = process.env[key]?.trim();
   if (!raw) return fallback;
-  if (raw === "1" || raw === "true" || raw === "yes") return true;
-  if (raw === "0" || raw === "false" || raw === "no") return false;
-  throw new Error(`Environment variable ${key} must be true/false, got "${raw}".`);
+  return parseStrictBoolean(raw, `environment variable ${key}`);
 }
 
 function parseProtocol(raw: string | undefined): ProviderProtocol {
@@ -186,15 +302,20 @@ function parsePermissionMode(raw: string | undefined): PermissionMode {
   throw new Error(`Invalid AMADEUS_PERMISSION_MODE "${value}": expected default | full_access.`);
 }
 
-function parseBrowserGroupColor(raw: string | undefined): BrowserTabGroupColor {
+function parseBrowserGroupColor(
+  raw: string | undefined,
+  label = "AMADEUS_BROWSER_GROUP_COLOR",
+): BrowserTabGroupColor {
   const value = raw?.trim().toLowerCase() || "purple";
-  if (BROWSER_GROUP_COLORS.has(value as BrowserTabGroupColor)) {
+  if (BROWSER_GROUP_COLOR_SET.has(value as BrowserTabGroupColor)) {
     return value as BrowserTabGroupColor;
   }
-  throw new Error(`Invalid AMADEUS_BROWSER_GROUP_COLOR "${value}".`);
+  throw new Error(
+    `Invalid ${label} "${value}": expected one of ${BROWSER_GROUP_COLORS.join(" | ")}.`,
+  );
 }
 
-function parseCsvEnv(raw: string | undefined): readonly string[] | undefined {
+function parseCsvList(raw: string | undefined): readonly string[] | undefined {
   if (!raw || raw.trim().length === 0) return undefined;
   const items = raw
     .split(",")
@@ -221,6 +342,11 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     cli.permissionMode ?? parsePermissionMode(process.env["AMADEUS_PERMISSION_MODE"]);
   const workspaceDir = process.cwd();
   const dataDir = path.join(workspaceDir, ".agent-data");
+  const pluginsConfigPath = path.resolve(
+    cli.pluginsConfigPath ??
+      process.env["AMADEUS_PLUGINS_CONFIG"]?.trim() ??
+      path.join(dataDir, "plugins.yaml"),
+  );
   const mcpConfigPath =
     cli.mcpConfigPath ??
     process.env["AMADEUS_MCP_CONFIG"]?.trim() ??
@@ -228,6 +354,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
   const mcpTokenPath =
     process.env["AMADEUS_MCP_TOKEN_STORE"]?.trim() || resolveDefaultMcpTokenPath();
 
+  const nativeWebSearch = parseBooleanEnv("AMADEUS_NATIVE_WEB_SEARCH", false);
   let providerConfig: ModelProviderConfig;
   switch (protocol) {
     case "anthropic-messages":
@@ -237,9 +364,15 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
         apiKey,
         modelId,
         maxOutputTokens,
+        ...(nativeWebSearch ? { nativeWebSearch } : {}),
       };
       break;
     case "openai-completions":
+      if (nativeWebSearch) {
+        throw new Error(
+          'AMADEUS_NATIVE_WEB_SEARCH=true requires AMADEUS_PROTOCOL="anthropic-messages" or "openai-responses".',
+        );
+      }
       providerConfig = {
         protocol,
         baseUrl,
@@ -256,10 +389,17 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
         apiKey,
         modelId,
         maxOutputTokens,
+        ...(nativeWebSearch ? { nativeWebSearch } : {}),
       };
       break;
   }
 
+  const mindEnabled = parseBooleanEnv("AMADEUS_MIND_ENABLED", true);
+  const mindDataDir = resolveDefaultMindDataDir(process.env);
+  const mindInjectSoul = parseBooleanEnv("AMADEUS_MIND_INJECT_SOUL", true);
+  const mindInjectMemory = parseBooleanEnv("AMADEUS_MIND_INJECT_MEMORY", true);
+  const mindAutoDaydream = parseBooleanEnv("AMADEUS_MIND_AUTO_DAYDREAM", true);
+  const mcpEnabled = parseBooleanEnv("AMADEUS_MCP_ENABLED", true);
   const browserEnabled = parseBooleanEnv("AMADEUS_BROWSER_ENABLED", true);
   const browserExecutable = process.env["AMADEUS_BROWSER_EXECUTABLE"]?.trim();
   const browserProfileDir =
@@ -267,7 +407,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     path.join(os.homedir(), ".amadeus", "browser-profile");
   const browserHeadless = parseBooleanEnv("AMADEUS_BROWSER_HEADLESS", true);
   const browserGroupColor = parseBrowserGroupColor(process.env["AMADEUS_BROWSER_GROUP_COLOR"]);
-  const browserAllowedDomains = parseCsvEnv(process.env["AMADEUS_BROWSER_ALLOWED_DOMAINS"]);
+  const browserAllowedDomains = parseCsvList(process.env["AMADEUS_BROWSER_ALLOWED_DOMAINS"]);
   const browserAllowPrivate = parseBooleanEnv("AMADEUS_BROWSER_ALLOW_PRIVATE_NETWORK", false);
 
   return {
@@ -277,18 +417,588 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     maxOutputTokens,
     workspaceDir,
     dataDir,
+    pluginsConfigPath,
     mcpConfigPath,
     mcpTokenPath,
-    browser: {
+    mindDefaults: {
+      enabled: mindEnabled,
+      config: {
+        dataDir: mindDataDir,
+        injectSoul: mindInjectSoul,
+        injectMemory: mindInjectMemory,
+        autoDaydream: mindAutoDaydream,
+      },
+    },
+    mcpDefaults: {
+      enabled: mcpEnabled,
+      config: {
+        configFile: mcpConfigPath,
+      },
+    },
+    browserDefaults: {
       enabled: browserEnabled,
-      ...(browserExecutable ? { executablePath: browserExecutable } : {}),
-      profileDir: browserProfileDir,
-      defaultMode: browserHeadless ? "headless" : "headed",
-      groupColor: browserGroupColor,
-      ...(browserAllowedDomains ? { allowedDomains: browserAllowedDomains } : {}),
-      allowPrivateNetwork: browserAllowPrivate,
+      config: {
+        ...(browserExecutable ? { executablePath: browserExecutable } : {}),
+        profileDir: browserProfileDir,
+        defaultMode: browserHeadless ? "headless" : "headed",
+        groupColor: browserGroupColor,
+        ...(browserAllowedDomains ? { allowedDomains: browserAllowedDomains } : {}),
+        allowPrivateNetwork: browserAllowPrivate,
+      },
     },
   };
+}
+
+function createDefaultPluginsConfig(env: EnvConfig): CliPluginsConfig {
+  const pluginsDir = path.dirname(env.pluginsConfigPath);
+  const relMcp = path.relative(pluginsDir, env.mcpDefaults.config.configFile);
+  const defaultMcpRef =
+    relMcp.length > 0 && !relMcp.startsWith("..") && !path.isAbsolute(relMcp)
+      ? `./${relMcp.replaceAll("\\", "/")}`
+      : env.mcpDefaults.config.configFile;
+  return {
+    plugins: [
+      {
+        id: "mind",
+        enabled: env.mindDefaults.enabled,
+        config: env.mindDefaults.config,
+      },
+      {
+        id: "mcp",
+        enabled: env.mcpDefaults.enabled,
+        config: {
+          configFile: defaultMcpRef,
+        },
+      },
+      {
+        id: "browser",
+        enabled: env.browserDefaults.enabled,
+        config: env.browserDefaults.config,
+      },
+    ],
+  };
+}
+
+export function resolvePluginConfigPath(rawFilePath: string, pluginsConfigPath: string): string {
+  const trimmed = rawFilePath.trim();
+  if (path.isAbsolute(trimmed)) return path.resolve(trimmed);
+  return path.resolve(path.dirname(pluginsConfigPath), trimmed);
+}
+
+function assertAllowedKeys(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  context: string,
+): void {
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!allowedSet.has(key)) {
+      throw new Error(
+        `Unknown key "${key}" at ${context}. Allowed keys: ${allowed.join(", ")}.`,
+      );
+    }
+  }
+}
+
+function parseMindPluginConfigObject(
+  raw: unknown,
+  fallback: CliMindPluginConfig,
+  fieldPath: string,
+): CliMindPluginConfig {
+  if (raw === undefined) return fallback;
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Expected object at ${fieldPath}.`);
+  }
+  assertAllowedKeys(raw, PLUGIN_CONFIG_KEYS.mind, fieldPath);
+
+  let dataDir = fallback.dataDir;
+  if (raw["dataDir"] !== undefined) {
+    if (typeof raw["dataDir"] !== "string" || raw["dataDir"].trim().length === 0) {
+      throw new Error(`Expected non-empty string at ${fieldPath}.dataDir.`);
+    }
+    dataDir = path.resolve(raw["dataDir"].trim());
+  }
+
+  let injectSoul = fallback.injectSoul;
+  if (raw["injectSoul"] !== undefined) {
+    if (typeof raw["injectSoul"] !== "boolean") {
+      throw new Error(`Expected boolean at ${fieldPath}.injectSoul.`);
+    }
+    injectSoul = raw["injectSoul"];
+  }
+
+  let injectMemory = fallback.injectMemory;
+  if (raw["injectMemory"] !== undefined) {
+    if (typeof raw["injectMemory"] !== "boolean") {
+      throw new Error(`Expected boolean at ${fieldPath}.injectMemory.`);
+    }
+    injectMemory = raw["injectMemory"];
+  }
+
+  let autoDaydream = fallback.autoDaydream;
+  if (raw["autoDaydream"] !== undefined) {
+    if (typeof raw["autoDaydream"] !== "boolean") {
+      throw new Error(`Expected boolean at ${fieldPath}.autoDaydream.`);
+    }
+    autoDaydream = raw["autoDaydream"];
+  }
+
+  return { dataDir, injectSoul, injectMemory, autoDaydream };
+}
+
+function parseMcpPluginConfigObject(
+  raw: unknown,
+  fallback: CliMcpPluginConfig,
+  fieldPath: string,
+): CliMcpPluginConfig {
+  if (raw === undefined) return fallback;
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Expected object at ${fieldPath}.`);
+  }
+  assertAllowedKeys(raw, PLUGIN_CONFIG_KEYS.mcp, fieldPath);
+  const rawFile = raw["configFile"];
+  if (rawFile === undefined) return fallback;
+  if (typeof rawFile !== "string" || rawFile.trim().length === 0) {
+    throw new Error(`Expected non-empty string at ${fieldPath}.configFile.`);
+  }
+  return { configFile: rawFile.trim() };
+}
+
+function parseBrowserPluginConfigObject(
+  raw: unknown,
+  fallback: CliBrowserPluginConfig,
+  fieldPath: string,
+): CliBrowserPluginConfig {
+  if (raw === undefined) return fallback;
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Expected object at ${fieldPath}.`);
+  }
+  assertAllowedKeys(raw, PLUGIN_CONFIG_KEYS.browser, fieldPath);
+
+  let defaultMode = fallback.defaultMode;
+  if (raw["defaultMode"] !== undefined) {
+    if (raw["defaultMode"] === "headless" || raw["defaultMode"] === "headed") {
+      defaultMode = raw["defaultMode"];
+    } else {
+      throw new Error(
+        `Invalid ${fieldPath}.defaultMode: expected "headless" | "headed".`,
+      );
+    }
+  }
+
+  let groupColor = fallback.groupColor;
+  if (raw["groupColor"] !== undefined) {
+    if (typeof raw["groupColor"] !== "string") {
+      throw new Error(`Expected string at ${fieldPath}.groupColor.`);
+    }
+    groupColor = parseBrowserGroupColor(raw["groupColor"], `${fieldPath}.groupColor`);
+  }
+
+  let profileDir = fallback.profileDir;
+  if (raw["profileDir"] !== undefined) {
+    if (typeof raw["profileDir"] !== "string" || raw["profileDir"].trim().length === 0) {
+      throw new Error(`Expected non-empty string at ${fieldPath}.profileDir.`);
+    }
+    profileDir = raw["profileDir"].trim();
+  }
+
+  let executablePath = fallback.executablePath;
+  if ("executablePath" in raw) {
+    if (raw["executablePath"] === undefined || raw["executablePath"] === null || raw["executablePath"] === "") {
+      executablePath = undefined;
+    } else if (typeof raw["executablePath"] === "string" && raw["executablePath"].trim().length > 0) {
+      executablePath = raw["executablePath"].trim();
+    } else {
+      throw new Error(`Expected non-empty string or null at ${fieldPath}.executablePath.`);
+    }
+  }
+
+  let allowedDomains = fallback.allowedDomains;
+  if ("allowedDomains" in raw) {
+    const rawDomains = raw["allowedDomains"];
+    if (rawDomains === undefined || rawDomains === null) {
+      allowedDomains = undefined;
+    } else if (
+      Array.isArray(rawDomains) &&
+      rawDomains.every((item) => typeof item === "string" && item.trim().length > 0)
+    ) {
+      const cleaned = rawDomains.map((item) => item.trim());
+      allowedDomains = cleaned.length > 0 ? cleaned : undefined;
+    } else {
+      throw new Error(`Expected array of non-empty strings at ${fieldPath}.allowedDomains.`);
+    }
+  }
+
+  let allowPrivateNetwork = fallback.allowPrivateNetwork;
+  if (raw["allowPrivateNetwork"] !== undefined) {
+    if (typeof raw["allowPrivateNetwork"] !== "boolean") {
+      throw new Error(`Expected boolean at ${fieldPath}.allowPrivateNetwork.`);
+    }
+    allowPrivateNetwork = raw["allowPrivateNetwork"];
+  }
+
+  return {
+    ...(executablePath ? { executablePath } : {}),
+    profileDir,
+    defaultMode,
+    groupColor,
+    ...(allowedDomains ? { allowedDomains } : {}),
+    allowPrivateNetwork,
+  };
+}
+
+export function parseCliPluginsYaml(
+  rawText: string,
+  defaults: CliPluginsConfig,
+): CliPluginsConfig {
+  const parsed: unknown = YAML.parse(rawText);
+  if (parsed === null || parsed === undefined) {
+    return defaults;
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new Error("Invalid plugins.yaml: root value must be an object with a 'plugins' list.");
+  }
+  assertAllowedKeys(parsed, ["plugins"], "plugins.yaml");
+  const rawPlugins = parsed["plugins"];
+  if (!Array.isArray(rawPlugins)) {
+    throw new Error("Invalid plugins.yaml: 'plugins' must be an array.");
+  }
+
+  const defaultById = new Map<CliPluginId, CliPluginEntry>();
+  for (const entry of defaults.plugins) {
+    defaultById.set(entry.id, entry);
+  }
+
+  const seen = new Set<CliPluginId>();
+  const resolved: CliPluginEntry[] = [];
+
+  for (let i = 0; i < rawPlugins.length; i++) {
+    const item = rawPlugins[i];
+    const itemPath = `plugins[${i}]`;
+    if (!isPlainRecord(item)) {
+      throw new Error(`Invalid ${itemPath}: expected an object.`);
+    }
+    assertAllowedKeys(item, ["id", "enabled", "config"], itemPath);
+    const rawId = item["id"];
+    if (typeof rawId !== "string" || !isCliPluginId(rawId.trim().toLowerCase())) {
+      throw new Error(
+        `Invalid ${itemPath}.id "${String(rawId)}": expected one of ${KNOWN_PLUGIN_IDS.join(" | ")}.`,
+      );
+    }
+    const id = rawId.trim().toLowerCase() as CliPluginId;
+    if (seen.has(id)) {
+      throw new Error(`Duplicate plugin entry "${id}" in plugins.yaml.`);
+    }
+    seen.add(id);
+
+    const fallbackEntry = defaultById.get(id);
+    if (!fallbackEntry) {
+      throw new Error(`Missing default entry for plugin "${id}".`);
+    }
+
+    let enabled = fallbackEntry.enabled;
+    if (item["enabled"] !== undefined) {
+      if (typeof item["enabled"] !== "boolean") {
+        throw new Error(`Expected boolean at ${itemPath}.enabled.`);
+      }
+      enabled = item["enabled"];
+    }
+
+    if (id === "mind" && fallbackEntry.id === "mind") {
+      resolved.push({
+        id: "mind",
+        enabled,
+        config: parseMindPluginConfigObject(item["config"], fallbackEntry.config, `${itemPath}.config`),
+      });
+    } else if (id === "mcp" && fallbackEntry.id === "mcp") {
+      resolved.push({
+        id: "mcp",
+        enabled,
+        config: parseMcpPluginConfigObject(item["config"], fallbackEntry.config, `${itemPath}.config`),
+      });
+    } else if (id === "browser" && fallbackEntry.id === "browser") {
+      resolved.push({
+        id: "browser",
+        enabled,
+        config: parseBrowserPluginConfigObject(
+          item["config"],
+          fallbackEntry.config,
+          `${itemPath}.config`,
+        ),
+      });
+    }
+  }
+
+  for (const fallbackEntry of defaults.plugins) {
+    if (!seen.has(fallbackEntry.id)) {
+      resolved.push(fallbackEntry);
+    }
+  }
+
+  return { plugins: resolved };
+}
+
+export function serializeCliPluginsYaml(config: CliPluginsConfig): string {
+  const normalized = {
+    plugins: config.plugins.map((entry) => {
+      if (entry.id === "mind") {
+        return {
+          id: entry.id,
+          enabled: entry.enabled,
+          config: {
+            dataDir: entry.config.dataDir,
+            injectSoul: entry.config.injectSoul,
+            injectMemory: entry.config.injectMemory,
+            autoDaydream: entry.config.autoDaydream,
+          },
+        };
+      }
+      if (entry.id === "mcp") {
+        return {
+          id: entry.id,
+          enabled: entry.enabled,
+          config: {
+            configFile: entry.config.configFile,
+          },
+        };
+      }
+      const cfg: Record<string, unknown> = {
+        defaultMode: entry.config.defaultMode,
+        groupColor: entry.config.groupColor,
+        profileDir: entry.config.profileDir,
+        allowPrivateNetwork: entry.config.allowPrivateNetwork,
+      };
+      if (entry.config.executablePath) {
+        cfg["executablePath"] = entry.config.executablePath;
+      }
+      if (entry.config.allowedDomains && entry.config.allowedDomains.length > 0) {
+        cfg["allowedDomains"] = [...entry.config.allowedDomains];
+      }
+      return {
+        id: entry.id,
+        enabled: entry.enabled,
+        config: cfg,
+      };
+    }),
+  };
+  const body = YAML.stringify(normalized, null, 2);
+  return body.endsWith("\n") ? body : `${body}\n`;
+}
+
+export async function loadCliPluginsConfig(
+  filePath: string,
+  defaults: CliPluginsConfig,
+): Promise<{ readonly config: CliPluginsConfig; readonly existsOnDisk: boolean }> {
+  if (!existsSync(filePath)) {
+    return { config: defaults, existsOnDisk: false };
+  }
+  const rawText = await readFile(filePath, "utf8");
+  return {
+    config: parseCliPluginsYaml(rawText, defaults),
+    existsOnDisk: true,
+  };
+}
+
+export async function saveCliPluginsConfig(
+  filePath: string,
+  config: CliPluginsConfig,
+): Promise<void> {
+  const dir = path.dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.plugins.${process.pid}.${Date.now()}.tmp`);
+  const content = serializeCliPluginsYaml(config);
+  try {
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => {});
+    throw error;
+  }
+}
+
+export function setCliPluginEnabledInConfig(
+  config: CliPluginsConfig,
+  pluginId: CliPluginId,
+  enabled: boolean,
+): CliPluginsConfig {
+  return {
+    plugins: config.plugins.map((entry) =>
+      entry.id === pluginId ? { ...entry, enabled } : entry,
+    ),
+  };
+}
+
+export function updateCliPluginSetting(
+  config: CliPluginsConfig,
+  pluginId: CliPluginId,
+  rawKey: string,
+  rawValue: string,
+): { readonly nextConfig: CliPluginsConfig; readonly summary: string } {
+  const key = rawKey.trim();
+  const value = rawValue.trim();
+  const clearRequested =
+    value.length === 0 || value.toLowerCase() === "clear" || value.toLowerCase() === "none";
+
+  const entry = config.plugins.find((item) => item.id === pluginId);
+  if (!entry) {
+    throw new Error(`Unknown plugin "${pluginId}".`);
+  }
+
+  let nextEntry: CliPluginEntry;
+  let summary: string;
+
+  if (entry.id === "mind") {
+    switch (key) {
+      case "dataDir": {
+        if (value.length === 0) {
+          throw new Error('Setting "mind.dataDir" requires a non-empty directory path.');
+        }
+        const resolvedDir = path.resolve(value);
+        nextEntry = {
+          ...entry,
+          config: { ...entry.config, dataDir: resolvedDir },
+        };
+        summary = `mind.dataDir = ${resolvedDir}`;
+        break;
+      }
+      case "injectSoul":
+      case "injectMemory":
+      case "autoDaydream": {
+        const lowerVal = value.toLowerCase();
+        if (lowerVal !== "true" && lowerVal !== "false") {
+          throw new Error(`Setting "mind.${key}" must be "true" or "false".`);
+        }
+        const boolVal = lowerVal === "true";
+        nextEntry = {
+          ...entry,
+          config: { ...entry.config, [key]: boolVal },
+        };
+        summary = `mind.${key} = ${boolVal}`;
+        break;
+      }
+      default:
+        throw new Error(
+          `Unknown setting "${key}" for plugin "mind". Supported keys: ${PLUGIN_CONFIG_KEYS.mind.join(", ")}.`,
+        );
+    }
+  } else if (entry.id === "mcp") {
+    if (key !== "configFile") {
+      throw new Error(
+        `Unknown setting "${key}" for plugin "mcp". Supported keys: ${PLUGIN_CONFIG_KEYS.mcp.join(", ")}.`,
+      );
+    }
+    if (value.length === 0) {
+      throw new Error('Setting "mcp.configFile" requires a non-empty file path.');
+    }
+    nextEntry = {
+      ...entry,
+      config: { configFile: value },
+    };
+    summary = `mcp.configFile = ${value}`;
+  } else {
+    switch (key) {
+      case "defaultMode": {
+        const mode = value.toLowerCase();
+        if (mode !== "headless" && mode !== "headed") {
+          throw new Error('Setting "browser.defaultMode" must be "headless" or "headed".');
+        }
+        nextEntry = {
+          ...entry,
+          config: { ...entry.config, defaultMode: mode },
+        };
+        summary = `browser.defaultMode = ${mode}`;
+        break;
+      }
+      case "groupColor": {
+        const color = parseBrowserGroupColor(value, "browser.groupColor");
+        nextEntry = {
+          ...entry,
+          config: { ...entry.config, groupColor: color },
+        };
+        summary = `browser.groupColor = ${color}`;
+        break;
+      }
+      case "profileDir": {
+        if (value.length === 0) {
+          throw new Error('Setting "browser.profileDir" requires a non-empty directory path.');
+        }
+        nextEntry = {
+          ...entry,
+          config: { ...entry.config, profileDir: value },
+        };
+        summary = `browser.profileDir = ${value}`;
+        break;
+      }
+      case "executablePath": {
+        const nextCfg: CliBrowserPluginConfig = {
+          profileDir: entry.config.profileDir,
+          defaultMode: entry.config.defaultMode,
+          groupColor: entry.config.groupColor,
+          allowPrivateNetwork: entry.config.allowPrivateNetwork,
+          ...(entry.config.allowedDomains ? { allowedDomains: entry.config.allowedDomains } : {}),
+          ...(!clearRequested ? { executablePath: value } : {}),
+        };
+        nextEntry = { ...entry, config: nextCfg };
+        summary = clearRequested
+          ? "browser.executablePath = (auto-detect)"
+          : `browser.executablePath = ${value}`;
+        break;
+      }
+      case "allowedDomains": {
+        const domains = clearRequested ? undefined : parseCsvList(value);
+        const nextCfg: CliBrowserPluginConfig = {
+          ...(entry.config.executablePath ? { executablePath: entry.config.executablePath } : {}),
+          profileDir: entry.config.profileDir,
+          defaultMode: entry.config.defaultMode,
+          groupColor: entry.config.groupColor,
+          allowPrivateNetwork: entry.config.allowPrivateNetwork,
+          ...(domains ? { allowedDomains: domains } : {}),
+        };
+        nextEntry = { ...entry, config: nextCfg };
+        summary = domains
+          ? `browser.allowedDomains = [${domains.join(", ")}]`
+          : "browser.allowedDomains = []";
+        break;
+      }
+      case "allowPrivateNetwork": {
+        const parsedBool = parseStrictBoolean(value, "browser.allowPrivateNetwork");
+        nextEntry = {
+          ...entry,
+          config: { ...entry.config, allowPrivateNetwork: parsedBool },
+        };
+        summary = `browser.allowPrivateNetwork = ${parsedBool}`;
+        break;
+      }
+      default:
+        throw new Error(
+          `Unknown setting "${key}" for plugin "browser". Supported keys: ${PLUGIN_CONFIG_KEYS.browser.join(", ")}.`,
+        );
+    }
+  }
+
+  return {
+    nextConfig: {
+      plugins: config.plugins.map((item) => (item.id === pluginId ? nextEntry : item)),
+    },
+    summary,
+  };
+}
+
+function applyCliPluginOverrides(
+  config: CliPluginsConfig,
+  cli: CliArgs,
+): CliPluginsConfig {
+  let next = config;
+  if (cli.mcpConfigPath) {
+    next = updateCliPluginSetting(next, "mcp", "configFile", cli.mcpConfigPath).nextConfig;
+  }
+  for (const id of cli.enablePlugins) {
+    next = setCliPluginEnabledInConfig(next, id, true);
+  }
+  for (const id of cli.disablePlugins) {
+    next = setCliPluginEnabledInConfig(next, id, false);
+  }
+  return next;
 }
 
 function sliceSafePreview(text: string, maxUnits: number): string {
@@ -391,23 +1101,61 @@ function resolveApprovalMemoryKey(req: ApprovalRequestView): string {
   return req.targetDigest ? `${name}@${req.targetDigest}` : name;
 }
 
-function buildSessionHost(
-  sessionName: string,
+interface BuiltPluginResult {
+  readonly plugin: HostPlugin | null;
+  readonly reason?: string;
+  readonly mcpServerCount?: number;
+}
+
+async function loadMcpConfigForEntry(
+  entry: Extract<CliPluginEntry, { readonly id: "mcp" }>,
+  pluginsConfigPath: string,
+): Promise<{ readonly config: LoadedMcpConfig | null; readonly resolvedPath: string }> {
+  const resolvedPath = resolvePluginConfigPath(entry.config.configFile, pluginsConfigPath);
+  if (!existsSync(resolvedPath)) {
+    return { config: null, resolvedPath };
+  }
+  const loaded = await loadMcpConfigFile(resolvedPath, process.env);
+  return { config: loaded, resolvedPath };
+}
+
+async function buildConfiguredPlugin(
+  entry: CliPluginEntry,
   env: EnvConfig,
   provider: ModelProvider,
-  mcpConfig: LoadedMcpConfig | null,
-): { readonly host: SessionHost; readonly sessionDir: string } {
-  const sessionDir = path.join(env.dataDir, "sessions", sessionName);
-  const permissionPolicy: PermissionPolicyConfig = {
-    mode: env.permissionMode,
-    deny: [],
-    ask: [],
-    allow: [],
-  };
-  const extraPlugins: HostPlugin[] = [];
-  if (mcpConfig && mcpConfig.servers.length > 0) {
-    extraPlugins.push(
-      createMcpPlugin({
+): Promise<BuiltPluginResult> {
+  if (entry.id === "mind") {
+    return {
+      plugin: createMindPlugin({
+        dataDir: entry.config.dataDir,
+        modelProvider: provider,
+        trustedChannels: ["cli"],
+        initialToggles: {
+          injectSoul: entry.config.injectSoul,
+          injectMemory: entry.config.injectMemory,
+          autoDaydream: entry.config.autoDaydream,
+        },
+        onError: (source, error) => {
+          const detail = error instanceof Error ? error.message : String(error);
+          process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
+        },
+      }),
+    };
+  }
+  if (entry.id === "mcp") {
+    const { config: mcpConfig, resolvedPath } = await loadMcpConfigForEntry(
+      entry,
+      env.pluginsConfigPath,
+    );
+    if (!mcpConfig) {
+      return { plugin: null, reason: `config file not found (${resolvedPath})`, mcpServerCount: 0 };
+    }
+    if (mcpConfig.servers.length === 0) {
+      return { plugin: null, reason: `no servers configured (${resolvedPath})`, mcpServerCount: 0 };
+    }
+    return {
+      mcpServerCount: mcpConfig.servers.length,
+      plugin: createMcpPlugin({
         servers: mcpConfig.servers,
         initialRedactedSecrets: mcpConfig.redactedSecrets,
         parentEnv: process.env,
@@ -444,32 +1192,93 @@ function buildSessionHost(
           process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
         },
       }),
-    );
+    };
   }
-  if (env.browser.enabled) {
-    extraPlugins.push(
-      createBrowserPlugin({
-        cdp: {
-          ...(env.browser.executablePath ? { executablePath: env.browser.executablePath } : {}),
-          profileDir: env.browser.profileDir,
-          defaultMode: env.browser.defaultMode,
-          tabGroup: {
-            enabled: true,
-            title: "Amadeus",
-            color: env.browser.groupColor,
-          },
+
+  return {
+    plugin: createBrowserPlugin({
+      cdp: {
+        ...(entry.config.executablePath ? { executablePath: entry.config.executablePath } : {}),
+        profileDir: entry.config.profileDir,
+        defaultMode: entry.config.defaultMode,
+        tabGroup: {
+          enabled: true,
+          title: "Amadeus",
+          color: entry.config.groupColor,
         },
-        policy: {
-          ...(env.browser.allowedDomains ? { allowedDomains: env.browser.allowedDomains } : {}),
-          allowPrivateNetwork: env.browser.allowPrivateNetwork,
-        },
-        onError: (source, error) => {
-          const detail = error instanceof Error ? error.message : String(error);
-          process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
-        },
-      }),
-    );
+      },
+      policy: {
+        ...(entry.config.allowedDomains ? { allowedDomains: entry.config.allowedDomains } : {}),
+        allowPrivateNetwork: entry.config.allowPrivateNetwork,
+      },
+      onError: (source, error) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
+      },
+    }),
+  };
+}
+
+async function buildSessionHost(
+  sessionName: string,
+  env: EnvConfig,
+  provider: ModelProvider,
+  pluginsConfig: CliPluginsConfig,
+): Promise<{
+  readonly host: SessionHost;
+  readonly sessionName: string;
+  readonly sessionDir: string;
+  readonly protectedMindDataDir: string;
+  readonly pluginNotes: ReadonlyMap<CliPluginId, string>;
+}> {
+  const sessionDir = path.join(env.dataDir, "sessions", sessionName);
+  const permissionPolicy: PermissionPolicyConfig = {
+    mode: env.permissionMode,
+    deny: [],
+    ask: [],
+    allow: [],
+  };
+  const extraPlugins: HostPlugin[] = [];
+  const disabledPlugins: string[] = [];
+  const pluginNotes = new Map<CliPluginId, string>();
+  const extraDenyPaths = new Set<string>([
+    env.pluginsConfigPath,
+    env.mcpConfigPath,
+    env.mcpTokenPath,
+    path.dirname(env.mcpTokenPath),
+    path.join(env.dataDir, "mcp-auth.json"),
+  ]);
+
+  const mindEntry = pluginsConfig.plugins.find((entry) => entry.id === "mind");
+  const protectedMindDataDir = path.resolve(
+    mindEntry?.id === "mind" ? mindEntry.config.dataDir : env.mindDefaults.config.dataDir,
+  );
+  const protectedWritePaths = new Set<string>([
+    path.join(env.dataDir, "sessions"),
+    protectedMindDataDir,
+  ]);
+  for (const entry of pluginsConfig.plugins) {
+    if (entry.id === "mind" && sessionName !== "main") {
+      pluginNotes.set("mind", 'bound to "main" session only');
+      continue;
+    }
+    if (entry.id === "mcp") {
+      extraDenyPaths.add(resolvePluginConfigPath(entry.config.configFile, env.pluginsConfigPath));
+    }
+    const built = await buildConfiguredPlugin(entry, env, provider);
+    if (built.plugin) {
+      extraPlugins.push(built.plugin);
+      if (!entry.enabled) {
+        disabledPlugins.push(entry.id);
+      }
+      if (entry.id === "mcp" && built.mcpServerCount !== undefined) {
+        pluginNotes.set(entry.id, `${built.mcpServerCount} server(s)`);
+      }
+    } else if (built.reason) {
+      pluginNotes.set(entry.id, built.reason);
+    }
   }
+
   const host = createDefaultSessionHost({
     sessionId: sessionName,
     sessionDir,
@@ -490,31 +1299,25 @@ function buildSessionHost(
     ],
     permissionPolicy,
     pathPolicy: {
-      protectedWritePaths: [path.join(env.dataDir, "sessions")],
-      extraDenyPaths: [
-        env.mcpConfigPath,
-        env.mcpTokenPath,
-        path.dirname(env.mcpTokenPath),
-        path.join(env.dataDir, "mcp-auth.json"),
-      ],
+      protectedWritePaths: [...protectedWritePaths],
+      extraDenyPaths: [...extraDenyPaths],
     },
     contextPressure: {
       contextWindow: env.contextWindow,
       maxOutputTokens: env.maxOutputTokens,
     },
     loopGuard: {
-      maxIterations: 15,
       maxTotalTokens: env.contextWindow * 4,
       maxConsecutiveDuplicates: 3,
-      turnTimeoutMs: 120_000,
     },
     plugins: extraPlugins,
+    ...(disabledPlugins.length > 0 ? { disabledPlugins } : {}),
     onError: (source, error) => {
       const detail = error instanceof Error ? error.message : String(error);
       process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
     },
   });
-  return { host, sessionDir };
+  return { host, sessionName, sessionDir, protectedMindDataDir, pluginNotes };
 }
 
 function formatCompletionPath(raw: string, withAtPrefix: boolean): string {
@@ -596,6 +1399,7 @@ function extractTrailingToken(line: string): string {
 
 export interface CliCompletionContext {
   readonly commands: readonly string[];
+  readonly plugins?: readonly string[];
   readonly sessionsDir: string;
   readonly workspaceDir: string;
   readonly recentFiles: readonly string[];
@@ -622,6 +1426,73 @@ export function completeCliInput(
       const hits = PERMISSION_MODES.filter((mode) => mode.startsWith(lower));
       return [hits, rest];
     }
+    if (cmd === "/plugins") {
+      const pluginNames =
+        ctx.plugins && ctx.plugins.length > 0 ? [...ctx.plugins] : [...KNOWN_PLUGIN_IDS];
+      const parts = rest.split(/\s+/);
+      const endsWithSpace = /\s$/.test(rest);
+      const tokens = parts.filter((part) => part.length > 0);
+
+      if (tokens.length === 0 || (tokens.length === 1 && !endsWithSpace)) {
+        const prefix = (tokens[0] ?? "").toLowerCase();
+        const hits = PLUGINS_SUBCOMMANDS.filter((sub) => sub.startsWith(prefix));
+        return [hits, tokens[0] ?? ""];
+      }
+
+      const sub = (tokens[0] ?? "").toLowerCase();
+      if (
+        sub === "enable" ||
+        sub === "disable" ||
+        sub === "config" ||
+        sub === "reload" ||
+        sub === "set"
+      ) {
+        if ((tokens.length === 1 && endsWithSpace) || (tokens.length === 2 && !endsWithSpace)) {
+          const partial = tokens.length === 2 ? (tokens[1] ?? "") : "";
+          const lower = partial.toLowerCase();
+          const hits = pluginNames.filter((name) => name.toLowerCase().startsWith(lower));
+          return [hits, partial];
+        }
+      }
+
+      if (sub === "set") {
+        const pluginArg = (tokens[1] ?? "").toLowerCase();
+        if (isCliPluginId(pluginArg)) {
+          const keys = PLUGIN_CONFIG_KEYS[pluginArg];
+          if ((tokens.length === 2 && endsWithSpace) || (tokens.length === 3 && !endsWithSpace)) {
+            const partial = tokens.length === 3 ? (tokens[2] ?? "") : "";
+            const lower = partial.toLowerCase();
+            const hits = keys.filter((key) => key.toLowerCase().startsWith(lower));
+            return [hits, partial];
+          }
+          if ((tokens.length === 3 && endsWithSpace) || (tokens.length === 4 && !endsWithSpace)) {
+            const keyArg = tokens[2] ?? "";
+            const partial = tokens.length === 4 ? (tokens[3] ?? "") : "";
+            const lower = partial.toLowerCase();
+            if (
+              pluginArg === "mind" &&
+              (keyArg === "injectSoul" || keyArg === "injectMemory" || keyArg === "autoDaydream")
+            ) {
+              return [BOOLEAN_LITERAL_VALUES.filter((val) => val.startsWith(lower)), partial];
+            }
+            if (pluginArg === "browser" && keyArg === "defaultMode") {
+              return [BROWSER_MODES.filter((mode) => mode.startsWith(lower)), partial];
+            }
+            if (pluginArg === "browser" && keyArg === "groupColor") {
+              return [BROWSER_GROUP_COLORS.filter((color) => color.startsWith(lower)), partial];
+            }
+            if (pluginArg === "browser" && keyArg === "allowPrivateNetwork") {
+              return [BOOLEAN_LITERAL_VALUES.filter((val) => val.startsWith(lower)), partial];
+            }
+            if (pluginArg === "browser" && (keyArg === "executablePath" || keyArg === "allowedDomains")) {
+              return [["clear"].filter((val) => val.startsWith(lower)), partial];
+            }
+          }
+        }
+      }
+
+      return [[], rest];
+    }
     if (cmd === "/mcp" && !/\s/.test(rest)) {
       const lower = rest.toLowerCase();
       const hits = MCP_SUBCOMMANDS.filter((sub) => sub.startsWith(lower));
@@ -631,6 +1502,23 @@ export function completeCliInput(
       const lower = rest.toLowerCase();
       const hits = BROWSER_SUBCOMMANDS.filter((sub) => sub.startsWith(lower));
       return [hits, rest];
+    }
+    if (cmd === "/mind") {
+      const endsWithSpace = /\s$/.test(rest);
+      const tokens = rest.trim().length > 0 ? rest.trim().split(/\s+/) : [];
+      if (tokens.length === 0 || (tokens.length === 1 && !endsWithSpace)) {
+        const partial = tokens[0] ?? "";
+        const lower = partial.toLowerCase();
+        return [MIND_SUBCOMMANDS.filter((sub) => sub.startsWith(lower)), partial];
+      }
+      if ((tokens[0] ?? "").toLowerCase() === "toggle") {
+        if ((tokens.length === 1 && endsWithSpace) || (tokens.length === 2 && !endsWithSpace)) {
+          const partial = tokens.length === 2 ? (tokens[1] ?? "") : "";
+          const lower = partial.toLowerCase();
+          return [MIND_TOGGLE_TARGETS.filter((t) => t.startsWith(lower)), partial];
+        }
+      }
+      return [[], rest];
     }
     if (cmd === "/new" && !/\s/.test(rest)) {
       const lower = rest.toLowerCase();
@@ -870,19 +1758,42 @@ export function extractAtAttachments(
 
 interface AttachedSession {
   readonly host: SessionHost;
+  readonly sessionName: string;
   readonly sessionDir: string;
+  readonly protectedMindDataDir: string;
   readonly subscription: HostSubscription;
   readonly restoredCount: number;
+  readonly pluginNotes: Map<CliPluginId, string>;
+}
+
+function formatPluginEntrySummary(
+  entry: CliPluginEntry,
+  meta: PluginMeta | undefined,
+  note: string | undefined,
+): string {
+  const active = meta ? meta.active : false;
+  const stateTag = active ? "on" : "off";
+  const detail =
+    entry.id === "browser"
+      ? `mode=${entry.config.defaultMode} color=${entry.config.groupColor} privateNet=${entry.config.allowPrivateNetwork}`
+      : entry.id === "mind"
+        ? `dataDir=${entry.config.dataDir} soul=${entry.config.injectSoul} memory=${entry.config.injectMemory} daydream=${entry.config.autoDaydream}`
+        : `config=${entry.config.configFile}`;
+  const runtimePart = meta
+    ? `tools=${meta.toolNames.length} cmds=${meta.commandNames.length}`
+    : "not mounted";
+  const notePart = note ? ` (${note})` : "";
+  return `${entry.id} [${stateTag}] ${runtimePart} ${detail}${notePart}`;
 }
 
 async function main(): Promise<void> {
   const cli = parseCliArgs(process.argv.slice(2));
   const env = readEnvConfig(cli);
   const provider = createModelProvider(env.providerConfig);
-  let mcpConfig: LoadedMcpConfig | null = null;
-  if (existsSync(env.mcpConfigPath)) {
-    mcpConfig = await loadMcpConfigFile(env.mcpConfigPath, process.env);
-  }
+  const defaultPluginsConfig = createDefaultPluginsConfig(env);
+  const loadedPlugins = await loadCliPluginsConfig(env.pluginsConfigPath, defaultPluginsConfig);
+  let pluginsConfig = applyCliPluginOverrides(loadedPlugins.config, cli);
+  let pluginsConfigOnDisk = loadedPlugins.existsOnDisk;
   let attached: AttachedSession | null = null;
   let recentFilesCache: readonly string[] = [];
   let approvalPromptActive = false;
@@ -896,8 +1807,13 @@ async function main(): Promise<void> {
         return [[], line];
       }
       const hostCommands = (attached?.host.listCommands() ?? []).map((cmd) => `/${cmd.name}`);
+      const hostPluginNames = (attached?.host.listPlugins() ?? []).map((plugin) => plugin.name);
+      const allPlugins = [
+        ...new Set([...pluginsConfig.plugins.map((entry) => entry.id), ...hostPluginNames]),
+      ];
       return completeCliInput(line, {
         commands: hostCommands,
+        plugins: allPlugins,
         sessionsDir: path.join(env.dataDir, "sessions"),
         workspaceDir: env.workspaceDir,
         recentFiles: recentFilesCache,
@@ -1141,11 +2057,11 @@ async function main(): Promise<void> {
     sessionName: string,
     modeOverride?: PermissionMode,
   ): Promise<AttachedSession> => {
-    const built = buildSessionHost(
+    const built = await buildSessionHost(
       sessionName,
       modeOverride ? { ...env, permissionMode: modeOverride } : env,
       provider,
-      mcpConfig,
+      pluginsConfig,
     );
     const host = built.host;
 
@@ -1290,9 +2206,12 @@ async function main(): Promise<void> {
       const history = await host.getHistory();
       return {
         host,
+        sessionName: built.sessionName,
         sessionDir: built.sessionDir,
+        protectedMindDataDir: built.protectedMindDataDir,
         subscription: subRef,
         restoredCount: history.length,
+        pluginNotes: new Map(built.pluginNotes),
       };
     } catch (error) {
       subRef.unsubscribe();
@@ -1313,6 +2232,8 @@ async function main(): Promise<void> {
     process.stdout.write(`${ANSI_YELLOW}${notice}${ANSI_RESET}\n`);
   };
 
+  let controlCommandActive = false;
+
   const handleSigint = (): void => {
     const nowMs = Date.now();
     const status = attached?.host.getState().status;
@@ -1324,6 +2245,14 @@ async function main(): Promise<void> {
     ) {
       if (nowMs - lastAbortSignalAt < 150) return;
       abortActiveTurn("[signal] aborting current turn...");
+      return;
+    }
+    if (controlCommandActive && attached) {
+      if (nowMs - lastAbortSignalAt < 150) return;
+      lastAbortSignalAt = nowMs;
+      process.stdout.write(`${ANSI_YELLOW}[signal] stopping active command and exiting...${ANSI_RESET}\n`);
+      void attached.host.stop();
+      rl.close();
       return;
     }
     if (nowMs - lastAbortSignalAt < 500) return;
@@ -1343,6 +2272,9 @@ async function main(): Promise<void> {
     }
     if (trimmed === "/exit" || trimmed === "/quit") {
       abortActiveTurn("[signal] exiting...");
+      if (controlCommandActive) {
+        void attached.host.stop();
+      }
       rl.close();
       return;
     }
@@ -1377,17 +2309,301 @@ async function main(): Promise<void> {
     pendingLines.push(rawLine);
   };
 
+  const persistPluginsConfig = async (nextConfig: CliPluginsConfig): Promise<void> => {
+    await saveCliPluginsConfig(env.pluginsConfigPath, nextConfig);
+    pluginsConfig = nextConfig;
+    pluginsConfigOnDisk = true;
+  };
+
+  const applyPluginConfigToHost = async (
+    session: AttachedSession,
+    entry: CliPluginEntry,
+  ): Promise<{ readonly mounted: boolean; readonly active: boolean; readonly note?: string }> => {
+    const currentMeta = session.host.listPlugins().find((item) => item.name === entry.id);
+    if (entry.id === "mind") {
+      if (session.sessionName !== "main") {
+        const note = 'bound to "main" session only';
+        session.pluginNotes.set("mind", note);
+        return { mounted: false, active: false, note };
+      }
+      if (path.resolve(entry.config.dataDir) !== session.protectedMindDataDir) {
+        const note = "dataDir changed; restart CLI to update protectedWritePaths";
+        session.pluginNotes.set("mind", note);
+        return {
+          mounted: Boolean(currentMeta),
+          active: Boolean(currentMeta?.active),
+          note,
+        };
+      }
+    }
+    const built = await buildConfiguredPlugin(entry, env, provider);
+    if (!built.plugin) {
+      if (currentMeta) {
+        await session.host.unloadPlugin(entry.id, { channel: "cli" });
+      }
+      if (built.reason) {
+        session.pluginNotes.set(entry.id, built.reason);
+      } else {
+        session.pluginNotes.delete(entry.id);
+      }
+      return { mounted: false, active: false, ...(built.reason ? { note: built.reason } : {}) };
+    }
+
+    if (entry.id === "mcp" && built.mcpServerCount !== undefined) {
+      session.pluginNotes.set(entry.id, `${built.mcpServerCount} server(s)`);
+    } else {
+      session.pluginNotes.delete(entry.id);
+    }
+
+    if (currentMeta) {
+      await session.host.unloadPlugin(entry.id, { channel: "cli" });
+    }
+    if (entry.enabled) {
+      await session.host.loadPlugin(built.plugin, { channel: "cli" });
+      return { mounted: true, active: true };
+    }
+    return { mounted: false, active: false };
+  };
+
+  const handlePluginsCommand = async (session: AttachedSession, rawArgs: string): Promise<void> => {
+    const trimmed = rawArgs.trim();
+    const parts = trimmed.length > 0 ? trimmed.split(/\s+/) : [];
+    const sub = (parts[0] ?? "list").toLowerCase();
+
+    if (sub === "list") {
+      const metas = new Map<string, PluginMeta>(
+        session.host.listPlugins().map((meta) => [meta.name, meta]),
+      );
+      const lines = pluginsConfig.plugins.map((entry) =>
+        formatPluginEntrySummary(entry, metas.get(entry.id), session.pluginNotes.get(entry.id)),
+      );
+      for (const meta of metas.values()) {
+        if (!isCliPluginId(meta.name)) {
+          lines.push(
+            `${meta.name} [${meta.active ? "on" : "off"}] tools=${meta.toolNames.length} cmds=${meta.commandNames.length}`,
+          );
+        }
+      }
+      const configBadge = pluginsConfigOnDisk ? "saved" : "not saved yet; run /plugins init";
+      process.stdout.write(
+        `${ANSI_CYAN}plugins (${env.pluginsConfigPath}, ${configBadge}):\n  ${lines.join("\n  ")}${ANSI_RESET}\n`,
+      );
+      return;
+    }
+
+    if (sub === "init") {
+      await persistPluginsConfig(pluginsConfig);
+      process.stdout.write(
+        `${ANSI_GREEN}[plugins] Saved plugins config to ${env.pluginsConfigPath}${ANSI_RESET}\n`,
+      );
+      return;
+    }
+
+    if (sub === "config") {
+      const target = parts[1]?.trim().toLowerCase();
+      if (target && !isCliPluginId(target)) {
+        process.stdout.write(
+          `${ANSI_YELLOW}[plugins] Unknown plugin "${target}". Known plugins: ${KNOWN_PLUGIN_IDS.join(", ")}.${ANSI_RESET}\n`,
+        );
+        return;
+      }
+      const view: CliPluginsConfig = target
+        ? { plugins: pluginsConfig.plugins.filter((entry) => entry.id === target) }
+        : pluginsConfig;
+      const statusLabel = pluginsConfigOnDisk ? "saved" : "unsaved defaults";
+      process.stdout.write(
+        `${ANSI_CYAN}# ${env.pluginsConfigPath} (${statusLabel})\n${serializeCliPluginsYaml(view)}${ANSI_RESET}`,
+      );
+      return;
+    }
+
+    if (sub === "enable" || sub === "disable") {
+      const targetName = parts[1]?.trim();
+      if (!targetName) {
+        process.stdout.write(
+          `${ANSI_YELLOW}Usage: /plugins ${sub} <${KNOWN_PLUGIN_IDS.join("|")}>${ANSI_RESET}\n`,
+        );
+        return;
+      }
+      const enable = sub === "enable";
+      const normalizedId = targetName.toLowerCase();
+      const existingMeta = session.host.listPlugins().find((meta) => meta.name === targetName);
+
+      if (!isCliPluginId(normalizedId)) {
+        const result = await session.host.runCommand("plugins", `${sub} ${targetName}`, {
+          channel: "cli",
+        });
+        const color = result.ok ? ANSI_CYAN : ANSI_YELLOW;
+        process.stdout.write(`${color}${result.output}${ANSI_RESET}\n`);
+        return;
+      }
+
+      const entry = pluginsConfig.plugins.find((item) => item.id === normalizedId);
+      if (!entry) {
+        process.stdout.write(`${ANSI_YELLOW}[plugins] Unknown plugin "${targetName}".${ANSI_RESET}\n`);
+        return;
+      }
+
+      if (enable) {
+        if (entry.id === "mind") {
+          if (session.sessionName !== "main") {
+            process.stdout.write(
+              `${ANSI_YELLOW}[plugins] Cannot enable "mind" on session "${session.sessionName}": mind is bound to "main" session only.${ANSI_RESET}\n`,
+            );
+            return;
+          }
+          if (path.resolve(entry.config.dataDir) !== session.protectedMindDataDir) {
+            await persistPluginsConfig(setCliPluginEnabledInConfig(pluginsConfig, normalizedId, true));
+            process.stdout.write(
+              `${ANSI_YELLOW}[plugins] Saved "mind" as enabled, but dataDir changed; restart CLI to update protectedWritePaths before activating.${ANSI_RESET}\n`,
+            );
+            return;
+          }
+        }
+        if (existingMeta) {
+          const changed = await session.host.setPluginEnabled(normalizedId, true, {
+            channel: "cli",
+          });
+          await persistPluginsConfig(setCliPluginEnabledInConfig(pluginsConfig, normalizedId, true));
+          process.stdout.write(
+            `${ANSI_CYAN}${changed ? `Plugin "${normalizedId}" enabled.` : `Plugin "${normalizedId}" is already enabled.`} (saved)${ANSI_RESET}\n`,
+          );
+          return;
+        }
+        const built = await buildConfiguredPlugin(entry, env, provider);
+        if (!built.plugin) {
+          process.stdout.write(
+            `${ANSI_YELLOW}[plugins] Cannot enable "${normalizedId}": ${built.reason ?? "not configured"}. Update config via /plugins set or edit file, then retry.${ANSI_RESET}\n`,
+          );
+          return;
+        }
+        await session.host.loadPlugin(built.plugin, { channel: "cli" });
+        if (normalizedId === "mcp" && built.mcpServerCount !== undefined) {
+          session.pluginNotes.set(normalizedId, `${built.mcpServerCount} server(s)`);
+        } else {
+          session.pluginNotes.delete(normalizedId);
+        }
+        await persistPluginsConfig(setCliPluginEnabledInConfig(pluginsConfig, normalizedId, true));
+        process.stdout.write(
+          `${ANSI_CYAN}Plugin "${normalizedId}" loaded and enabled. (saved)${ANSI_RESET}\n`,
+        );
+        return;
+      }
+
+      let message: string;
+      if (existingMeta) {
+        const changed = await session.host.setPluginEnabled(normalizedId, false, {
+          channel: "cli",
+        });
+        message = changed
+          ? `Plugin "${normalizedId}" disabled.`
+          : `Plugin "${normalizedId}" is already disabled.`;
+      } else {
+        message = `Plugin "${normalizedId}" marked disabled.`;
+      }
+      await persistPluginsConfig(setCliPluginEnabledInConfig(pluginsConfig, normalizedId, false));
+      process.stdout.write(`${ANSI_CYAN}${message} (saved)${ANSI_RESET}\n`);
+      return;
+    }
+
+    if (sub === "set") {
+      const targetIdRaw = parts[1]?.trim().toLowerCase() ?? "";
+      const settingKey = parts[2]?.trim() ?? "";
+      const settingValue = parts.slice(3).join(" ").trim();
+      if (!isCliPluginId(targetIdRaw) || settingKey.length === 0 || settingValue.length === 0) {
+        process.stdout.write(
+          `${ANSI_YELLOW}Usage: /plugins set <mind|mcp|browser> <key> <value>\n  mind keys   : ${PLUGIN_CONFIG_KEYS.mind.join(", ")}\n  mcp keys    : ${PLUGIN_CONFIG_KEYS.mcp.join(", ")}\n  browser keys: ${PLUGIN_CONFIG_KEYS.browser.join(", ")}${ANSI_RESET}\n`,
+        );
+        return;
+      }
+      const { nextConfig, summary } = updateCliPluginSetting(
+        pluginsConfig,
+        targetIdRaw,
+        settingKey,
+        settingValue,
+      );
+      const nextEntry = nextConfig.plugins.find((item) => item.id === targetIdRaw);
+      if (!nextEntry) return;
+
+      const outcome = await applyPluginConfigToHost(session, nextEntry);
+      await persistPluginsConfig(nextConfig);
+      const runtimeNote = outcome.active
+        ? "reloaded"
+        : outcome.note
+          ? `saved (${outcome.note})`
+          : "saved (plugin is disabled; run /plugins enable to activate)";
+      process.stdout.write(
+        `${ANSI_GREEN}[plugins] Updated ${summary} — ${runtimeNote}.${ANSI_RESET}\n`,
+      );
+      return;
+    }
+
+    if (sub === "reload") {
+      const targetRaw = parts[1]?.trim().toLowerCase();
+      if (targetRaw && !isCliPluginId(targetRaw)) {
+        process.stdout.write(
+          `${ANSI_YELLOW}[plugins] Unknown plugin "${targetRaw}". Known plugins: ${KNOWN_PLUGIN_IDS.join(", ")}.${ANSI_RESET}\n`,
+        );
+        return;
+      }
+      const reloaded = await loadCliPluginsConfig(env.pluginsConfigPath, defaultPluginsConfig);
+      pluginsConfigOnDisk = reloaded.existsOnDisk;
+      const diskConfig = reloaded.existsOnDisk ? reloaded.config : pluginsConfig;
+      const targets = targetRaw
+        ? diskConfig.plugins.filter((entry) => entry.id === targetRaw)
+        : diskConfig.plugins;
+
+      const results: string[] = [];
+      for (const entry of targets) {
+        const outcome = await applyPluginConfigToHost(session, entry);
+        const stateText = outcome.active
+          ? "on (reloaded)"
+          : outcome.note
+            ? `off (${outcome.note})`
+            : "off";
+        results.push(`${entry.id}: ${stateText}`);
+      }
+      pluginsConfig = targetRaw
+        ? {
+            plugins: pluginsConfig.plugins.map(
+              (item) => targets.find((entry) => entry.id === item.id) ?? item,
+            ),
+          }
+        : diskConfig;
+      process.stdout.write(
+        `${ANSI_CYAN}[plugins] Reloaded (${reloaded.existsOnDisk ? env.pluginsConfigPath : "in-memory config"}):\n  ${results.join("\n  ")}${ANSI_RESET}\n`,
+      );
+      return;
+    }
+
+    process.stdout.write(
+      `${ANSI_YELLOW}Usage: /plugins [list | enable <name> | disable <name> | config [name] | set <name> <key> <value> | reload [name] | init]${ANSI_RESET}\n`,
+    );
+  };
+
   try {
     attached = await attachHost(cli.sessionName);
     const initialState = attached.host.getState();
+    const initialMetas = new Map(
+      attached.host.listPlugins().map((meta) => [meta.name, meta]),
+    );
+    const pluginBanner = pluginsConfig.plugins
+      .map((entry) => `${entry.id}[${initialMetas.get(entry.id)?.active ? "on" : "off"}]`)
+      .join(", ");
+
+    const webSearchBanner =
+      env.providerConfig.protocol !== "openai-completions" && env.providerConfig.nativeWebSearch
+        ? " | web_search=on"
+        : "";
 
     process.stdout.write(
       [
         `${ANSI_GREEN}Amadeus CLI Chat${ANSI_RESET}`,
-        `model: ${initialState.modelId} (${env.providerConfig.protocol})`,
+        `model: ${initialState.modelId} (${env.providerConfig.protocol}${webSearchBanner})`,
         `session: ${initialState.sessionId} #${initialState.activeSegment} (${attached.restoredCount > 1 ? `restored ${attached.restoredCount} events` : "new"})`,
         `file: ${path.join(attached.sessionDir, initialState.activeSegmentFile)}`,
-        `mode: ${initialState.permissionMode} | commands: /help /stats /mode /compact /mcp /stop /new /exit (or Ctrl+C / type to interrupt)`,
+        `plugins: ${pluginBanner} (${pluginsConfigOnDisk ? env.pluginsConfigPath : "defaults; /plugins init to save"})`,
+        `mode: ${initialState.permissionMode} | commands: /help /stats /mode /compact /plugins /mcp /browser /stop /new /exit`,
         "",
       ].join("\n"),
     );
@@ -1441,6 +2657,15 @@ async function main(): Promise<void> {
 
       const leading = parseLeadingCommand(trimmed);
       if (leading) {
+        if (leading.name === "plugins") {
+          try {
+            await handlePluginsCommand(attached, leading.args);
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            process.stderr.write(`${ANSI_RED}[plugins] ${detail}${ANSI_RESET}\n`);
+          }
+          continue;
+        }
         const registered = attached.host.listCommands().find((cmd) => cmd.name === leading.name);
         if (!registered) {
           process.stdout.write(
@@ -1449,14 +2674,20 @@ async function main(): Promise<void> {
           continue;
         }
         if (registered.mode === "control") {
-          const result = await attached.host.runCommand(leading.name, leading.args, {
-            channel: "cli",
-          });
+          controlCommandActive = true;
+          let result;
+          try {
+            result = await attached.host.runCommand(leading.name, leading.args, {
+              channel: "cli",
+            });
+          } finally {
+            controlCommandActive = false;
+          }
           const color = result.ok ? ANSI_CYAN : ANSI_YELLOW;
           process.stdout.write(`${color}${result.output}${ANSI_RESET}\n`);
           if (leading.name === "help") {
             process.stdout.write(
-              `${ANSI_CYAN}  /new [name]    start or switch to a session (preserves current mode)\n  /exit, /quit   exit CLI${ANSI_RESET}\n`,
+              `${ANSI_CYAN}  /plugins [list|enable|disable|config|set|reload|init]  manage plugin state & YAML config\n  /new [name]    start or switch to a session (preserves mode & plugin config)\n  /stop, /abort  abort current turn\n  /exit, /quit   exit CLI${ANSI_RESET}\n`,
             );
           }
           continue;
