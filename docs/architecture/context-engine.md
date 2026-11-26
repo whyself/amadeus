@@ -22,6 +22,64 @@ Amadeus 的上下文组装与防爆窗管理层，围绕单模型 Prompt Caching
 - `src/context/compaction.ts`：单水位两段递进减压（`planToolClearing`、`selectCompactionSplit`、热缓存复用 `runCompactionSummary` 与 `relieveContextPressure`）。
 - `src/context/plugin.ts`：`createContextEnginePlugin` 插件封装。
 
+### 组装在提示词中的内容
+
+- **抽屉 4 每轮动态元信息封装**（源码见 [projector.ts](../../src/session/projector.ts) `prependTurnMeta` 与 [prefix.ts](../../src/context/prefix.ts) `assemblePrompt`）：
+
+```text
+<turn_meta>
+current_date: YYYY-MM-DD
+{插件动态元信息行}
+</turn_meta>
+{用户消息正文}
+```
+
+- **压缩切段后新段首交接检查点**（由 `segment_started.handoffSummary` 投影，源码见 [projector.ts](../../src/session/projector.ts) 与 [compaction.ts](../../src/context/compaction.ts#L14-L28)）：
+
+```text
+[Compaction Handoff Summary]
+以下是系统自动生成的历史上下文交接检查点，用于释放上下文窗口。请直接将其中的信息视为已确认的背景继续工作，不要复述摘要内容，也不要提及上下文刚刚被压缩。
+<compacted-summary>
+...
+</compacted-summary>
+```
+
+- **阶段 B 压缩尾消息指令**（复用当前冻结前缀后作为最后一条用户消息追加，源码见 [compaction.ts](../../src/context/compaction.ts#L30-L62) `COMPACTION_INSTRUCTION`）：
+
+```text
+你现在需要把上方历史对话浓缩为一份结构化交接检查点，让后续轮次在不丢失关键上下文的前提下无缝继续工作。
+
+请严格按以下 7 个 Markdown 二级标题顺序输出；使用简短条目，不要写冗长散文；若某节暂无内容请写 "(none)"，严禁删节：
+
+## 当前目标与意图
+- [用户原始诉求与演进方向，关键措辞原样保留]
+
+## 已确认决策、约束与背景
+- [用户明确要求、禁止事项、偏好、格式/架构红线与关键上下文背景]
+
+## 关键事实与指针
+- [精确文件路径、URL、截止时间、落盘 offloadPath、外部任务标识与关键数据]
+
+## 已完成进展与修复
+- [已完成的事项、遇到过的错误及解决方式、用户纠偏反馈]
+
+## 待办事项
+- [明确要求但尚未完成的事项]
+
+## 当前正在进行
+- [检查点当下正在推进的具体工作]
+
+## 下一步
+- [紧贴最新诉求的唯一明确下一步动作，无则写 "(none)"]
+
+规则：
+- 默认使用简明中文条目，原样保留精确的英文路径、标识符、命令、URL 与报错字符串。
+- 忠实保留用户的明确指示与纠偏。
+- 不要提及本次压缩指令或上下文刚被压缩。
+- 仅输出交接摘要正文，不要调用任何工具。
+- 若历史中已存在 <compacted-summary> 块，请将其与新进展合并去重，保留仍有效的事实、丢弃过期内容，输出单一完整检查点。
+```
+
 ### 核心设计约束与不变量
 
 1. **统一 Token 估算与真值分工**
