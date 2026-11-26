@@ -472,6 +472,9 @@ export class PlaywrightCdpBackend implements BrowserBackend {
 
   private async syncManagedGroup(): Promise<void> {
     this.pruneClosedTabs();
+    if (this.currentLaunchMode !== "headed" || this.config.tabGroup?.enabled === false) {
+      return;
+    }
     await this.tabGroupBridge.syncTabs();
   }
 
@@ -514,8 +517,9 @@ export class PlaywrightCdpBackend implements BrowserBackend {
     await mkdir(this.profileDir, { recursive: true });
     throwIfAborted(signal);
 
+    const shouldEnableTabGroup = mode === "headed" && this.config.tabGroup?.enabled !== false;
     const args = buildPersistentLaunchArgs({
-      enableUnsafeExtensionDebugging: this.config.tabGroup?.enabled !== false,
+      enableUnsafeExtensionDebugging: shouldEnableTabGroup,
     });
 
     let context: BrowserContext | null = null;
@@ -566,8 +570,10 @@ export class PlaywrightCdpBackend implements BrowserBackend {
         await this.openManagedPage(true);
       }
 
-      await this.tabGroupBridge.attach(wrapPlaywrightBrowserCdp(browser));
-      await this.syncManagedGroup();
+      if (shouldEnableTabGroup) {
+        await this.tabGroupBridge.attach(wrapPlaywrightBrowserCdp(browser));
+        await this.syncManagedGroup();
+      }
     } catch (error) {
       if (context) {
         try {
@@ -705,17 +711,24 @@ export class PlaywrightCdpBackend implements BrowserBackend {
 
   getStatus(): BrowserStatusView {
     this.pruneClosedTabs();
+    const running = this.isConnected();
+    const mode = running ? this.currentLaunchMode : null;
     const groupState = this.tabGroupBridge.getState();
+    const isHeadless = running && mode === "headless";
     const activeEntry = this.activeTabId ? (this.tabs.get(this.activeTabId) ?? null) : null;
     return {
-      running: this.isConnected(),
+      running,
       backendName: this.backendName,
-      mode: this.isConnected() ? this.currentLaunchMode : null,
+      mode,
       profileDir: this.profileDir,
-      tabGroupStatus: groupState.status,
+      tabGroupStatus: isHeadless ? "disabled" : groupState.status,
       tabGroupTitle: groupState.title || DEFAULT_TAB_GROUP_TITLE,
       tabGroupColor: groupState.color || DEFAULT_TAB_GROUP_COLOR,
-      ...(groupState.reason !== undefined ? { tabGroupReason: groupState.reason } : {}),
+      ...(isHeadless
+        ? { tabGroupReason: "Tab groups are only enabled in headed mode." }
+        : groupState.reason !== undefined
+          ? { tabGroupReason: groupState.reason }
+          : {}),
       tabCount: this.tabs.size,
       activeTab: activeEntry
         ? {

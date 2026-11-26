@@ -76,7 +76,7 @@ flowchart TB
 ### 核心设计约束与不变量
 
 1. **目录结构、容量预算与只读隔离**
-   - 默认数据根目录位于 `%USERPROFILE%\.amadeus\`，由应用入口解析绝对路径后同时注入 `createMindPlugin` 与宿主 `pathPolicy.protectedWritePaths`（写保护与插件启停解耦）；受管目录读写拒绝符号链接与 Windows junction。
+   - 默认数据根目录位于 `%USERPROFILE%\.amadeus\`，由应用入口解析绝对路径后注入 `createMindPlugin`，并将受管路径（`SOUL.md`、`MEMORY.md`、`topics/`、`runtime/`）注入宿主 `pathPolicy.protectedWritePaths`（写保护与插件启停解耦，且不误伤 `~/.amadeus/` 下同级插件目录如 `downloads/`）；受管目录读写拒绝符号链接与 Windows junction。
    - `SOUL.md` 仅在缺失时独占创建留白模板（`wx`），永久排除在 `mind_write` 与 Daydream 的合法写目标之外。
    - `MEMORY.md` 固定包含 `用户画像与偏好`、`长期背景与关系`、`近期动态与待跟进` 与代码自动维护的 `Topics` 四个二级区块，硬预算 `<= 120` 行且 `<= 6,000` Unicode code points，单条 `<= 300` 字符；条目格式为 `- <正文> [YYYY-MM-DD | src: amadeus:seg<N>#<seq>]`（日期取对应原始消息时间，兼容无后缀人工手写条目）。
    - `topics/<slug>.md` 含 `title` / `summary` / `updated` 三字段 Frontmatter 与自由二级小节，单篇 `<= 16,000` 字符，最多 `40` 篇，`slug` 匹配 `^[a-z0-9][a-z0-9-]{1,48}$`；插件激活时自动核对修复 `MEMORY.md` 的 `## Topics` 目录。
@@ -114,7 +114,7 @@ flowchart TB
 - **[Session Host](../architecture/session-host.md)**：以标准 `HostPlugin` 挂载，每次激活创建独立运行实例，复用 `registerTool`、`registerCommand`、`registerPrefixProvider`、`invalidatePrefix`、`readSegments`、`onHostEvent`、`notify` 与 `onDispose`。
 - **[Context Engine](../architecture/context-engine.md)**：通过抽屉 2 固定工具与抽屉 3 冻结热前缀守护 KV-Cache，仅在阶段 B `compacted` 边界触发后台整理与历史段入库。
 - **[Event Sourcing](../architecture/event-sourcing.md)**：只读消费已提交分段链并按原始 `(segment, seq)` 去重拼接逻辑回合；`mind_read_history` 支持按锚点回溯活跃段与已封存段原话。
-- **[Tool Permission Hook Plugin](../architecture/tool-permission-hook-plugin.md)**：由应用入口将同一记忆根目录注入 `PathPolicy.protectedWritePaths` 隔离通用文件写入，工具按 `read_only` / `local_write` 接入统一 Tighten-Only 权限门。
+- **[Tool Permission Hook Plugin](../architecture/tool-permission-hook-plugin.md)**：由应用入口将记忆受管路径（`SOUL.md`、`MEMORY.md`、`topics/`、`runtime/`）注入 `PathPolicy.protectedWritePaths` 隔离通用文件写入，工具按 `read_only` / `local_write` 接入统一 Tighten-Only 权限门。
 
 ## 曾经否决的方案
 

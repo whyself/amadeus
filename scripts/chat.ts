@@ -13,6 +13,10 @@ import {
   createModelProvider,
   FileMcpTokenStore,
   formatIsoDate,
+  getMemoryPath,
+  getRuntimeDir,
+  getSoulPath,
+  getTopicsDir,
   loadMcpConfigFile,
   MCP_CALL_TOOL_NAME,
   parseLeadingCommand,
@@ -1254,8 +1258,8 @@ async function buildConfiguredPlugin(
   };
 }
 
-function buildSharedPathPolicy(
-  env: EnvConfig,
+export function buildSharedPathPolicy(
+  env: Pick<EnvConfig, "pluginsConfigPath" | "mcpConfigPath" | "mcpTokenPath" | "dataDir" | "mindDefaults">,
   pluginsConfig: CliPluginsConfig,
 ): {
   readonly pathPolicy: PathPolicyConfig;
@@ -1274,7 +1278,10 @@ function buildSharedPathPolicy(
   );
   const protectedWritePaths = new Set<string>([
     path.join(env.dataDir, "sessions"),
-    protectedMindDataDir,
+    getSoulPath(protectedMindDataDir),
+    getMemoryPath(protectedMindDataDir),
+    getTopicsDir(protectedMindDataDir),
+    getRuntimeDir(protectedMindDataDir),
   ]);
   for (const entry of pluginsConfig.plugins) {
     if (entry.id === "mcp") {

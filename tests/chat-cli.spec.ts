@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  buildSharedPathPolicy,
   completeCliInput,
   extractAtAttachments,
   loadCliPluginsConfig,
@@ -13,6 +14,7 @@ import {
   updateCliPluginSetting,
 } from "../scripts/chat.ts";
 import type { CliPluginsConfig } from "../scripts/chat.ts";
+import { evaluatePathAccess } from "../src/index.ts";
 
 const tempDirs: string[] = [];
 
@@ -269,5 +271,83 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
     expect(() =>
       updateCliPluginSetting(defaults, "browser", "defaultMode", "invalid"),
     ).toThrow(/defaultMode/);
+  });
+
+  test("buildSharedPathPolicy 精确保护 mind 受管文件与根目录，同时放行同级 downloads 目录移动整理", async () => {
+    const root = await makeTempDir();
+    const amadeusHome = path.join(root, ".amadeus");
+    const dataDir = path.join(root, ".agent-data");
+    const pluginsConfig: CliPluginsConfig = {
+      plugins: [
+        {
+          id: "mind",
+          enabled: true,
+          config: {
+            dataDir: amadeusHome,
+            injectSoul: true,
+            injectMemory: true,
+            autoDaydream: true,
+          },
+        },
+        {
+          id: "mcp",
+          enabled: true,
+          config: { configFile: "./mcp.json" },
+        },
+        {
+          id: "browser",
+          enabled: true,
+          config: {
+            profileDir: path.join(amadeusHome, "browser-profile"),
+            downloadDir: path.join(amadeusHome, "downloads"),
+            defaultMode: "headless",
+            groupColor: "purple",
+            allowPrivateNetwork: false,
+          },
+        },
+      ],
+    };
+
+    const { pathPolicy } = buildSharedPathPolicy(
+      {
+        pluginsConfigPath: path.join(dataDir, "plugins.yaml"),
+        mcpConfigPath: path.join(dataDir, "mcp.json"),
+        mcpTokenPath: path.join(root, "secrets", "mcp-auth.json"),
+        dataDir,
+        mindDefaults: {
+          enabled: true,
+          config: {
+            dataDir: amadeusHome,
+            injectSoul: true,
+            injectMemory: true,
+            autoDaydream: true,
+          },
+        },
+      },
+      pluginsConfig,
+    );
+
+    expect(evaluatePathAccess(path.join(amadeusHome, "SOUL.md"), "write", pathPolicy).decision).toBe(
+      "deny",
+    );
+    expect(evaluatePathAccess(path.join(amadeusHome, "MEMORY.md"), "write", pathPolicy).decision).toBe(
+      "deny",
+    );
+    expect(
+      evaluatePathAccess(path.join(amadeusHome, "topics", "notes.md"), "write", pathPolicy).decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(path.join(amadeusHome, "runtime", "history.sqlite"), "write", pathPolicy)
+        .decision,
+    ).toBe("deny");
+    expect(evaluatePathAccess(amadeusHome, "write", pathPolicy).decision).toBe("deny");
+    expect(
+      evaluatePathAccess(path.join(amadeusHome, "browser-profile", "Cookies"), "read", pathPolicy)
+        .decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(path.join(amadeusHome, "downloads", "report.pdf"), "write", pathPolicy)
+        .decision,
+    ).toBe("allow");
   });
 });

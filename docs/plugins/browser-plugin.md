@@ -114,7 +114,7 @@ browser_active_tab: [<tabId>] <sanitizedUrl>
    - **Desktop 原生内嵌路径（`EmbeddedCdpBackend`）**：桌面外壳拥有窗口、持久化分区与内嵌容器的生命周期，并经 `EmbeddedBrowserHostAdapter` 暴露托管标签页及面板显隐（`setPanelVisible` / `isPanelVisible`）；`newTab(url)` 先建空白页并等待 CDP `Fetch` 护栏完全就绪后再导航；`close()` 解除宿主事件订阅、关闭托管标签页并收起面板，`dispose()` 分离全部 CDP 会话并调用可选 `hostAdapter.dispose?.()`，不终止桌面主进程。
 
 2. **原生紫色 `Amadeus` 标签组与实态降级**
-   - `PlaywrightCdpBackend` 启动持久化实例时携带 `--enable-unsafe-extension-debugging`，连接后经 CDP `Extensions.loadUnpacked` 加载内置伴生扩展，验证事件监听可用且内层 `getGroupState` 健康探测返回 `ok: true` 后才置为 `active`；每次归组均串行等待内层 `Runtime.evaluate` 真实返回 `ok: true`，收到 Worker 分离事件立即切回 `degraded`，重试前显式分离旧 Worker 会话。
+   - `PlaywrightCdpBackend` 仅在 `headed` 可见窗口模式下携带 `--enable-unsafe-extension-debugging` 并经 CDP `Extensions.loadUnpacked` 加载内置伴生扩展，验证事件监听可用且内层 `getGroupState` 健康探测返回 `ok: true` 后才置为 `active`；每次归组均串行等待内层 `Runtime.evaluate` 真实返回 `ok: true`，收到 Worker 分离事件立即切回 `degraded`，重试前显式分离旧 Worker 会话。`headless` 无头模式下跳过伴生扩展加载并报告 `tabGroupStatus: "disabled"`，避免无头下多余 GUI 扩展初始化。
    - `EmbeddedCdpBackend` 复用桌面外壳原生标签栏，不加载 Chrome 伴生扩展，`tabGroupStatus` 固定报告为 `"disabled"`。
 
 3. **Prompt Cache 三层信息分工**
