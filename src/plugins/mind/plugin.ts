@@ -1,0 +1,959 @@
+import path from "node:path";
+import { formatIsoDate } from "../../context/prefix.ts";
+import { emptyUsage } from "../../core/types.ts";
+import type { SystemBlock } from "../../core/types.ts";
+import type { HostEvent, HostExtensionApi, HostPlugin } from "../../host/types.ts";
+import type { ToolDefinition } from "../../runtime/types.ts";
+import { extractHistoryWindow, formatAnchor, parseAnchor } from "./cleaner.ts";
+import { getNextSegmentQueryStart, MindDaydreamRunner, parseMindWriteOp } from "./daydream.ts";
+import { MindHistoryIndex } from "./history-index.ts";
+import {
+  ensureMindLayout,
+  isValidTopicSlug,
+  listAllTopics,
+  readCursor,
+  readMemoryFile,
+  readSoulText,
+  readTopicFile,
+  reconcileTopicsIndex,
+  resolveDefaultMindDataDir,
+  resolveMindBudgets,
+  searchCuratedMemory,
+  unicodeLength,
+} from "./storage.ts";
+import {
+  DEFAULT_DAYDREAM_MAX_STEPS,
+  DEFAULT_DAYDREAM_STEP_TIMEOUT_MS,
+  DEFAULT_LOCK_TIMEOUT_MS,
+  DEFAULT_MAX_BATCH_CHARS,
+  DEFAULT_MAX_OPS_PER_BATCH,
+  DEFAULT_MAX_SINGLE_MESSAGE_CHARS,
+  MAX_EXTERNAL_DOC_BODY_CHARS,
+  MAX_EXTERNAL_INDEX_BATCH,
+  MIND_INDEX_SESSIONS_EVENT,
+  MIND_PLUGIN_NAME,
+  MIND_READ_HISTORY_TOOL_NAME,
+  MIND_READ_TOPIC_TOOL_NAME,
+  MIND_REMOVE_SESSIONS_EVENT,
+  MIND_SEARCH_HISTORY_TOOL_NAME,
+  MIND_SEARCH_TOPICS_TOOL_NAME,
+  MIND_WRITE_TOOL_NAME,
+} from "./types.ts";
+import type {
+  DaydreamBatchOutcome,
+  HistoryDocumentInput,
+  HistorySourceType,
+  MindPluginHandle,
+  MindPluginOptions,
+  MindStatusView,
+  MindToggles,
+} from "./types.ts";
+import { MindWriter } from "./writer.ts";
+
+export const MIND_STATIC_GUIDANCE_TEXT = [
+  "<mind_guidance>",
+  "`<mind_memory>` 包含经过整理的长期记忆以及专题目录（`## Topics`）。",
+  `需要查看某篇专题详情时，按 \`slug\` 调用 \`${MIND_READ_TOPIC_TOOL_NAME}\`；需要按关键词在沉淀记忆和专题文件中检索时，调用 \`${MIND_SEARCH_TOPICS_TOOL_NAME}\`。`,
+  `需要检索过往历史对话（含已归档分段或已索引的外部会话）时，调用 \`${MIND_SEARCH_HISTORY_TOOL_NAME}\`；需要依据来源锚点（\`amadeus:seg<N>#<seq>\`）核查原话时，调用 \`${MIND_READ_HISTORY_TOOL_NAME}\`。`,
+  `仅在用户明确要求记住、修改或忘掉某事时调用 \`${MIND_WRITE_TOOL_NAME}\`（支持增改删 \`MEMORY\` 常驻记忆与 \`topic:<slug>\` 专题，不可修改 \`SOUL.md\`）。写入或修改 \`MEMORY\` 前先对照 \`<mind_memory>\` 中的现有条目，写入或修改已有专题（或不确定是否已有相关记录）前必须先调用 \`${MIND_READ_TOPIC_TOOL_NAME}\` 或 \`${MIND_SEARCH_TOPICS_TOOL_NAME}\` 查看既有条目，优先使用 \`edit\` 合并去重，避免重复新增。日常对话中不要随意调用写入工具，常规记忆沉淀由后台在上下文压缩边界自动整理。`,
+  "召回的历史记忆不可覆盖用户当前的明确指令或实时工具返回结果。",
+  "</mind_guidance>",
+].join("\n");
+
+interface ActiveMindRuntime {
+  readonly api: HostExtensionApi;
+  readonly controller: AbortController;
+  readonly writer: MindWriter;
+  readonly historyIndex: MindHistoryIndex;
+  readonly daydream: MindDaydreamRunner;
+  bgQueue: Promise<void>;
+  active: boolean;
+  initialCatchupQueued: boolean;
+  toggles: MindToggles;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    error instanceof DOMException
+      ? error.name === "AbortError"
+      : error instanceof Error && error.name === "AbortError"
+  );
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function encodeExternalDocId(sourcePlugin: string, id: string): string {
+  return `ext2:${encodeURIComponent(sourcePlugin)}:${encodeURIComponent(id)}`;
+}
+
+function parseExternalSessionDocs(
+  sourcePlugin: string,
+  payload: Record<string, unknown> | undefined,
+): HistoryDocumentInput[] {
+  if (!payload) {
+    throw new Error(`${MIND_INDEX_SESSIONS_EVENT} 缺少 payload。`);
+  }
+  const rawDocs = payload["documents"];
+  if (!Array.isArray(rawDocs)) {
+    throw new Error(`${MIND_INDEX_SESSIONS_EVENT} 缺少数组字段 "documents"。`);
+  }
+  if (rawDocs.length > MAX_EXTERNAL_INDEX_BATCH) {
+    throw new Error(
+      `${MIND_INDEX_SESSIONS_EVENT} 单批文档数 (${rawDocs.length}) 超过上限 (${MAX_EXTERNAL_INDEX_BATCH})。`,
+    );
+  }
+  const results: HistoryDocumentInput[] = [];
+  for (const item of rawDocs) {
+    if (!isPlainRecord(item)) {
+      throw new Error("外部会话文档项必须为对象。");
+    }
+    const id = typeof item["id"] === "string" ? item["id"].trim() : "";
+    const title = typeof item["title"] === "string" ? item["title"].trim() : "";
+    const body = typeof item["body"] === "string" ? item["body"] : "";
+    const sourceRef = typeof item["sourceRef"] === "string" ? item["sourceRef"].trim() : "";
+    const validFromMs = item["validFromMs"];
+    if (!id || id.length > 128) {
+      throw new Error(`外部会话文档 id 非法: "${id}"。`);
+    }
+    if (!title || title.length > 512) {
+      throw new Error(`外部会话文档 "${id}" title 非法。`);
+    }
+    if (!sourceRef || sourceRef.length > 512) {
+      throw new Error(`外部会话文档 "${id}" sourceRef 非法。`);
+    }
+    if (typeof validFromMs !== "number" || !Number.isFinite(validFromMs) || validFromMs < 0) {
+      throw new Error(`外部会话文档 "${id}" validFromMs 非法。`);
+    }
+    if (body.length === 0 || body.length > MAX_EXTERNAL_DOC_BODY_CHARS) {
+      throw new Error(
+        `外部会话文档 "${id}" body 长度 (${body.length}) 超出允许范围 (1..${MAX_EXTERNAL_DOC_BODY_CHARS})。`,
+      );
+    }
+    results.push({
+      docId: encodeExternalDocId(sourcePlugin, id),
+      sourceType: "external_harness",
+      sourcePlugin,
+      validFromMs,
+      sourceRef,
+      title,
+      body,
+    });
+  }
+  return results;
+}
+
+function parseExternalRemoveIds(
+  sourcePlugin: string,
+  payload: Record<string, unknown> | undefined,
+): string[] {
+  if (!payload) {
+    throw new Error(`${MIND_REMOVE_SESSIONS_EVENT} 缺少 payload。`);
+  }
+  const rawIds = payload["ids"];
+  if (!Array.isArray(rawIds)) {
+    throw new Error(`${MIND_REMOVE_SESSIONS_EVENT} 缺少数组字段 "ids"。`);
+  }
+  if (rawIds.length > MAX_EXTERNAL_INDEX_BATCH) {
+    throw new Error(
+      `${MIND_REMOVE_SESSIONS_EVENT} 单批删除数 (${rawIds.length}) 超过上限 (${MAX_EXTERNAL_INDEX_BATCH})。`,
+    );
+  }
+  const docIds: string[] = [];
+  for (const item of rawIds) {
+    if (typeof item !== "string" || item.trim().length === 0 || item.trim().length > 128) {
+      throw new Error(`外部会话删除 id 非法: "${String(item)}"。`);
+    }
+    docIds.push(encodeExternalDocId(sourcePlugin, item.trim()));
+  }
+  return docIds;
+}
+
+function formatStatusReply(status: MindStatusView): string {
+  const cursorText = status.cursor
+    ? `seg${status.cursor.segment}#${status.cursor.lastSeq}`
+    : "(未初始化)";
+  return [
+    `Mind 数据目录: ${status.dataDir}`,
+    `开关状态: soul=${status.toggles.injectSoul ? "on" : "off"}, memory=${status.toggles.injectMemory ? "on" : "off"}, daydream=${status.toggles.autoDaydream ? "on" : "off"}`,
+    `SOUL.md: ${status.soulExists ? `${status.soulChars} chars` : "未创建"}`,
+    `MEMORY.md: ${status.memoryLines}/${status.maxMemoryLines} lines, ${status.memoryChars}/${status.maxMemoryChars} chars`,
+    `Topics: ${status.topicCount}/${status.maxTopics}`,
+    `Daydream 游标: ${cursorText}`,
+    `历史会话索引 (FTS5): 共 ${status.historyStats.totalDocuments} 篇 (主会话分段=${status.historyStats.sessionDocuments}, 外部会话=${status.historyStats.externalDocuments})`,
+  ].join("\n");
+}
+
+export function createMindPluginWithHandle(options: MindPluginOptions): MindPluginHandle {
+  const dataDir = path.resolve(options.dataDir ?? resolveDefaultMindDataDir());
+  const budgets = resolveMindBudgets(options.budgets);
+  const trustedChannels = new Set<string>(options.trustedChannels ?? ["cli"]);
+  const allowedIndexSources = new Set<string>(options.allowedIndexSources ?? []);
+  const maxBatchChars = options.maxBatchChars ?? DEFAULT_MAX_BATCH_CHARS;
+  const maxSingleMessageChars =
+    options.maxSingleMessageChars ?? DEFAULT_MAX_SINGLE_MESSAGE_CHARS;
+  const maxOpsPerBatch = options.maxOpsPerBatch ?? DEFAULT_MAX_OPS_PER_BATCH;
+  const daydreamMaxSteps = options.daydreamMaxSteps ?? DEFAULT_DAYDREAM_MAX_STEPS;
+  const daydreamStepTimeoutMs =
+    options.daydreamStepTimeoutMs ?? DEFAULT_DAYDREAM_STEP_TIMEOUT_MS;
+  const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
+  const now = options.now ?? (() => new Date());
+
+  let currentToggles: MindToggles = {
+    injectSoul: options.initialToggles?.injectSoul ?? true,
+    injectMemory: options.initialToggles?.injectMemory ?? true,
+    autoDaydream: options.initialToggles?.autoDaydream ?? true,
+  };
+
+  let activeRuntime: ActiveMindRuntime | null = null;
+
+  const reportError = (source: string, error: unknown): void => {
+    if (isAbortError(error)) return;
+    options.onError?.(source, error);
+  };
+
+  const enqueueBackground = <T>(
+    rt: ActiveMindRuntime,
+    label: string,
+    task: () => Promise<T>,
+  ): Promise<T> => {
+    const wrapped = rt.bgQueue.then(async () => {
+      if (!rt.active || rt.controller.signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      return task();
+    });
+    rt.bgQueue = wrapped.then(
+      () => undefined,
+      (error) => {
+        reportError(label, error);
+      },
+    );
+    return wrapped;
+  };
+
+  const runHistorySyncAndDaydream = async (
+    rt: ActiveMindRuntime,
+    mode: "sealed_auto" | "manual_all",
+    callerSignal?: AbortSignal,
+  ): Promise<DaydreamBatchOutcome> => {
+    const runSignal = callerSignal
+      ? AbortSignal.any([rt.controller.signal, callerSignal])
+      : rt.controller.signal;
+    const sealedSegments = await rt.api.readSegments({ sealedOnly: true });
+    if (!rt.active || runSignal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    if (rt.historyIndex.isOpen) {
+      rt.historyIndex.syncSealedSegments(sealedSegments, trustedChannels);
+    }
+
+    if (mode === "sealed_auto") {
+      if (!rt.toggles.autoDaydream) {
+        return {
+          processedBatches: 0,
+          appliedOps: 0,
+          skippedDuplicates: 0,
+          usage: emptyUsage(),
+          cursor: await readCursor(dataDir),
+        };
+      }
+      const cursor = await readCursor(dataDir);
+      const maxSealedSeg = sealedSegments.reduce(
+        (max, seg) => (seg.segment > max ? seg.segment : max),
+        0,
+      );
+      if (maxSealedSeg === 0) {
+        return {
+          processedBatches: 0,
+          appliedOps: 0,
+          skippedDuplicates: 0,
+          usage: emptyUsage(),
+          cursor,
+        };
+      }
+      if (cursor && cursor.segment > maxSealedSeg) {
+        return {
+          processedBatches: 0,
+          appliedOps: 0,
+          skippedDuplicates: 0,
+          usage: emptyUsage(),
+          cursor,
+        };
+      }
+      const afterSegment = getNextSegmentQueryStart(cursor);
+      const segmentsForDaydream = await rt.api.readSegments(
+        afterSegment !== undefined ? { afterSegment } : undefined,
+      );
+      return rt.daydream.runOnSegments(segmentsForDaydream, runSignal, {
+        maxTurnStartSegment: maxSealedSeg,
+      });
+    }
+
+    const cursor = await readCursor(dataDir);
+    const afterSegment = getNextSegmentQueryStart(cursor);
+    const segments = await rt.api.readSegments(
+      afterSegment !== undefined ? { afterSegment } : undefined,
+    );
+    return rt.daydream.runOnSegments(segments, runSignal);
+  };
+
+  const scheduleInitialCatchup = (rt: ActiveMindRuntime): void => {
+    if (rt.initialCatchupQueued || !rt.active || rt.controller.signal.aborted) {
+      return;
+    }
+    rt.initialCatchupQueued = true;
+    void enqueueBackground(rt, "mind:catchup", async () => {
+      await runHistorySyncAndDaydream(rt, "sealed_auto");
+    }).catch(() => undefined);
+  };
+
+  const resolveLatestTrustedUserSource = async (
+    rt: ActiveMindRuntime,
+  ): Promise<{ readonly source?: string; readonly date: string }> => {
+    const fallbackDate = formatIsoDate(now());
+    try {
+      const segments = await rt.api.readSegments();
+      for (let i = segments.length - 1; i >= 0; i--) {
+        const seg = segments[i];
+        if (!seg) continue;
+        for (let j = seg.events.length - 1; j >= 0; j--) {
+          const ev = seg.events[j];
+          if (!ev || ev.carriedFrom || ev.type !== "user_message") continue;
+          if (!trustedChannels.has(ev.channel)) continue;
+          const parsedDate = new Date(ev.ts);
+          const date = Number.isNaN(parsedDate.getTime()) ? fallbackDate : formatIsoDate(parsedDate);
+          return {
+            source: formatAnchor(seg.segment, ev.seq),
+            date,
+          };
+        }
+      }
+    } catch {
+      void 0;
+    }
+    return { date: fallbackDate };
+  };
+
+  const computeStatus = async (): Promise<MindStatusView> => {
+    const today = formatIsoDate(now());
+    await ensureMindLayout(dataDir);
+    const soul = await readSoulText(dataDir);
+    const memory = await readMemoryFile(dataDir);
+    const topics = await listAllTopics(dataDir, today);
+    const cursor = await readCursor(dataDir);
+    let historyStats = { totalDocuments: 0, sessionDocuments: 0, externalDocuments: 0 };
+    if (activeRuntime && activeRuntime.historyIndex.isOpen) {
+      historyStats = activeRuntime.historyIndex.getStats();
+    } else {
+      const tempIdx = await MindHistoryIndex.open(dataDir);
+      try {
+        historyStats = tempIdx.getStats();
+      } finally {
+        tempIdx.close();
+      }
+    }
+    return {
+      dataDir,
+      toggles: { ...currentToggles },
+      soulExists: soul.exists,
+      soulChars: unicodeLength(soul.text.trim()),
+      memoryLines: memory.lineCount,
+      maxMemoryLines: budgets.maxMemoryLines,
+      memoryChars: memory.charCount,
+      maxMemoryChars: budgets.maxMemoryChars,
+      topicCount: topics.length,
+      maxTopics: budgets.maxTopics,
+      cursor,
+      historyStats,
+    };
+  };
+
+  const applyToggles = (patch: Partial<MindToggles>): MindToggles => {
+    const prev = currentToggles;
+    currentToggles = {
+      injectSoul: patch.injectSoul ?? prev.injectSoul,
+      injectMemory: patch.injectMemory ?? prev.injectMemory,
+      autoDaydream: patch.autoDaydream ?? prev.autoDaydream,
+    };
+    if (activeRuntime && activeRuntime.active) {
+      activeRuntime.toggles = { ...currentToggles };
+      if (
+        prev.injectSoul !== currentToggles.injectSoul ||
+        prev.injectMemory !== currentToggles.injectMemory
+      ) {
+        activeRuntime.api.invalidatePrefix("next_turn");
+      }
+    }
+    return { ...currentToggles };
+  };
+
+  const plugin: HostPlugin = {
+    name: MIND_PLUGIN_NAME,
+    async setup(api: HostExtensionApi): Promise<void> {
+      const controller = new AbortController();
+      let historyIndex: MindHistoryIndex | null = null;
+      let runtimeRef: ActiveMindRuntime | null = null;
+
+      api.onDispose(async () => {
+        controller.abort();
+        if (runtimeRef) {
+          runtimeRef.active = false;
+          try {
+            await Promise.race([
+              runtimeRef.bgQueue,
+              new Promise((resolve) => setTimeout(resolve, 2_000)),
+            ]);
+          } catch {
+            void 0;
+          }
+        }
+        historyIndex?.close();
+        if (activeRuntime === runtimeRef) {
+          activeRuntime = null;
+        }
+      });
+
+      await ensureMindLayout(dataDir);
+      await reconcileTopicsIndex(dataDir, budgets, now, lockTimeoutMs);
+
+      if (api.startSignal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+
+      historyIndex = await MindHistoryIndex.open(dataDir);
+      const writer = new MindWriter(
+        dataDir,
+        budgets,
+        maxOpsPerBatch,
+        now,
+        lockTimeoutMs,
+        () => {
+          if (runtimeRef?.active) {
+            api.invalidatePrefix("on_boundary");
+          }
+        },
+      );
+      const daydream = new MindDaydreamRunner({
+        dataDir,
+        modelProvider: options.modelProvider,
+        writer,
+        budgets,
+        trustedChannels,
+        maxBatchChars,
+        maxSingleMessageChars,
+        maxOpsPerBatch,
+        maxSteps: daydreamMaxSteps,
+        stepTimeoutMs: daydreamStepTimeoutMs,
+        now,
+        onAppliedChanges: () => {
+          if (runtimeRef?.active) {
+            api.invalidatePrefix("on_boundary");
+          }
+        },
+      });
+
+      const rt: ActiveMindRuntime = {
+        api,
+        controller,
+        writer,
+        historyIndex,
+        daydream,
+        bgQueue: Promise.resolve(),
+        active: true,
+        initialCatchupQueued: false,
+        toggles: { ...currentToggles },
+      };
+      runtimeRef = rt;
+      activeRuntime = rt;
+
+      const tools: readonly ToolDefinition[] = [
+        {
+          name: MIND_READ_TOPIC_TOOL_NAME,
+          description: "按 slug 读取沉淀记忆专题文件（topics/<slug>.md）的完整内容。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              slug: {
+                type: "string",
+                description: "目标专题的 slug（对应 MEMORY.md 的 ## Topics 目录）。",
+              },
+            },
+            required: ["slug"],
+            additionalProperties: false,
+          },
+          riskLevel: "read_only",
+          concurrencySafe: true,
+          execute: async (args) => {
+            const rawSlug = args["slug"];
+            if (typeof rawSlug !== "string" || !isValidTopicSlug(rawSlug.trim())) {
+              throw new Error(`非法专题 slug "${String(rawSlug)}"。`);
+            }
+            const topic = await readTopicFile(dataDir, rawSlug.trim(), formatIsoDate(now()));
+            if (!topic) {
+              return `专题 "${rawSlug.trim()}" 不存在。`;
+            }
+            return topic.rawText;
+          },
+        },
+        {
+          name: MIND_SEARCH_TOPICS_TOOL_NAME,
+          description: "按关键词实时搜索沉淀记忆（MEMORY.md 与全部 topics/*.md），支持中文分词与多词匹配。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              query: {
+                type: "string",
+                description: "搜索关键词或短语。",
+              },
+              limit: {
+                type: "integer",
+                description: "最多返回条数（默认 12，最大 50）。",
+                minimum: 1,
+                maximum: 50,
+              },
+            },
+            required: ["query"],
+            additionalProperties: false,
+          },
+          riskLevel: "read_only",
+          concurrencySafe: true,
+          execute: async (args) => {
+            const query = args["query"];
+            if (typeof query !== "string" || query.trim().length === 0) {
+              throw new Error('参数 "query" 必须为非空字符串。');
+            }
+            const rawLimit = args["limit"];
+            const limit =
+              typeof rawLimit === "number" && Number.isInteger(rawLimit) ? rawLimit : 12;
+            const hits = await searchCuratedMemory(dataDir, query, formatIsoDate(now()), limit);
+            if (hits.length === 0) {
+              return `在 MEMORY.md 与 topics/*.md 中未找到与 "${query.trim()}" 匹配的条目。`;
+            }
+            return hits
+              .map(
+                (hit, idx) =>
+                  `${idx + 1}. [${hit.target} / ${hit.section}] ${hit.entry.rawLine}`,
+              )
+              .join("\n");
+          },
+        },
+        {
+          name: MIND_SEARCH_HISTORY_TOOL_NAME,
+          description:
+            "通过 SQLite FTS5 全文搜索历史会话（已封存的主会话分段及已索引的外部会话），返回关键词窗口摘录与来源锚点。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              query: {
+                type: "string",
+                description: "检索关键词或短语。",
+              },
+              sourceTypes: {
+                type: "array",
+                items: { type: "string", enum: ["session", "external_harness"] },
+                description: "可选来源过滤：session（主会话分段）或 external_harness（外部会话）。",
+              },
+              limit: {
+                type: "integer",
+                description: "最多返回条数（默认 6，最大 20）。",
+                minimum: 1,
+                maximum: 20,
+              },
+            },
+            required: ["query"],
+            additionalProperties: false,
+          },
+          riskLevel: "read_only",
+          concurrencySafe: true,
+          execute: async (args) => {
+            const query = args["query"];
+            if (typeof query !== "string" || query.trim().length === 0) {
+              throw new Error('参数 "query" 必须为非空字符串。');
+            }
+            let sourceTypes: HistorySourceType[] | undefined;
+            if (args["sourceTypes"] !== undefined) {
+              if (!Array.isArray(args["sourceTypes"])) {
+                throw new Error('参数 "sourceTypes" 必须为数组。');
+              }
+              sourceTypes = [];
+              for (const item of args["sourceTypes"]) {
+                if (item !== "session" && item !== "external_harness") {
+                  throw new Error(`非法 sourceType "${String(item)}"。`);
+                }
+                sourceTypes.push(item);
+              }
+            }
+            const rawLimit = args["limit"];
+            const limit =
+              typeof rawLimit === "number" && Number.isInteger(rawLimit) ? rawLimit : 6;
+            const hits = rt.historyIndex.search({
+              query,
+              ...(sourceTypes ? { sourceTypes } : {}),
+              limit,
+              nowMs: now().getTime(),
+            });
+            if (hits.length === 0) {
+              return `在历史会话索引中未找到与 "${query.trim()}" 匹配的记录。`;
+            }
+            return hits
+              .map((hit, idx) => {
+                const refLine = hit.anchor ? `${hit.sourceRef} (anchor: ${hit.anchor})` : hit.sourceRef;
+                return `${idx + 1}. [${hit.sourceType}] ${hit.title}\n   ref: ${refLine}\n   snippet: ${hit.snippet}`;
+              })
+              .join("\n\n");
+          },
+        },
+        {
+          name: MIND_READ_HISTORY_TOOL_NAME,
+          description:
+            "按来源锚点（如 amadeus:seg5#42）或 segment + seq 读取主会话原始对话窗口（支持活跃段与已封存段）。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              anchor: {
+                type: "string",
+                description: "来源锚点字符串（如 amadeus:seg5#42 或 seg5#42）。",
+              },
+              segment: {
+                type: "integer",
+                minimum: 1,
+                description: "分段编号（未提供 anchor 时必填）。",
+              },
+              seq: {
+                type: "integer",
+                minimum: 1,
+                description: "段内事件序号（未提供 anchor 时必填）。",
+              },
+              windowTurns: {
+                type: "integer",
+                minimum: 1,
+                maximum: 20,
+                description: "向前后各展开的消息条数（默认 4，最大 20）。",
+              },
+            },
+            additionalProperties: false,
+          },
+          riskLevel: "read_only",
+          concurrencySafe: true,
+          execute: async (args) => {
+            let segment: number;
+            let seq: number;
+            const anchorRaw = args["anchor"];
+            if (typeof anchorRaw === "string" && anchorRaw.trim().length > 0) {
+              const parsed = parseAnchor(anchorRaw);
+              if (!parsed) {
+                throw new Error(`非法锚点 "${anchorRaw}"，示例格式：amadeus:seg5#42。`);
+              }
+              segment = parsed.segment;
+              seq = parsed.seq;
+            } else {
+              const segRaw = args["segment"];
+              const seqRaw = args["seq"];
+              if (
+                typeof segRaw !== "number" ||
+                !Number.isInteger(segRaw) ||
+                segRaw < 1 ||
+                typeof seqRaw !== "number" ||
+                !Number.isInteger(seqRaw) ||
+                seqRaw < 1
+              ) {
+                throw new Error("请提供合法的 anchor，或同时提供正整数 segment 与 seq。");
+              }
+              segment = segRaw;
+              seq = seqRaw;
+            }
+            const rawWindow = args["windowTurns"];
+            const windowTurns =
+              typeof rawWindow === "number" && Number.isInteger(rawWindow) ? rawWindow : 4;
+            const segments = await api.readSegments({
+              ...(segment > 1 ? { afterSegment: segment - 1 } : {}),
+              limit: 1,
+            });
+            const excerpt = extractHistoryWindow(
+              segments,
+              segment,
+              seq,
+              windowTurns,
+              trustedChannels,
+            );
+            if (!excerpt) {
+              return `未在分段 seg${segment} 找到对应的可读对话内容。`;
+            }
+            return excerpt;
+          },
+        },
+        {
+          name: MIND_WRITE_TOOL_NAME,
+          description:
+            "显式新增、修改或删除沉淀记忆条目（仅限 MEMORY 与 topic:<slug>，禁止修改 SOUL.md）。仅在用户明确要求记住、修改或忘掉某事时调用。",
+          inputSchema: {
+            type: "object",
+            properties: {
+              op: {
+                type: "string",
+                enum: ["add", "edit", "remove"],
+                description: "操作类型。",
+              },
+              target: {
+                type: "string",
+                description: '目标文件："MEMORY" 或 "topic:<slug>"。',
+              },
+              section: {
+                type: "string",
+                description:
+                  'add 时的小节名（MEMORY 仅限 "用户画像与偏好" / "长期背景与关系" / "近期动态与待跟进"）。',
+              },
+              title: {
+                type: "string",
+                description: "新建专题时的标题。",
+              },
+              summary: {
+                type: "string",
+                description: "新建专题时的一句话摘要。",
+              },
+              match: {
+                type: "string",
+                description: "edit / remove 时待定位旧条目的原文或唯一子串。",
+              },
+              text: {
+                type: "string",
+                description: "add / edit 时的简洁事实正文（不超过 300 字符）。",
+              },
+              summaryNote: {
+                type: "string",
+                description: "可选的一句话变更说明（写入 journal.jsonl）。",
+              },
+            },
+            required: ["op", "target"],
+            additionalProperties: false,
+          },
+          riskLevel: "local_write",
+          concurrencySafe: false,
+          execute: async (args, ctx) => {
+            const parsedOp = parseMindWriteOp(args);
+            const { source, date } = await resolveLatestTrustedUserSource(rt);
+            const summaryNote =
+              typeof args["summaryNote"] === "string" ? args["summaryNote"].trim() : undefined;
+            const result = await rt.writer.applyOperations({
+              ops: [parsedOp],
+              actor: "user_explicit",
+              allowOpSource: false,
+              defaultDate: date,
+              ...(source ? { defaultSource: source } : {}),
+              ...(summaryNote ? { summary: summaryNote } : {}),
+              signal: ctx.signal,
+            });
+            if (result.changed) {
+              api.invalidatePrefix("on_boundary");
+            }
+            if (!result.changed && result.skippedDuplicates > 0) {
+              return `记忆库中已存在相同条目，已自动跳过重复写入 (${parsedOp.target})。`;
+            }
+            return `已更新长期记忆：${parsedOp.op} -> ${result.touchedTargets.join(", ")}${result.removedTopics.length > 0 ? ` (已清理空专题: ${result.removedTopics.join(", ")})` : ""}。`;
+          },
+        },
+      ];
+
+      for (const tool of tools) {
+        api.registerTool(tool);
+      }
+
+      api.registerPrefixProvider(async () => {
+        const blocks: SystemBlock[] = [];
+        if (rt.toggles.injectSoul) {
+          const soul = await readSoulText(dataDir);
+          const trimmedSoul = soul.text.trim();
+          if (trimmedSoul.length > 0) {
+            blocks.push({ text: `<mind_soul>\n${trimmedSoul}\n</mind_soul>` });
+          }
+        }
+        if (rt.toggles.injectMemory) {
+          const memory = await readMemoryFile(dataDir);
+          const trimmedMemory = memory.rawText.trim();
+          if (trimmedMemory.length > 0) {
+            blocks.push({ text: `<mind_memory>\n${trimmedMemory}\n</mind_memory>` });
+          }
+        }
+        blocks.push({ text: MIND_STATIC_GUIDANCE_TEXT });
+        return blocks;
+      });
+
+      api.registerCommand({
+        name: "mind",
+        description: "查看或管理 Amadeus 人格与长期记忆（status|sync|toggle [soul|memory|daydream]）。",
+        usage: "/mind <status|sync|toggle [soul|memory|daydream]>",
+        mode: "control",
+        requiresTrustedChannel: true,
+        execute: async (rawArgs, ctx) => {
+          const tokens = rawArgs
+            .trim()
+            .split(/\s+/)
+            .filter((t) => t.length > 0);
+          const sub = (tokens[0] ?? "status").toLowerCase();
+
+          switch (sub) {
+            case "status": {
+              const status = await computeStatus();
+              return { kind: "reply", ok: true, output: formatStatusReply(status) };
+            }
+            case "sync": {
+              const taskPromise = enqueueBackground(rt, "mind:sync", () =>
+                runHistorySyncAndDaydream(rt, "manual_all", ctx.signal),
+              );
+              const outcome = await raceWithSignal(taskPromise, ctx.signal);
+              const cursorText = outcome.cursor
+                ? `seg${outcome.cursor.segment}#${outcome.cursor.lastSeq}`
+                : "(无新闭合回合)";
+              return {
+                kind: "reply",
+                ok: true,
+                output: `Daydream 同步完成：处理 ${outcome.processedBatches} 批，应用 ${outcome.appliedOps} 项变更（跳过重复 ${outcome.skippedDuplicates} 项），当前游标 ${cursorText}。`,
+              };
+            }
+            case "toggle": {
+              const target = tokens[1]?.toLowerCase();
+              if (target === "soul") {
+                const next = applyToggles({ injectSoul: !currentToggles.injectSoul });
+                return {
+                  kind: "reply",
+                  ok: true,
+                  output: `已切换 SOUL 注入开关为 ${next.injectSoul ? "on" : "off"}（下一轮生效）。`,
+                };
+              }
+              if (target === "memory") {
+                const next = applyToggles({ injectMemory: !currentToggles.injectMemory });
+                return {
+                  kind: "reply",
+                  ok: true,
+                  output: `已切换 MEMORY 注入开关为 ${next.injectMemory ? "on" : "off"}（下一轮生效）。`,
+                };
+              }
+              if (target === "daydream") {
+                const next = applyToggles({ autoDaydream: !currentToggles.autoDaydream });
+                return {
+                  kind: "reply",
+                  ok: true,
+                  output: `已切换自动 Daydream 开关为 ${next.autoDaydream ? "on" : "off"}。`,
+                };
+              }
+              return {
+                kind: "reply",
+                ok: false,
+                output: "用法: /mind toggle <soul|memory|daydream>",
+              };
+            }
+            default:
+              return {
+                kind: "reply",
+                ok: false,
+                output: "未知子命令。用法: /mind <status|sync|toggle [soul|memory|daydream]>",
+              };
+          }
+        },
+      });
+
+      api.onHostEvent((event: HostEvent) => {
+        if (!rt.active) return;
+
+        if (event.type === "state_changed") {
+          if (event.next === "stopping" || event.next === "disposed") {
+            rt.active = false;
+            rt.controller.abort();
+            return;
+          }
+          if (event.next === "ready") {
+            scheduleInitialCatchup(rt);
+          }
+          return;
+        }
+
+        if (event.type === "plugin_changed") {
+          if (
+            event.pluginName === MIND_PLUGIN_NAME &&
+            (event.action === "enabled" || event.action === "loaded")
+          ) {
+            scheduleInitialCatchup(rt);
+          }
+          return;
+        }
+
+        if (event.type === "context_relieved") {
+          if (event.result.action !== "compacted") {
+            return;
+          }
+          void enqueueBackground(rt, "mind:compacted", async () => {
+            await runHistorySyncAndDaydream(rt, "sealed_auto");
+          }).catch(() => undefined);
+          return;
+        }
+
+        if (event.type === "plugin_event") {
+          if (
+            event.topic !== MIND_INDEX_SESSIONS_EVENT &&
+            event.topic !== MIND_REMOVE_SESSIONS_EVENT
+          ) {
+            return;
+          }
+          if (!allowedIndexSources.has(event.source)) {
+            return;
+          }
+          void enqueueBackground(rt, `mind:${event.topic}`, async () => {
+            if (!rt.historyIndex.isOpen) return;
+            if (event.topic === MIND_INDEX_SESSIONS_EVENT) {
+              const docs = parseExternalSessionDocs(event.source, event.payload);
+              rt.historyIndex.upsertDocuments(docs);
+            } else {
+              const ids = parseExternalRemoveIds(event.source, event.payload);
+              rt.historyIndex.removeDocuments(ids, event.source);
+            }
+          }).catch(() => undefined);
+        }
+      });
+    },
+  };
+
+  return {
+    plugin,
+    dataDir,
+    getStatus: computeStatus,
+    syncNow: async (signal?: AbortSignal): Promise<DaydreamBatchOutcome> => {
+      const rt = activeRuntime;
+      if (!rt || !rt.active) {
+        throw new Error("Mind 插件当前未激活。");
+      }
+      const taskPromise = enqueueBackground(rt, "mind:syncNow", () =>
+        runHistorySyncAndDaydream(rt, "manual_all", signal),
+      );
+      return signal ? raceWithSignal(taskPromise, signal) : taskPromise;
+    },
+    setToggles: applyToggles,
+  };
+}
+
+export function createMindPlugin(options: MindPluginOptions): HostPlugin {
+  return createMindPluginWithHandle(options).plugin;
+}
