@@ -1066,3 +1066,122 @@ describe("Provider + AgentLoop + JsonlSessionStore 全链路闭环", () => {
     expect(fetchCalls).toBe(0);
   });
 });
+
+describe("原生服务端搜索开关（nativeWebSearch）", () => {
+  test("anthropic-messages 开启 nativeWebSearch 时追加标准声明、客户端同名优先且忽略服务端搜索块", async () => {
+    const capturedBodies: Record<string, unknown>[] = [];
+    const mockFetch: FetchLike = (_input, init) => {
+      const rawBody = typeof init?.body === "string" ? init.body : "{}";
+      capturedBodies.push(JSON.parse(rawBody) as Record<string, unknown>);
+      return Promise.resolve(
+        sseResponse([
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":50,"output_tokens":0}}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{}}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"query\\":\\"deepseek\\"}"}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"搜索完成"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}\n\n',
+        ]),
+      );
+    };
+
+    const provider = createModelProvider({
+      protocol: "anthropic-messages",
+      baseUrl: "http://127.0.0.1:3425",
+      apiKey: "magpie",
+      modelId: "qoder-cn/dfmodel",
+      nativeWebSearch: true,
+      fetch: mockFetch,
+    });
+
+    const acc = new StreamAccumulator();
+    for await (const chunk of provider.stream({
+      system: [{ text: "sys" }],
+      tools: [
+        {
+          name: "ping",
+          description: "Ping",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+      messages: [{ role: "user", content: "search" }],
+      signal: new AbortController().signal,
+    })) {
+      acc.push(chunk);
+    }
+
+    const finalized = acc.finalize();
+    expect(finalized.assistantText).toBe("搜索完成");
+    expect(finalized.toolCalls).toHaveLength(0);
+    expect(finalized.stopReason).toBe("stop");
+    expect(capturedBodies[0]?.["tools"]).toEqual([
+      { name: "ping", description: "Ping", input_schema: { type: "object", properties: {} } },
+      { type: "web_search_20250305", name: "web_search" },
+    ]);
+
+    for await (const _chunk of provider.stream({
+      system: [],
+      tools: [
+        {
+          name: "web_search",
+          description: "Custom client web search",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+      messages: [{ role: "user", content: "search" }],
+      signal: new AbortController().signal,
+    })) {
+      void _chunk;
+    }
+
+    expect(capturedBodies[1]?.["tools"]).toEqual([
+      {
+        name: "web_search",
+        description: "Custom client web search",
+        input_schema: { type: "object", properties: {} },
+      },
+    ]);
+  });
+
+  test("openai-responses 开启 nativeWebSearch 时追加标准声明且不将 web_search_call 误判为 tool_use", async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    const mockFetch: FetchLike = (_input, init) => {
+      const rawBody = typeof init?.body === "string" ? init.body : "{}";
+      capturedBody = JSON.parse(rawBody) as Record<string, unknown>;
+      return Promise.resolve(
+        sseResponse([
+          'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}\n\n',
+          'data: {"type":"response.web_search_call.completed","output_index":0,"item_id":"ws_1"}\n\n',
+          'data: {"type":"response.output_text.delta","delta":"已联网获取结果"}\n\n',
+          'data: {"type":"response.completed","response":{"output":[{"type":"web_search_call","id":"ws_1"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已联网获取结果"}]}],"usage":{"input_tokens":300,"input_tokens_details":{"cached_tokens":100},"output_tokens":20}}}\n\n',
+        ]),
+      );
+    };
+
+    const provider = createModelProvider({
+      protocol: "openai-responses",
+      baseUrl: "http://127.0.0.1:3425/v1",
+      apiKey: "magpie",
+      modelId: "qoder-cn/dfmodel",
+      nativeWebSearch: true,
+      fetch: mockFetch,
+    });
+
+    const acc = new StreamAccumulator();
+    for await (const chunk of provider.stream({
+      system: [{ text: "sys" }],
+      tools: [],
+      messages: [{ role: "user", content: "search" }],
+      signal: new AbortController().signal,
+    })) {
+      acc.push(chunk);
+    }
+
+    const finalized = acc.finalize();
+    expect(finalized.assistantText).toBe("已联网获取结果");
+    expect(finalized.toolCalls).toHaveLength(0);
+    expect(finalized.stopReason).toBe("stop");
+    expect(capturedBody?.["tools"]).toEqual([{ type: "web_search" }]);
+  });
+});

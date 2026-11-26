@@ -101,13 +101,24 @@ function encodeInputItems(messages: readonly LlmMessage[]): readonly Record<stri
   return items;
 }
 
-function encodeTools(tools: readonly ToolSchema[]) {
-  return tools.map((tool) => ({
+const OPENAI_RESPONSES_NATIVE_WEB_SEARCH_TOOL: Readonly<Record<string, unknown>> = {
+  type: "web_search",
+};
+
+function encodeTools(
+  tools: readonly ToolSchema[],
+  nativeWebSearch: boolean,
+): readonly Record<string, unknown>[] {
+  const encoded: Record<string, unknown>[] = tools.map((tool) => ({
     type: "function" as const,
     name: tool.name,
     description: tool.description,
     parameters: tool.inputSchema,
   }));
+  if (nativeWebSearch) {
+    encoded.push({ ...OPENAI_RESPONSES_NATIVE_WEB_SEARCH_TOOL });
+  }
+  return encoded;
 }
 
 function normalizeResponsesUsage(usage: Record<string, unknown>): LlmUsage | null {
@@ -151,12 +162,13 @@ export function createOpenAiResponsesProvider(
 ): ModelProvider {
   const fetchFn = config.fetch ?? fetch;
   const endpoint = resolveProviderEndpoint(config.baseUrl, "openai-responses");
+  const nativeWebSearch = config.nativeWebSearch === true;
 
   return {
     modelId: config.modelId,
     async *stream(params: ModelStreamParams): AsyncIterable<LlmStreamChunk> {
       const instructions = encodeInstructions(params.system);
-      const tools = encodeTools(params.tools);
+      const tools = encodeTools(params.tools, nativeWebSearch);
       const body: Record<string, unknown> = {
         model: config.modelId,
         store: false,

@@ -1,5 +1,5 @@
 ---
-date: 2026-11-22
+date: 2026-11-26
 code:
   - src/providers/types.ts
   - src/providers/sse.ts
@@ -36,9 +36,10 @@ Amadeus 的单一主力模型接入层：在运行态坚持绑定单一主力模
 ### 核心设计约束与不变量
 
 1. **出站请求编码归一化**
-   - **`anthropic-messages`**：将 `system: readonly SystemBlock[]` 逐块映射为带可选 `cache_control: { type: "ephemeral" }` 的数组；将 `LlmMessage` 序列中连续的 `role: "tool"` 消息合并进单条 `role: "user"` 消息的 `tool_result` 内容块列表，满足 Anthropic 严格的用户/助手角色交替约束；`user` 消息与 `tool_result` 的可选 `images`（`image/png`、`image/jpeg`、`image/webp`、`image/gif`）原生编码为 `type: "image"` Base64 内容块。
+   - **`anthropic-messages`**：将 `system: readonly SystemBlock[]` 逐块映射为带可选 `cache_control: { type: "ephemeral" }` 的数组；将 `LlmMessage` 序列中连续的 `role: "tool"` 消息合并进单条 `role: "user"` 消息的 `tool_result` 内容块列表，满足 Anthropic 严格的用户/助手角色交替约束；`user` 消息与 `tool_result` 的可选 `images`（`image/png`、`image/jpeg`、`image/webp`、`image/gif`）原生编码为 `type: "image"` Base64 内容块；支持可选 `nativeWebSearch` 开关（默认 `false`），开启后在 `tools` 尾部以固定字节形态追加 `{ type: "web_search_20250305", name: "web_search" }`（若客户端工具表已声明同名 `web_search`，以客户端定义为准且不重复注入，避免重名冲突）。
    - **`openai-completions`**：将 `system` 块按 `\n\n` 拼接为首条 `role: "system"` 消息；将 `assistant.toolCalls` 与 `role: "tool"` 映射为标准 `tool_calls` / `tool_call_id` 结构；默认发送 `stream_options: { include_usage: true }`，并允许配置项关闭以兼容老旧中转站；提供可选 `sendReasoningContent` 开关（默认 `false`），开启后为每条历史 `assistant` 消息回传 `reasoning_content`（缺失时补空串 `""`）以兼容 DeepSeek 思考模式多轮工具调用；`user` 消息的可选 `images` 编码为 `image_url` Data URI 块，连续 `role: "tool"` 段内携带的图片在该段全部 `tool` 消息结束后集中追加为单条 `role: "user"` 图片消息，确保不劈开连续工具返回段。
-   - **`openai-responses`**：将 `system` 块按 `\n\n` 拼接为顶层 `instructions`；将对话与工具调用映射为扁平 `input` 项数组（`message`、`function_call`、`function_call_output`）；将 `ToolSchema` 映射为扁平 `type: "function"` 定义，并支持可选 `promptCacheKey` 透传；`user` 消息与 `function_call_output` 的可选 `images` 原生编码为 `input_image` Data URI 块。
+   - **`openai-responses`**：将 `system` 块按 `\n\n` 拼接为顶层 `instructions`；将对话与工具调用映射为扁平 `input` 项数组（`message`、`function_call`、`function_call_output`）；将 `ToolSchema` 映射为扁平 `type: "function"` 定义，并支持可选 `promptCacheKey` 透传；`user` 消息与 `function_call_output` 的可选 `images` 原生编码为 `input_image` Data URI 块；支持可选 `nativeWebSearch` 开关（默认 `false`），开启后在 `tools` 尾部以固定字节形态追加 `{ type: "web_search" }`。
+   - **原生服务端搜索的流式隔离与边界**：`nativeWebSearch` 仅在具备行业标准声明形态的 `anthropic-messages` 与 `openai-responses` 协议上开放（同时兼容 Claude、OpenAI、DeepSeek 官方接口及 Magpie 等兼容网关），默认关闭以兼容不支持该声明的中转站与本地推理服务，并在开启时保持声明字节稳定以保护 KV-Cache 前缀命中。入站流式解析严格区分客户端函数调用与服务端搜索块：`anthropic-messages` 仅对 `type: "tool_use"` 发射 `tool_call_delta`，静默忽略 `server_tool_use`、`web_search_tool_result` 等服务端块及其参数增量；`openai-responses` 仅对 `type: "function_call"` 发射 `tool_call_delta` 与置位 `tool_use` 终止原因，静默忽略 `web_search_call` 及 `response.web_search_call.*` 状态事件。服务端检索正文由上游直接并入推理上下文，不经本地 URL 策略或客户端 `<untrusted_content>` 包裹，需由系统提示词维持不可信网页视角，高风险本机写操作继续由宿主权限门兜底。
    - 请求头与鉴权由配置注入（`baseUrl`、`apiKey`、`modelId`、可选自定义 `headers` 与可注入 `fetch` 供离线测试），绝不硬编码厂商域名或读取隐藏全局环境变量；`apiKey` 支持静态字符串或按需解析的同步/异步回调（接收 `AbortSignal`），便于外层 OAuth 认证模块在每次请求及重试前注入最新有效令牌，而不将登录态管理耦合进内核；构造适配器时校验 `baseUrl` 为不含账密、query 与 fragment 的 HTTP(S) 地址，并防重拼接版本段与端点后缀（如 Anthropic 遇到已含 `/v1` 时仅补 `/messages`）。
 
 2. **共享 SSE 帧解析与终止原因映射**
@@ -76,3 +77,4 @@ Amadeus 的单一主力模型接入层：在运行态坚持绑定单一主力模
 - **直接透传各厂商原始 `usage` 字段由上层区分处理**：Anthropic `input_tokens` 不含缓存而 OpenAI `prompt_tokens` 包含缓存，且流式阶段易发生累计值重复相加，口径分散会导致 Token 预算熔断与压缩水位全面失真。
 - **流式已推送部分内容后在适配层静默重试**：已在 UI 和归并器中写入半截文本时重发请求，会拼接出两段重复开头并破坏工具参数归并。
 - **流异常关闭且缺少终止字段时默认补发 `"stop"`**：会掩盖中转站或代理静默断流，导致半截残缺回答被当作完整回合写入 `session.jsonl`。
+- **在 `openai-completions` 中写死厂商私有服务端搜索字段（如 `deepseek_web_search`）或默认全局开启服务端搜索**：各家 Chat Completions 扩展互不兼容，且不支持服务端搜索的中转站与本地模型会直接 HTTP 400 报错；统一收口为 `anthropic-messages` 与 `openai-responses` 两个标准协议上的显式可选开关 `nativeWebSearch`（默认 `false`）。

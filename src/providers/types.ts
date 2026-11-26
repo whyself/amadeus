@@ -37,6 +37,7 @@ export interface BaseProviderConfig {
 export interface AnthropicProviderConfig extends BaseProviderConfig {
   readonly protocol: "anthropic-messages";
   readonly anthropicVersion?: string;
+  readonly nativeWebSearch?: boolean;
 }
 
 export interface OpenAiCompletionsProviderConfig extends BaseProviderConfig {
@@ -48,6 +49,7 @@ export interface OpenAiCompletionsProviderConfig extends BaseProviderConfig {
 export interface OpenAiResponsesProviderConfig extends BaseProviderConfig {
   readonly protocol: "openai-responses";
   readonly promptCacheKey?: string;
+  readonly nativeWebSearch?: boolean;
 }
 
 export type ModelProviderConfig =

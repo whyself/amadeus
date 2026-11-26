@@ -84,12 +84,24 @@ function encodeSystemBlocks(blocks: readonly SystemBlock[]): readonly AnthropicT
     }));
 }
 
-function encodeTools(tools: readonly ToolSchema[]) {
-  return tools.map((tool) => ({
+const ANTHROPIC_NATIVE_WEB_SEARCH_TOOL: Readonly<Record<string, unknown>> = {
+  type: "web_search_20250305",
+  name: "web_search",
+};
+
+function encodeTools(
+  tools: readonly ToolSchema[],
+  nativeWebSearch: boolean,
+): readonly Record<string, unknown>[] {
+  const encoded: Record<string, unknown>[] = tools.map((tool) => ({
     name: tool.name,
     description: tool.description,
     input_schema: tool.inputSchema,
   }));
+  if (nativeWebSearch && !tools.some((tool) => tool.name === "web_search")) {
+    encoded.push({ ...ANTHROPIC_NATIVE_WEB_SEARCH_TOOL });
+  }
+  return encoded;
 }
 
 function encodeAnthropicImage(image: ImageInput): AnthropicImageBlock {
@@ -226,12 +238,13 @@ export function createAnthropicProvider(config: AnthropicProviderConfig): ModelP
   const endpoint = resolveProviderEndpoint(config.baseUrl, "anthropic-messages");
   const anthropicVersion = config.anthropicVersion ?? "2023-06-01";
   const maxTokens = config.maxOutputTokens ?? 4_096;
+  const nativeWebSearch = config.nativeWebSearch === true;
 
   return {
     modelId: config.modelId,
     async *stream(params: ModelStreamParams): AsyncIterable<LlmStreamChunk> {
       const systemBlocks = encodeSystemBlocks(params.system);
-      const tools = encodeTools(params.tools);
+      const tools = encodeTools(params.tools, nativeWebSearch);
       const body: Record<string, unknown> = {
         model: config.modelId,
         max_tokens: maxTokens,
