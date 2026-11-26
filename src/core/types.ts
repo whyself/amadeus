@@ -119,10 +119,10 @@ export interface ModelProvider {
 }
 
 export interface LoopGuardConfig {
-  readonly maxIterations: number;
+  readonly maxIterations?: number;
   readonly maxTotalTokens: number;
   readonly maxConsecutiveDuplicates: number;
-  readonly turnTimeoutMs: number;
+  readonly turnTimeoutMs?: number;
 }
 
 export type LoopAbortReason =

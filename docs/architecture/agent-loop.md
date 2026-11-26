@@ -1,5 +1,5 @@
 ---
-date: 2026-11-22
+date: 2026-11-26
 code:
   - src/core/types.ts
   - src/core/stream-accumulator.ts
@@ -39,8 +39,8 @@ Amadeus 的核心推理执行引擎：一个依赖反转、零编排框架依赖
    - 缺少工具名、参数 JSON 非法、权限拒绝、超时或执行抛错统一封装为 `isError: true` 的合法 `ToolResultRecord` 返还模型自愈，确保每条 `tool_use` 必然有配对的 `tool_result`。
 
 4. **四重确定性熔断、分层重试与全链路取消**
-   - 循环受 `LoopGuardConfig` 硬性约束：最大工具推理轮次（`maxIterations`）、累计 Token 预算（`maxTotalTokens`）、连续相同 `toolName + args` 签名重复阈值（`maxConsecutiveDuplicates`）、单轮 LLM 请求超时（`turnTimeoutMs`）。
-   - 标准 Web API `AbortSignal` 从入口贯穿至底层 `fetch` 流与每个工具执行函数，经由 `AbortSignal.any([signal, AbortSignal.timeout(turnTimeoutMs)])` 统一处理用户取消（`user_abort`）与单轮超时（`turn_timeout`）：
+   - 循环受 `LoopGuardConfig` 约束：累计 Token 预算（`maxTotalTokens`）、连续相同 `toolName + args` 签名重复阈值（`maxConsecutiveDuplicates`），以及可选的最大工具推理轮次（`maxIterations`）与单轮 LLM 请求超时（`turnTimeoutMs`）；省略 `maxIterations` 或 `turnTimeoutMs` 时不施加对应轮次或超时上限，仍全程受用户取消、Token 预算与重复调用熔断守护。
+   - 标准 Web API `AbortSignal` 从入口贯穿至底层 `fetch` 流与每个工具执行函数，配置 `turnTimeoutMs` 时经由 `AbortSignal.any([signal, AbortSignal.timeout(turnTimeoutMs)])` 统一处理用户取消（`user_abort`）与单轮超时（`turn_timeout`），省略时直接使用入口 `signal`：
      - 流式生成阶段取消直接丢弃未完成半截流且不调用 `appendTurn`；
      - 工具执行阶段取消时，等待当前已启动批次返回并保留完整真实结果，跳过后续未启动批次（不执行、不伪造 `tool_exec_start`）但补齐配对的 `isError: true` 中断占位结果，经 `appendTurn` 完整落盘后再发射 `loop_aborted (user_abort)` 退出，确保已发生的副作用与上文零丢失。
    - **分层重试边界**：

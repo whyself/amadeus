@@ -627,4 +627,47 @@ describe("runAgentLoop", () => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("省略 maxIterations 与 turnTimeoutMs 时不限制轮次与单轮耗时并正常收敛", async () => {
+    const turns = Array.from({ length: 20 }, (_, i): readonly LlmStreamChunk[] => [
+      {
+        type: "tool_call_delta",
+        index: 0,
+        id: `call_${i}`,
+        name: "step",
+        argumentsDelta: JSON.stringify({ step: i }),
+      },
+      { type: "usage", usage: { uncachedInputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 } },
+      { type: "finish", stopReason: "tool_use" },
+    ]);
+    turns.push([
+      { type: "text_delta", text: "all 20 steps done" },
+      { type: "usage", usage: { uncachedInputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5 } },
+      { type: "finish", stopReason: "stop" },
+    ]);
+
+    const events: AgentLoopEvent[] = [];
+    const provider = createScriptedProvider(turns);
+    await runAgentLoop({
+      provider,
+      getContext: () => Promise.resolve({ system: [], tools: [], messages: [] }),
+      executeTool: (call) => Promise.resolve({ output: `ok:${call.id}`, isError: false }),
+      onEvent: (event) => {
+        events.push(event);
+      },
+      appendTurn: () => Promise.resolve(),
+      guard: {
+        maxTotalTokens: 100_000,
+        maxConsecutiveDuplicates: 3,
+      },
+      signal: new AbortController().signal,
+    });
+
+    expect(events.at(-1)).toEqual({
+      type: "turn_end",
+      totalIterations: 21,
+      stopReason: "stop",
+      truncated: false,
+    });
+  });
 });

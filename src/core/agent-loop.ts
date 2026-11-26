@@ -70,7 +70,10 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
   let lastSignature = "";
   let duplicateCount = 0;
 
-  while (iteration < deps.guard.maxIterations) {
+  const maxIterations = deps.guard.maxIterations;
+  const turnTimeoutMs = deps.guard.turnTimeoutMs;
+
+  while (maxIterations === undefined || iteration < maxIterations) {
     if (deps.signal.aborted) {
       await deps.onEvent({ type: "loop_aborted", reason: "user_abort" });
       return;
@@ -84,8 +87,11 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
       await deps.onEvent({ type: "loop_aborted", reason: "user_abort" });
       return;
     }
-    const timeoutSignal = AbortSignal.timeout(deps.guard.turnTimeoutMs);
-    const turnSignal = AbortSignal.any([deps.signal, timeoutSignal]);
+    const timeoutSignal =
+      turnTimeoutMs !== undefined ? AbortSignal.timeout(turnTimeoutMs) : null;
+    const turnSignal = timeoutSignal
+      ? AbortSignal.any([deps.signal, timeoutSignal])
+      : deps.signal;
     const accumulator = new StreamAccumulator();
 
     try {
@@ -107,11 +113,11 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
         await deps.onEvent({ type: "loop_aborted", reason: "user_abort" });
         return;
       }
-      if (timeoutSignal.aborted) {
+      if (timeoutSignal?.aborted) {
         await deps.onEvent({
           type: "loop_aborted",
           reason: "turn_timeout",
-          message: `LLM turn timed out after ${deps.guard.turnTimeoutMs}ms.`,
+          message: `LLM turn timed out after ${turnTimeoutMs}ms.`,
         });
         return;
       }
@@ -132,11 +138,11 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
       await deps.onEvent({ type: "loop_aborted", reason: "user_abort" });
       return;
     }
-    if (timeoutSignal.aborted) {
+    if (timeoutSignal?.aborted) {
       await deps.onEvent({
         type: "loop_aborted",
         reason: "turn_timeout",
-        message: `LLM turn timed out after ${deps.guard.turnTimeoutMs}ms.`,
+        message: `LLM turn timed out after ${turnTimeoutMs}ms.`,
       });
       return;
     }
