@@ -41,7 +41,7 @@ const LOOKAROUND_RE = /\(\?(?:=|!|<=|<!)/;
 export const DEFAULT_BROWSER_MAX_REGEX_LENGTH = 128;
 const MAX_REGEX_QUANTIFIERS = 4;
 
-type HostAddressClass = "public" | "loopback" | "metadata" | "private";
+export type HostAddressClass = "public" | "loopback" | "metadata" | "private";
 
 function normalizeHostname(rawHost: string): string {
   const trimmed = rawHost.trim().toLowerCase().replace(/\.+$/, "");
@@ -98,7 +98,7 @@ function parseIpv4MappedIpv6Octets(host: string): readonly [number, number, numb
   return null;
 }
 
-function classifyHostAddress(host: string): HostAddressClass {
+export function classifyHostAddress(host: string): HostAddressClass {
   const normalized = normalizeHostname(host);
   if (
     normalized === "localhost" ||

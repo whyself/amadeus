@@ -1,4 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readdir, rm } from "node:fs/promises";
+import path from "node:path";
 import { DEFAULT_MAX_IMAGE_BYTES, validateImageBytes } from "../../runtime/image-validation.ts";
+import type { PathPolicyConfig } from "../../runtime/types.ts";
 import {
   DEFAULT_AUTH_WAIT_TIMEOUT_MS,
   DEFAULT_BROWSER_ACTION_TIMEOUT_MS,
@@ -16,8 +21,19 @@ import {
 } from "./dom-extract.ts";
 import type { BoundedDomExtractParams, BoundedDomExtractRawResult } from "./dom-extract.ts";
 import {
+  assertDownloadExtensionAllowed,
+  DEFAULT_BROWSER_DOWNLOAD_MAX_BYTES,
+  DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS,
+  downloadUrlWithCookies,
+  finalizeStagedFileToDownloadDir,
+  resolveDefaultDownloadDir,
+  sanitizeDownloadFilename,
+  validateUploadPaths,
+} from "./file-transfer.ts";
+import {
   detectAuthSuspectedExpired,
   evaluateBrowserUrlPolicy,
+  extractUrlOrigin,
   validateSafeRegexPattern,
 } from "./policy.ts";
 import { DEFAULT_TAB_GROUP_COLOR, DEFAULT_TAB_GROUP_TITLE } from "./tab-group-bridge.ts";
@@ -25,6 +41,9 @@ import type {
   BrowserBackend,
   BrowserClickParams,
   BrowserClickResult,
+  BrowserDownloadConfig,
+  BrowserDownloadParams,
+  BrowserDownloadResult,
   BrowserExtractMode,
   BrowserFillParams,
   BrowserFillResult,
@@ -42,6 +61,9 @@ import type {
   BrowserSnapshotResult,
   BrowserStatusView,
   BrowserTabSummary,
+  BrowserUploadConfig,
+  BrowserUploadParams,
+  BrowserUploadResult,
   CdpSessionLike,
   DomExtractFilter,
   EmbeddedBrowserHostAdapter,
@@ -394,6 +416,10 @@ export class EmbeddedCdpBackend implements BrowserBackend {
   private readonly maxImageBytes: number;
   private readonly maxSnapshotChars: number;
   private readonly policy: BrowserPolicyConfig;
+  private readonly downloadConfig: BrowserDownloadConfig | undefined;
+  private readonly downloadDir: string;
+  private readonly uploadConfig: BrowserUploadConfig | undefined;
+  private readonly pathPolicy: PathPolicyConfig | undefined;
 
   private running = false;
   private panelVisible = false;
@@ -410,6 +436,10 @@ export class EmbeddedCdpBackend implements BrowserBackend {
     this.maxImageBytes = config.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
     this.maxSnapshotChars = config.maxSnapshotChars ?? DEFAULT_BROWSER_MAX_SNAPSHOT_CHARS;
     this.policy = config.policy ?? {};
+    this.downloadConfig = config.download;
+    this.downloadDir = resolveDefaultDownloadDir(config.download);
+    this.uploadConfig = config.upload;
+    this.pathPolicy = config.pathPolicy;
   }
 
   private runSerialized<T>(work: () => Promise<T>): Promise<T> {
@@ -1577,6 +1607,548 @@ export class EmbeddedCdpBackend implements BrowserBackend {
         url: entry.adapter.getUrl(),
         title: entry.adapter.getTitle(),
         summary: actions.join(", "),
+      };
+    });
+  }
+
+  private async collectTabFrameIds(cdp: CdpSessionLike, signal?: AbortSignal): Promise<ReadonlySet<string> | null> {
+    try {
+      const raw = await withTimeout(
+        cdp.send("Page.getFrameTree"),
+        Math.min(this.actionTimeoutMs, 2_000),
+        "Page.getFrameTree",
+        signal,
+      );
+      const ids = new Set<string>();
+      const walk = (node: unknown): void => {
+        const frame = readProp(node, "frame");
+        const id = readString(frame, "id");
+        if (id) ids.add(id);
+        const children = readProp(node, "childFrames");
+        if (Array.isArray(children)) {
+          for (const child of children) walk(child);
+        }
+      };
+      walk(readProp(raw, "frameTree"));
+      return ids.size > 0 ? ids : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async enableCdpDownloadStaging(
+    cdp: CdpSessionLike,
+    stagingDir: string,
+  ): Promise<"Browser" | "Page" | null> {
+    await mkdir(stagingDir, { recursive: true });
+    try {
+      await withTimeout(
+        cdp.send("Browser.setDownloadBehavior", {
+          behavior: "allowAndName",
+          downloadPath: stagingDir,
+          eventsEnabled: true,
+        }),
+        this.actionTimeoutMs,
+        "Browser.setDownloadBehavior",
+      );
+      return "Browser";
+    } catch {
+      try {
+        await withTimeout(
+          cdp.send("Page.setDownloadBehavior", {
+            behavior: "allow",
+            downloadPath: stagingDir,
+          }),
+          this.actionTimeoutMs,
+          "Page.setDownloadBehavior",
+        );
+        return "Page";
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  private async runCdpClickAndCaptureDownload(params: {
+    readonly entry: ManagedEmbeddedTab;
+    readonly cdp: CdpSessionLike;
+    readonly target: EmbeddedAxRefTarget;
+    readonly explicitFilename?: string;
+    readonly timeoutMs: number;
+    readonly requireDownload: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<BrowserDownloadResult | undefined> {
+    const tabFrameIds = await this.collectTabFrameIds(params.cdp, params.signal);
+    const stagingDir = path.join(this.downloadDir, `.stage-${randomUUID()}`);
+    const domain = await this.enableCdpDownloadStaging(params.cdp, stagingDir);
+    if (!domain) {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      if (params.requireDownload) {
+        throw new Error(
+          'Embedded CDP host does not support Browser/Page.setDownloadBehavior for ref-triggered downloads. Extract the file link and call browser_download with "url" instead.',
+        );
+      }
+      return undefined;
+    }
+
+    const maxFileBytes =
+      this.downloadConfig?.maxFileBytes ?? DEFAULT_BROWSER_DOWNLOAD_MAX_BYTES;
+    let activeGuid: string | null = null;
+    let begunUrl = "";
+    let begunFilename = "";
+    let settled = false;
+
+    let resolveDone!: () => void;
+    let rejectDone!: (error: Error) => void;
+    const donePromise = new Promise<void>((resolve, reject) => {
+      resolveDone = resolve;
+      rejectDone = reject;
+    });
+
+    const settle = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+
+    const onWillBegin = (payload: unknown): void => {
+      if (activeGuid !== null) return;
+      const frameId = readString(payload, "frameId");
+      if (tabFrameIds && frameId && !tabFrameIds.has(frameId)) {
+        return;
+      }
+      const guid = readString(payload, "guid");
+      if (!guid) return;
+      activeGuid = guid;
+      begunUrl = readString(payload, "url") ?? "";
+      begunFilename = readString(payload, "suggestedFilename") ?? "";
+
+      if (begunUrl.startsWith("http://") || begunUrl.startsWith("https://")) {
+        const decision = evaluateBrowserUrlPolicy(begunUrl, this.policy);
+        if (decision.decision === "deny") {
+          void params.cdp.send("Browser.cancelDownload", { guid }).catch(() => undefined);
+          settle(() =>
+            rejectDone(new Error(`Download URL blocked by browser policy: ${decision.reason}`)),
+          );
+          return;
+        }
+        if (decision.decision === "ask") {
+          const pageOrigin = extractUrlOrigin(params.entry.adapter.getUrl());
+          const dlOrigin = extractUrlOrigin(begunUrl);
+          if (!pageOrigin || pageOrigin !== dlOrigin) {
+            void params.cdp.send("Browser.cancelDownload", { guid }).catch(() => undefined);
+            settle(() =>
+              rejectDone(
+                new Error(
+                  `Download URL "${begunUrl}" blocked because cross-origin download to an unapproved private address is disallowed (${decision.reason}).`,
+                ),
+              ),
+            );
+            return;
+          }
+        }
+      } else if (
+        begunUrl.length > 0 &&
+        !begunUrl.startsWith("blob:") &&
+        !begunUrl.startsWith("data:")
+      ) {
+        void params.cdp.send("Browser.cancelDownload", { guid }).catch(() => undefined);
+        settle(() =>
+          rejectDone(new Error(`Blocked download from unsupported URL scheme: "${begunUrl}".`)),
+        );
+        return;
+      }
+
+      const previewName = sanitizeDownloadFilename(
+        params.explicitFilename || begunFilename,
+        undefined,
+        begunUrl,
+      );
+      try {
+        assertDownloadExtensionAllowed(previewName, this.downloadConfig?.blockedExtensions);
+      } catch (error) {
+        void params.cdp.send("Browser.cancelDownload", { guid }).catch(() => undefined);
+        settle(() => rejectDone(error instanceof Error ? error : new Error(String(error))));
+      }
+    };
+
+    const onProgress = (payload: unknown): void => {
+      const guid = readString(payload, "guid");
+      if (!guid || guid !== activeGuid) return;
+      const totalBytes = readNumber(payload, "totalBytes") ?? 0;
+      const receivedBytes = readNumber(payload, "receivedBytes") ?? 0;
+      if (totalBytes > maxFileBytes || receivedBytes > maxFileBytes) {
+        void params.cdp.send("Browser.cancelDownload", { guid }).catch(() => undefined);
+        settle(() =>
+          rejectDone(
+            new Error(`Downloaded file exceeds maximum allowed size (${maxFileBytes} bytes).`),
+          ),
+        );
+        return;
+      }
+      const state = readString(payload, "state");
+      if (state === "completed") {
+        settle(() => resolveDone());
+      } else if (state === "canceled") {
+        settle(() => rejectDone(new Error("Embedded browser download was canceled.")));
+      }
+    };
+
+    params.cdp.on?.("Browser.downloadWillBegin", onWillBegin);
+    params.cdp.on?.("Page.downloadWillBegin", onWillBegin);
+    params.cdp.on?.("Browser.downloadProgress", onProgress);
+    params.cdp.on?.("Page.downloadProgress", onProgress);
+
+    let objectId: string | null = null;
+    let waitingForDownload = false;
+    try {
+      objectId = await this.resolveNodeObjectId(params.cdp, params.target, params.signal);
+      const { x, y } = await this.getElementCenter(
+        params.cdp,
+        params.target,
+        objectId,
+        params.signal,
+      );
+      throwIfAborted(params.signal);
+      await withTimeout(
+        params.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
+        this.actionTimeoutMs,
+        "mouseMoved",
+        params.signal,
+      );
+      await withTimeout(
+        params.cdp.send("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x,
+          y,
+          button: "left",
+          clickCount: 1,
+        }),
+        this.actionTimeoutMs,
+        "mousePressed",
+        params.signal,
+      );
+      await withTimeout(
+        params.cdp.send("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x,
+          y,
+          button: "left",
+          clickCount: 1,
+        }),
+        this.actionTimeoutMs,
+        "mouseReleased",
+        params.signal,
+      );
+
+      if (!params.requireDownload) {
+        if (!activeGuid) {
+          await waitWithAbort(200, params.signal).catch(() => undefined);
+        }
+        if (!activeGuid) {
+          return undefined;
+        }
+      }
+
+      waitingForDownload = true;
+      await withTimeout(donePromise, params.timeoutMs, "embedded download", params.signal);
+
+      if (!activeGuid) {
+        throw new Error(
+          `Clicking ref "${params.target.ref}" (${params.target.label}) did not trigger a download.`,
+        );
+      }
+
+      let stagedPath = path.join(stagingDir, activeGuid);
+      if (!existsSync(stagedPath)) {
+        const entries = (await readdir(stagingDir)).filter(
+          (name) => !name.endsWith(".crdownload") && !name.endsWith(".tmp"),
+        );
+        if (entries.length !== 1 || !entries[0]) {
+          throw new Error(
+            `Unable to locate completed download file in staging directory for "${begunFilename || activeGuid}".`,
+          );
+        }
+        stagedPath = path.join(stagingDir, entries[0]);
+      }
+      return await finalizeStagedFileToDownloadDir({
+        stagedPath,
+        downloadDir: this.downloadDir,
+        rawFilename: params.explicitFilename || begunFilename,
+        url: begunUrl || params.entry.adapter.getUrl(),
+        tabId: params.entry.tabId,
+        ...(this.downloadConfig ? { downloadConfig: this.downloadConfig } : {}),
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+    } catch (error) {
+      if (activeGuid && !settled) {
+        await withTimeout(
+          params.cdp.send("Browser.cancelDownload", { guid: activeGuid }),
+          2_000,
+          "Browser.cancelDownload",
+        ).catch(() => undefined);
+      }
+      if (
+        waitingForDownload &&
+        params.requireDownload &&
+        !activeGuid &&
+        !(error instanceof DOMException && error.name === "AbortError")
+      ) {
+        throw new Error(
+          `Clicking ref "${params.target.ref}" (${params.target.label}) did not trigger a native download within ${params.timeoutMs}ms. If the link opens inline, extract its href and call browser_download with "url" instead.`,
+        );
+      }
+      throw error;
+    } finally {
+      params.cdp.off?.("Browser.downloadWillBegin", onWillBegin);
+      params.cdp.off?.("Page.downloadWillBegin", onWillBegin);
+      params.cdp.off?.("Browser.downloadProgress", onProgress);
+      params.cdp.off?.("Page.downloadProgress", onProgress);
+      if (objectId) {
+        await this.releaseRemoteObject(params.cdp, objectId);
+      }
+      await withTimeout(
+        params.cdp.send(
+          domain === "Browser" ? "Browser.setDownloadBehavior" : "Page.setDownloadBehavior",
+          { behavior: "default" },
+        ),
+        2_000,
+        "restore download behavior",
+      ).catch(() => undefined);
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  download(params: BrowserDownloadParams, signal?: AbortSignal): Promise<BrowserDownloadResult> {
+    return this.runSerialized(async () => {
+      throwIfAborted(signal);
+      const hasUrl = typeof params.url === "string" && params.url.trim().length > 0;
+      const hasRef = typeof params.ref === "string" && params.ref.trim().length > 0;
+      if (hasUrl === hasRef) {
+        throw new Error('browser_download requires exactly one of "url" or "ref".');
+      }
+
+      const timeoutMs = params.timeoutMs ?? DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS;
+      const entry = await this.resolveTabInternal(params.tabId, false, signal);
+      const cdp = await this.ensureTabCdpReady(entry);
+
+      if (hasUrl) {
+        const targetUrl = params.url!.trim();
+        const uaVal = await this.evaluateInTab(
+          cdp,
+          "navigator.userAgent",
+          Math.min(this.actionTimeoutMs, 2_000),
+          signal,
+        ).catch(() => undefined);
+        const userAgent = typeof uaVal === "string" ? uaVal : undefined;
+        return downloadUrlWithCookies({
+          initialUrl: targetUrl,
+          referer: entry.adapter.getUrl(),
+          ...(userAgent ? { userAgent } : {}),
+          tabId: entry.tabId,
+          downloadDir: this.downloadDir,
+          ...(params.filename ? { explicitFilename: params.filename } : {}),
+          policy: this.policy,
+          ...(this.downloadConfig ? { downloadConfig: this.downloadConfig } : {}),
+          timeoutMs,
+          getCookiesForUrl: async (url) => {
+            try {
+              const raw = await withTimeout(
+                cdp.send("Network.getCookies", { urls: [url] }),
+                Math.min(this.actionTimeoutMs, 5_000),
+                "Network.getCookies",
+                signal,
+              );
+              const list = readProp(raw, "cookies");
+              if (!Array.isArray(list)) return "";
+              const pairs: string[] = [];
+              for (const item of list) {
+                const name = readString(item, "name");
+                const value = readString(item, "value");
+                if (name !== null && value !== null) {
+                  pairs.push(`${name}=${value}`);
+                }
+              }
+              return pairs.join("; ");
+            } catch {
+              return "";
+            }
+          },
+          ...(signal ? { signal } : {}),
+        });
+      }
+
+      this.assertEntryUrlNotDenied(entry);
+      const ref = params.ref!.trim();
+      const target = entry.refMap.get(ref);
+      if (!target || target.snapshotGen !== entry.snapshotGen) {
+        throw new Error(
+          `Unknown or expired browser ref "${ref}". Call browser_snapshot first to refresh refs.`,
+        );
+      }
+
+      const result = await this.runCdpClickAndCaptureDownload({
+        entry,
+        cdp,
+        target,
+        ...(params.filename ? { explicitFilename: params.filename } : {}),
+        timeoutMs,
+        requireDownload: true,
+        ...(signal ? { signal } : {}),
+      });
+      if (!result) {
+        throw new Error(`Download for ref "${ref}" did not complete.`);
+      }
+      return result;
+    });
+  }
+
+  uploadFiles(params: BrowserUploadParams, signal?: AbortSignal): Promise<BrowserUploadResult> {
+    return this.runSerialized(async () => {
+      throwIfAborted(signal);
+      const entry = await this.resolveTabInternal(params.tabId, true, signal);
+      this.assertEntryUrlNotDenied(entry);
+      const cdp = await this.ensureTabCdpReady(entry);
+
+      const validated = validateUploadPaths({
+        paths: params.paths,
+        ...(this.pathPolicy ? { pathPolicy: this.pathPolicy } : {}),
+        profileDir: this.hostAdapter.profileDir ?? null,
+        ...(this.uploadConfig ? { uploadConfig: this.uploadConfig } : {}),
+      });
+      const resolvedPaths = validated.map((f) => f.path);
+
+      const target = entry.refMap.get(params.ref);
+      if (!target || target.snapshotGen !== entry.snapshotGen) {
+        throw new Error(
+          `Unknown or expired browser ref "${params.ref}". Call browser_snapshot first to refresh refs.`,
+        );
+      }
+
+      const objectId = await this.resolveNodeObjectId(cdp, target, signal);
+      try {
+        const metaRaw = await withTimeout(
+          cdp.send("Runtime.callFunctionOn", {
+            objectId,
+            functionDeclaration: `function() {
+              if (!this.isConnected) return { connected: false, isFileInput: false };
+              const tag = this.tagName.toLowerCase();
+              const type = (this.getAttribute("type") || "").toLowerCase();
+              return { connected: true, isFileInput: tag === "input" && type === "file" };
+            }`,
+            returnByValue: true,
+          }),
+          this.actionTimeoutMs,
+          "uploadInspect",
+          signal,
+        );
+        const metaVal = parseEvalValue(metaRaw);
+        if (readProp(metaVal, "connected") !== true) {
+          throw new Error(
+            `Element for ref "${params.ref}" (${target.label}) was detached before uploading. Call browser_snapshot again.`,
+          );
+        }
+
+        throwIfAborted(signal);
+        if (readProp(metaVal, "isFileInput") === true) {
+          await withTimeout(
+            cdp.send("DOM.setFileInputFiles", {
+              backendNodeId: target.backendDOMNodeId,
+              files: resolvedPaths,
+            }),
+            this.actionTimeoutMs,
+            "DOM.setFileInputFiles",
+            signal,
+          );
+        } else {
+          let resolveChooser!: (backendNodeId: number) => void;
+          let rejectChooser!: (err: Error) => void;
+          const chooserPromise = new Promise<number>((resolve, reject) => {
+            resolveChooser = resolve;
+            rejectChooser = reject;
+          });
+          const onChooserOpened = (payload: unknown): void => {
+            const backendNodeId = readNumber(payload, "backendNodeId");
+            if (backendNodeId !== null && backendNodeId > 0) {
+              resolveChooser(backendNodeId);
+            } else {
+              rejectChooser(
+                new Error("File chooser opened without a valid backendNodeId in CDP event."),
+              );
+            }
+          };
+
+          await withTimeout(
+            cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }),
+            this.actionTimeoutMs,
+            "Page.setInterceptFileChooserDialog",
+            signal,
+          );
+          cdp.on?.("Page.fileChooserOpened", onChooserOpened);
+          try {
+            const { x, y } = await this.getElementCenter(cdp, target, objectId, signal);
+            await withTimeout(
+              cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
+              this.actionTimeoutMs,
+              "mouseMoved",
+              signal,
+            );
+            await withTimeout(
+              cdp.send("Input.dispatchMouseEvent", {
+                type: "mousePressed",
+                x,
+                y,
+                button: "left",
+                clickCount: 1,
+              }),
+              this.actionTimeoutMs,
+              "mousePressed",
+              signal,
+            );
+            await withTimeout(
+              cdp.send("Input.dispatchMouseEvent", {
+                type: "mouseReleased",
+                x,
+                y,
+                button: "left",
+                clickCount: 1,
+              }),
+              this.actionTimeoutMs,
+              "mouseReleased",
+              signal,
+            );
+            const chosenNodeId = await withTimeout(
+              chooserPromise,
+              this.actionTimeoutMs,
+              "Page.fileChooserOpened",
+              signal,
+            );
+            await withTimeout(
+              cdp.send("DOM.setFileInputFiles", {
+                backendNodeId: chosenNodeId,
+                files: resolvedPaths,
+              }),
+              this.actionTimeoutMs,
+              "DOM.setFileInputFiles",
+              signal,
+            );
+          } finally {
+            cdp.off?.("Page.fileChooserOpened", onChooserOpened);
+            await cdp
+              .send("Page.setInterceptFileChooserDialog", { enabled: false })
+              .catch(() => undefined);
+          }
+        }
+      } finally {
+        await this.releaseRemoteObject(cdp, objectId);
+      }
+
+      return {
+        tabId: entry.tabId,
+        url: entry.adapter.getUrl(),
+        title: entry.adapter.getTitle(),
+        ref: params.ref,
+        files: validated,
       };
     });
   }

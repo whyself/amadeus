@@ -17,6 +17,7 @@ import {
   MCP_CALL_TOOL_NAME,
   parseLeadingCommand,
   ProviderError,
+  resolveDefaultDownloadDir,
   resolveDefaultMindDataDir,
   sanitizeTerminalAndMetaText,
   totalInputTokens,
@@ -31,6 +32,7 @@ import type {
   LoadedMcpConfig,
   ModelProvider,
   ModelProviderConfig,
+  PathPolicyConfig,
   PermissionMode,
   PermissionPolicyConfig,
   PluginMeta,
@@ -91,6 +93,7 @@ const PLUGIN_CONFIG_KEYS: Readonly<Record<CliPluginId, readonly string[]>> = {
     "defaultMode",
     "groupColor",
     "profileDir",
+    "downloadDir",
     "executablePath",
     "allowedDomains",
     "allowPrivateNetwork",
@@ -131,6 +134,7 @@ export interface CliMcpPluginConfig {
 export interface CliBrowserPluginConfig {
   readonly executablePath?: string;
   readonly profileDir: string;
+  readonly downloadDir: string;
   readonly defaultMode: "headless" | "headed";
   readonly groupColor: BrowserTabGroupColor;
   readonly allowedDomains?: readonly string[];
@@ -405,6 +409,8 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
   const browserProfileDir =
     process.env["AMADEUS_BROWSER_PROFILE_DIR"]?.trim() ||
     path.join(os.homedir(), ".amadeus", "browser-profile");
+  const browserDownloadDir =
+    process.env["AMADEUS_BROWSER_DOWNLOAD_DIR"]?.trim() || resolveDefaultDownloadDir();
   const browserHeadless = parseBooleanEnv("AMADEUS_BROWSER_HEADLESS", true);
   const browserGroupColor = parseBrowserGroupColor(process.env["AMADEUS_BROWSER_GROUP_COLOR"]);
   const browserAllowedDomains = parseCsvList(process.env["AMADEUS_BROWSER_ALLOWED_DOMAINS"]);
@@ -440,6 +446,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
       config: {
         ...(browserExecutable ? { executablePath: browserExecutable } : {}),
         profileDir: browserProfileDir,
+        downloadDir: browserDownloadDir,
         defaultMode: browserHeadless ? "headless" : "headed",
         groupColor: browserGroupColor,
         ...(browserAllowedDomains ? { allowedDomains: browserAllowedDomains } : {}),
@@ -602,6 +609,14 @@ function parseBrowserPluginConfigObject(
     profileDir = raw["profileDir"].trim();
   }
 
+  let downloadDir = fallback.downloadDir;
+  if (raw["downloadDir"] !== undefined) {
+    if (typeof raw["downloadDir"] !== "string" || raw["downloadDir"].trim().length === 0) {
+      throw new Error(`Expected non-empty string at ${fieldPath}.downloadDir.`);
+    }
+    downloadDir = raw["downloadDir"].trim();
+  }
+
   let executablePath = fallback.executablePath;
   if ("executablePath" in raw) {
     if (raw["executablePath"] === undefined || raw["executablePath"] === null || raw["executablePath"] === "") {
@@ -640,6 +655,7 @@ function parseBrowserPluginConfigObject(
   return {
     ...(executablePath ? { executablePath } : {}),
     profileDir,
+    downloadDir,
     defaultMode,
     groupColor,
     ...(allowedDomains ? { allowedDomains } : {}),
@@ -766,6 +782,7 @@ export function serializeCliPluginsYaml(config: CliPluginsConfig): string {
         defaultMode: entry.config.defaultMode,
         groupColor: entry.config.groupColor,
         profileDir: entry.config.profileDir,
+        downloadDir: entry.config.downloadDir,
         allowPrivateNetwork: entry.config.allowPrivateNetwork,
       };
       if (entry.config.executablePath) {
@@ -929,9 +946,21 @@ export function updateCliPluginSetting(
         summary = `browser.profileDir = ${value}`;
         break;
       }
+      case "downloadDir": {
+        if (value.length === 0) {
+          throw new Error('Setting "browser.downloadDir" requires a non-empty directory path.');
+        }
+        nextEntry = {
+          ...entry,
+          config: { ...entry.config, downloadDir: value },
+        };
+        summary = `browser.downloadDir = ${value}`;
+        break;
+      }
       case "executablePath": {
         const nextCfg: CliBrowserPluginConfig = {
           profileDir: entry.config.profileDir,
+          downloadDir: entry.config.downloadDir,
           defaultMode: entry.config.defaultMode,
           groupColor: entry.config.groupColor,
           allowPrivateNetwork: entry.config.allowPrivateNetwork,
@@ -949,6 +978,7 @@ export function updateCliPluginSetting(
         const nextCfg: CliBrowserPluginConfig = {
           ...(entry.config.executablePath ? { executablePath: entry.config.executablePath } : {}),
           profileDir: entry.config.profileDir,
+          downloadDir: entry.config.downloadDir,
           defaultMode: entry.config.defaultMode,
           groupColor: entry.config.groupColor,
           allowPrivateNetwork: entry.config.allowPrivateNetwork,
@@ -1123,6 +1153,7 @@ async function buildConfiguredPlugin(
   entry: CliPluginEntry,
   env: EnvConfig,
   provider: ModelProvider,
+  pathPolicy: PathPolicyConfig,
 ): Promise<BuiltPluginResult> {
   if (entry.id === "mind") {
     return {
@@ -1211,11 +1242,53 @@ async function buildConfiguredPlugin(
         ...(entry.config.allowedDomains ? { allowedDomains: entry.config.allowedDomains } : {}),
         allowPrivateNetwork: entry.config.allowPrivateNetwork,
       },
+      download: {
+        downloadDir: entry.config.downloadDir,
+      },
+      pathPolicy,
       onError: (source, error) => {
         const detail = error instanceof Error ? error.message : String(error);
         process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
       },
     }),
+  };
+}
+
+function buildSharedPathPolicy(
+  env: EnvConfig,
+  pluginsConfig: CliPluginsConfig,
+): {
+  readonly pathPolicy: PathPolicyConfig;
+  readonly protectedMindDataDir: string;
+} {
+  const extraDenyPaths = new Set<string>([
+    env.pluginsConfigPath,
+    env.mcpConfigPath,
+    env.mcpTokenPath,
+    path.dirname(env.mcpTokenPath),
+    path.join(env.dataDir, "mcp-auth.json"),
+  ]);
+  const mindEntry = pluginsConfig.plugins.find((entry) => entry.id === "mind");
+  const protectedMindDataDir = path.resolve(
+    mindEntry?.id === "mind" ? mindEntry.config.dataDir : env.mindDefaults.config.dataDir,
+  );
+  const protectedWritePaths = new Set<string>([
+    path.join(env.dataDir, "sessions"),
+    protectedMindDataDir,
+  ]);
+  for (const entry of pluginsConfig.plugins) {
+    if (entry.id === "mcp") {
+      extraDenyPaths.add(resolvePluginConfigPath(entry.config.configFile, env.pluginsConfigPath));
+    } else if (entry.id === "browser") {
+      extraDenyPaths.add(path.resolve(entry.config.profileDir));
+    }
+  }
+  return {
+    protectedMindDataDir,
+    pathPolicy: {
+      protectedWritePaths: [...protectedWritePaths],
+      extraDenyPaths: [...extraDenyPaths],
+    },
   };
 }
 
@@ -1241,31 +1314,16 @@ async function buildSessionHost(
   const extraPlugins: HostPlugin[] = [];
   const disabledPlugins: string[] = [];
   const pluginNotes = new Map<CliPluginId, string>();
-  const extraDenyPaths = new Set<string>([
-    env.pluginsConfigPath,
-    env.mcpConfigPath,
-    env.mcpTokenPath,
-    path.dirname(env.mcpTokenPath),
-    path.join(env.dataDir, "mcp-auth.json"),
-  ]);
-
-  const mindEntry = pluginsConfig.plugins.find((entry) => entry.id === "mind");
-  const protectedMindDataDir = path.resolve(
-    mindEntry?.id === "mind" ? mindEntry.config.dataDir : env.mindDefaults.config.dataDir,
+  const { pathPolicy: sharedPathPolicy, protectedMindDataDir } = buildSharedPathPolicy(
+    env,
+    pluginsConfig,
   );
-  const protectedWritePaths = new Set<string>([
-    path.join(env.dataDir, "sessions"),
-    protectedMindDataDir,
-  ]);
   for (const entry of pluginsConfig.plugins) {
     if (entry.id === "mind" && sessionName !== "main") {
       pluginNotes.set("mind", 'bound to "main" session only');
       continue;
     }
-    if (entry.id === "mcp") {
-      extraDenyPaths.add(resolvePluginConfigPath(entry.config.configFile, env.pluginsConfigPath));
-    }
-    const built = await buildConfiguredPlugin(entry, env, provider);
+    const built = await buildConfiguredPlugin(entry, env, provider, sharedPathPolicy);
     if (built.plugin) {
       extraPlugins.push(built.plugin);
       if (!entry.enabled) {
@@ -1298,10 +1356,7 @@ async function buildSessionHost(
       },
     ],
     permissionPolicy,
-    pathPolicy: {
-      protectedWritePaths: [...protectedWritePaths],
-      extraDenyPaths: [...extraDenyPaths],
-    },
+    pathPolicy: sharedPathPolicy,
     contextPressure: {
       contextWindow: env.contextWindow,
       maxOutputTokens: env.maxOutputTokens,
@@ -2318,6 +2373,7 @@ async function main(): Promise<void> {
   const applyPluginConfigToHost = async (
     session: AttachedSession,
     entry: CliPluginEntry,
+    effectivePluginsConfig: CliPluginsConfig = pluginsConfig,
   ): Promise<{ readonly mounted: boolean; readonly active: boolean; readonly note?: string }> => {
     const currentMeta = session.host.listPlugins().find((item) => item.name === entry.id);
     if (entry.id === "mind") {
@@ -2336,7 +2392,12 @@ async function main(): Promise<void> {
         };
       }
     }
-    const built = await buildConfiguredPlugin(entry, env, provider);
+    const built = await buildConfiguredPlugin(
+      entry,
+      env,
+      provider,
+      buildSharedPathPolicy(env, effectivePluginsConfig).pathPolicy,
+    );
     if (!built.plugin) {
       if (currentMeta) {
         await session.host.unloadPlugin(entry.id, { channel: "cli" });
@@ -2470,7 +2531,12 @@ async function main(): Promise<void> {
           );
           return;
         }
-        const built = await buildConfiguredPlugin(entry, env, provider);
+        const built = await buildConfiguredPlugin(
+      entry,
+      env,
+      provider,
+      buildSharedPathPolicy(env, pluginsConfig).pathPolicy,
+    );
         if (!built.plugin) {
           process.stdout.write(
             `${ANSI_YELLOW}[plugins] Cannot enable "${normalizedId}": ${built.reason ?? "not configured"}. Update config via /plugins set or edit file, then retry.${ANSI_RESET}\n`,
@@ -2525,7 +2591,14 @@ async function main(): Promise<void> {
       const nextEntry = nextConfig.plugins.find((item) => item.id === targetIdRaw);
       if (!nextEntry) return;
 
-      const outcome = await applyPluginConfigToHost(session, nextEntry);
+      const outcome = await applyPluginConfigToHost(session, nextEntry, nextConfig);
+      if (targetIdRaw === "mcp" && settingKey === "configFile") {
+        const browserEntry = nextConfig.plugins.find((item) => item.id === "browser");
+        const browserMeta = session.host.listPlugins().find((item) => item.name === "browser");
+        if (browserEntry && browserMeta?.active) {
+          await applyPluginConfigToHost(session, browserEntry, nextConfig);
+        }
+      }
       await persistPluginsConfig(nextConfig);
       const runtimeNote = outcome.active
         ? "reloaded"
@@ -2553,9 +2626,17 @@ async function main(): Promise<void> {
         ? diskConfig.plugins.filter((entry) => entry.id === targetRaw)
         : diskConfig.plugins;
 
+      const nextPluginsConfig: CliPluginsConfig = targetRaw
+        ? {
+            plugins: pluginsConfig.plugins.map(
+              (item) => targets.find((entry) => entry.id === item.id) ?? item,
+            ),
+          }
+        : diskConfig;
+
       const results: string[] = [];
       for (const entry of targets) {
-        const outcome = await applyPluginConfigToHost(session, entry);
+        const outcome = await applyPluginConfigToHost(session, entry, nextPluginsConfig);
         const stateText = outcome.active
           ? "on (reloaded)"
           : outcome.note
@@ -2563,13 +2644,14 @@ async function main(): Promise<void> {
             : "off";
         results.push(`${entry.id}: ${stateText}`);
       }
-      pluginsConfig = targetRaw
-        ? {
-            plugins: pluginsConfig.plugins.map(
-              (item) => targets.find((entry) => entry.id === item.id) ?? item,
-            ),
-          }
-        : diskConfig;
+      if (targetRaw === "mcp") {
+        const browserEntry = nextPluginsConfig.plugins.find((item) => item.id === "browser");
+        const browserMeta = session.host.listPlugins().find((item) => item.name === "browser");
+        if (browserEntry && browserMeta?.active) {
+          await applyPluginConfigToHost(session, browserEntry, nextPluginsConfig);
+        }
+      }
+      pluginsConfig = nextPluginsConfig;
       process.stdout.write(
         `${ANSI_CYAN}[plugins] Reloaded (${reloaded.existsOnDisk ? env.pluginsConfigPath : "in-memory config"}):\n  ${results.join("\n  ")}${ANSI_RESET}\n`,
       );

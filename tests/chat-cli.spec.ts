@@ -148,6 +148,7 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
         "defaultMode",
         "groupColor",
         "profileDir",
+        "downloadDir",
         "executablePath",
         "allowedDomains",
         "allowPrivateNetwork",
@@ -187,6 +188,7 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
           enabled: true,
           config: {
             profileDir: path.join(root, "browser-profile"),
+            downloadDir: path.join(root, "browser-downloads"),
             defaultMode: "headless",
             groupColor: "purple",
             allowPrivateNetwork: false,
@@ -201,8 +203,14 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
 
     const toggled = setCliPluginEnabledInConfig(defaults, "browser", false);
     const updatedMode = updateCliPluginSetting(toggled, "browser", "defaultMode", "headed");
-    const updatedDomains = updateCliPluginSetting(
+    const updatedDownloadDir = updateCliPluginSetting(
       updatedMode.nextConfig,
+      "browser",
+      "downloadDir",
+      path.join(root, "custom-downloads"),
+    );
+    const updatedDomains = updateCliPluginSetting(
+      updatedDownloadDir.nextConfig,
       "browser",
       "allowedDomains",
       "example.com, *.github.com",
@@ -222,6 +230,7 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
     expect(browserEntry?.enabled).toBe(false);
     if (browserEntry?.id === "browser") {
       expect(browserEntry.config.defaultMode).toBe("headed");
+      expect(browserEntry.config.downloadDir).toBe(path.join(root, "custom-downloads"));
       expect(browserEntry.config.allowedDomains).toEqual(["example.com", "*.github.com"]);
     }
     expect(resolvePluginConfigPath("./custom-mcp.json", pluginsYamlPath)).toBe(

@@ -1,8 +1,10 @@
-import { mkdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright-core";
-import type { Browser, BrowserContext, CDPSession, Locator, Page } from "playwright-core";
+import type { Browser, BrowserContext, CDPSession, Download, Locator, Page } from "playwright-core";
 import { DEFAULT_MAX_IMAGE_BYTES, validateImageBytes } from "../../runtime/image-validation.ts";
+import type { PathPolicyConfig } from "../../runtime/types.ts";
 import {
   buildPersistentLaunchArgs,
   DEFAULT_BROWSER_LAUNCH_TIMEOUT_MS,
@@ -24,8 +26,18 @@ import {
   runBoundedDomExtractInPage,
 } from "./dom-extract.ts";
 import {
+  assertDownloadExtensionAllowed,
+  DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS,
+  downloadUrlWithCookies,
+  finalizeStagedFileToDownloadDir,
+  resolveDefaultDownloadDir,
+  sanitizeDownloadFilename,
+  validateUploadPaths,
+} from "./file-transfer.ts";
+import {
   detectAuthSuspectedExpired,
   evaluateBrowserUrlPolicy,
+  extractUrlOrigin,
   validateSafeRegexPattern,
 } from "./policy.ts";
 import {
@@ -37,6 +49,9 @@ import type {
   BrowserBackend,
   BrowserClickParams,
   BrowserClickResult,
+  BrowserDownloadConfig,
+  BrowserDownloadParams,
+  BrowserDownloadResult,
   BrowserExtractMode,
   BrowserFillParams,
   BrowserFillResult,
@@ -54,6 +69,9 @@ import type {
   BrowserSnapshotResult,
   BrowserStatusView,
   BrowserTabSummary,
+  BrowserUploadConfig,
+  BrowserUploadParams,
+  BrowserUploadResult,
   CdpSessionLike,
   ChromeCdpConfig,
   DomExtractFilter,
@@ -302,6 +320,10 @@ export class PlaywrightCdpBackend implements BrowserBackend {
   private readonly maxImageBytes: number;
   private readonly maxSnapshotChars: number;
   private readonly policy: BrowserPolicyConfig;
+  private readonly downloadConfig: BrowserDownloadConfig | undefined;
+  private readonly downloadDir: string;
+  private readonly uploadConfig: BrowserUploadConfig | undefined;
+  private readonly pathPolicy: PathPolicyConfig | undefined;
   private readonly tabGroupBridge: TabGroupBridge;
 
   private browser: Browser | null = null;
@@ -322,6 +344,10 @@ export class PlaywrightCdpBackend implements BrowserBackend {
     this.maxImageBytes = config.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
     this.maxSnapshotChars = config.maxSnapshotChars ?? DEFAULT_BROWSER_MAX_SNAPSHOT_CHARS;
     this.policy = config.policy ?? {};
+    this.downloadConfig = config.download;
+    this.downloadDir = resolveDefaultDownloadDir(config.download);
+    this.uploadConfig = config.upload;
+    this.pathPolicy = config.pathPolicy;
     this.tabGroupBridge = new TabGroupBridge(config.tabGroup);
   }
 
@@ -497,6 +523,7 @@ export class PlaywrightCdpBackend implements BrowserBackend {
       context = await chromium.launchPersistentContext(this.profileDir, {
         executablePath,
         headless: mode === "headless",
+        acceptDownloads: true,
         args: [...args],
         timeout: this.launchTimeoutMs,
       });
@@ -1000,6 +1027,98 @@ export class PlaywrightCdpBackend implements BrowserBackend {
     });
   }
 
+  private async raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      void promise.catch(() => undefined);
+      throw new DOMException("Aborted", "AbortError");
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = (): void => {
+        void promise.catch(() => undefined);
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  private async capturePlaywrightDownload(
+    download: Download,
+    entry: ManagedTabEntry,
+    explicitFilename: string | undefined,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<BrowserDownloadResult> {
+    const dlUrl = download.url();
+    if (dlUrl.startsWith("http://") || dlUrl.startsWith("https://")) {
+      const decision = evaluateBrowserUrlPolicy(dlUrl, this.policy);
+      if (decision.decision === "deny") {
+        await download.cancel().catch(() => undefined);
+        throw new Error(`Download URL blocked by browser policy: ${decision.reason}`);
+      }
+      if (decision.decision === "ask") {
+        const pageOrigin = extractUrlOrigin(entry.page.url());
+        const dlOrigin = extractUrlOrigin(dlUrl);
+        if (!pageOrigin || pageOrigin !== dlOrigin) {
+          await download.cancel().catch(() => undefined);
+          throw new Error(
+            `Download URL "${dlUrl}" blocked because cross-origin download to an unapproved private address is disallowed (${decision.reason}).`,
+          );
+        }
+      }
+    } else if (dlUrl.length > 0 && !dlUrl.startsWith("blob:") && !dlUrl.startsWith("data:")) {
+      await download.cancel().catch(() => undefined);
+      throw new Error(`Blocked download from unsupported URL scheme: "${dlUrl}".`);
+    }
+
+    const rawName = explicitFilename || download.suggestedFilename();
+    const previewName = sanitizeDownloadFilename(rawName, undefined, dlUrl);
+    try {
+      assertDownloadExtensionAllowed(previewName, this.downloadConfig?.blockedExtensions);
+    } catch (error) {
+      await download.cancel().catch(() => undefined);
+      throw error;
+    }
+
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const effectiveSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+    await mkdir(this.downloadDir, { recursive: true });
+    const stagedPath = path.join(this.downloadDir, `.part-${randomUUID()}`);
+    try {
+      throwIfAborted(signal);
+      await this.raceWithAbort(download.saveAs(stagedPath), effectiveSignal);
+      const failure = await download.failure();
+      if (failure) {
+        throw new Error(`Browser download failed: ${failure}`);
+      }
+    } catch (error) {
+      await download.cancel().catch(() => undefined);
+      await unlink(stagedPath).catch(() => undefined);
+      throw error;
+    }
+
+    return finalizeStagedFileToDownloadDir({
+      stagedPath,
+      downloadDir: this.downloadDir,
+      rawFilename: rawName,
+      url: dlUrl || entry.page.url(),
+      tabId: entry.tabId,
+      ...(this.downloadConfig ? { downloadConfig: this.downloadConfig } : {}),
+      signal: effectiveSignal,
+    });
+  }
+
   clickByRef(params: BrowserClickParams, signal?: AbortSignal): Promise<BrowserClickResult> {
     return this.runSerialized(async () => {
       throwIfAborted(signal);
@@ -1022,12 +1141,201 @@ export class PlaywrightCdpBackend implements BrowserBackend {
       }
 
       const action = params.action ?? "click";
+      let unexpectedDownload: Download | null = null;
+      const onDownload = (dl: Download): void => {
+        if (!unexpectedDownload) {
+          unexpectedDownload = dl;
+        } else {
+          void dl.cancel().catch(() => undefined);
+        }
+      };
+
+      if (action === "click") {
+        entry.page.on("download", onDownload);
+      }
       try {
         throwIfAborted(signal);
         if (action === "hover") {
           await handle.hover({ timeout: this.actionTimeoutMs });
         } else {
           await handle.click({ timeout: this.actionTimeoutMs });
+          if (!unexpectedDownload) {
+            await waitWithAbort(200, signal).catch(() => undefined);
+          }
+        }
+      } finally {
+        if (action === "click") {
+          entry.page.off("download", onDownload);
+        }
+        await handle.dispose().catch(() => undefined);
+      }
+
+      let capturedDownload: BrowserDownloadResult | undefined;
+      if (unexpectedDownload) {
+        capturedDownload = await this.capturePlaywrightDownload(
+          unexpectedDownload,
+          entry,
+          undefined,
+          DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS,
+          signal,
+        );
+      }
+
+      return {
+        tabId: entry.tabId,
+        url: entry.page.url(),
+        title: await safePageTitle(entry.page),
+        ref: params.ref,
+        action,
+        targetLabel: target.label,
+        ...(capturedDownload ? { download: capturedDownload } : {}),
+      };
+    });
+  }
+
+  download(params: BrowserDownloadParams, signal?: AbortSignal): Promise<BrowserDownloadResult> {
+    return this.runSerialized(async () => {
+      throwIfAborted(signal);
+      const hasUrl = typeof params.url === "string" && params.url.trim().length > 0;
+      const hasRef = typeof params.ref === "string" && params.ref.trim().length > 0;
+      if (hasUrl === hasRef) {
+        throw new Error('browser_download requires exactly one of "url" or "ref".');
+      }
+
+      const timeoutMs = params.timeoutMs ?? DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS;
+      const entry = await this.resolveTabInternal(params.tabId, false, signal);
+
+      if (hasUrl) {
+        const targetUrl = params.url!.trim();
+        const context = this.context;
+        const userAgent = await entry.page
+          .evaluate(() => navigator.userAgent)
+          .catch(() => undefined);
+        return downloadUrlWithCookies({
+          initialUrl: targetUrl,
+          referer: entry.page.url(),
+          ...(userAgent ? { userAgent } : {}),
+          tabId: entry.tabId,
+          downloadDir: this.downloadDir,
+          ...(params.filename ? { explicitFilename: params.filename } : {}),
+          policy: this.policy,
+          ...(this.downloadConfig ? { downloadConfig: this.downloadConfig } : {}),
+          timeoutMs,
+          getCookiesForUrl: async (url) => {
+            if (!context) return "";
+            const cookies = await context.cookies([url]);
+            return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+          },
+          ...(signal ? { signal } : {}),
+        });
+      }
+
+      this.assertPageUrlNotDenied(entry.page);
+      const ref = params.ref!.trim();
+      const target = entry.refMap.get(ref);
+      if (!target || target.snapshotGen !== entry.snapshotGen) {
+        throw new Error(
+          `Unknown or expired browser ref "${ref}". Call browser_snapshot first to refresh refs.`,
+        );
+      }
+
+      const locator = resolveRefLocator(entry.page, target);
+      const handle = await locator.elementHandle({ timeout: this.actionTimeoutMs });
+      if (!handle) {
+        throw new Error(
+          `Element for ref "${ref}" (${target.label}) is no longer attached. Call browser_snapshot again.`,
+        );
+      }
+
+      const downloadWaiter = entry.page.waitForEvent("download", { timeout: timeoutMs });
+      let clickError: unknown = null;
+      try {
+        throwIfAborted(signal);
+        await handle.click({ timeout: this.actionTimeoutMs });
+      } catch (error) {
+        clickError = error;
+      } finally {
+        await handle.dispose().catch(() => undefined);
+      }
+
+      if (clickError !== null) {
+        void downloadWaiter.catch(() => undefined);
+        throw clickError;
+      }
+
+      let downloadObj: Download;
+      try {
+        downloadObj = await this.raceWithAbort(downloadWaiter, signal);
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") {
+          throw error;
+        }
+        throw new Error(
+          `Clicking ref "${ref}" (${target.label}) did not trigger a native browser download within ${timeoutMs}ms. If the link opens inline (e.g. PDF/image), extract its href and call browser_download with "url" instead.`,
+        );
+      }
+
+      return this.capturePlaywrightDownload(downloadObj, entry, params.filename, timeoutMs, signal);
+    });
+  }
+
+  uploadFiles(params: BrowserUploadParams, signal?: AbortSignal): Promise<BrowserUploadResult> {
+    return this.runSerialized(async () => {
+      throwIfAborted(signal);
+      const entry = await this.resolveTabInternal(params.tabId, true, signal);
+      this.assertPageUrlNotDenied(entry.page);
+
+      const validated = validateUploadPaths({
+        paths: params.paths,
+        ...(this.pathPolicy ? { pathPolicy: this.pathPolicy } : {}),
+        profileDir: this.profileDir,
+        ...(this.uploadConfig ? { uploadConfig: this.uploadConfig } : {}),
+      });
+      const resolvedPaths = validated.map((f) => f.path);
+
+      const target = entry.refMap.get(params.ref);
+      if (!target || target.snapshotGen !== entry.snapshotGen) {
+        throw new Error(
+          `Unknown or expired browser ref "${params.ref}". Call browser_snapshot first to refresh refs.`,
+        );
+      }
+
+      const locator = resolveRefLocator(entry.page, target);
+      const handle = await locator.elementHandle({ timeout: this.actionTimeoutMs });
+      if (!handle) {
+        throw new Error(
+          `Element for ref "${params.ref}" (${target.label}) is no longer attached. Call browser_snapshot again.`,
+        );
+      }
+
+      try {
+        const meta = await handle.evaluate((el) => ({
+          connected: el.isConnected,
+          isFileInput:
+            el.tagName.toLowerCase() === "input" &&
+            (el.getAttribute("type") ?? "").toLowerCase() === "file",
+        }));
+        if (!meta.connected) {
+          throw new Error(
+            `Element for ref "${params.ref}" (${target.label}) was detached before uploading. Call browser_snapshot again.`,
+          );
+        }
+
+        throwIfAborted(signal);
+        if (meta.isFileInput) {
+          await handle.setInputFiles(resolvedPaths, { timeout: this.actionTimeoutMs });
+        } else {
+          const chooserPromise = entry.page.waitForEvent("filechooser", {
+            timeout: this.actionTimeoutMs,
+          });
+          try {
+            await handle.click({ timeout: this.actionTimeoutMs });
+          } catch (error) {
+            void chooserPromise.catch(() => undefined);
+            throw error;
+          }
+          const chooser = await this.raceWithAbort(chooserPromise, signal);
+          await chooser.setFiles(resolvedPaths);
         }
       } finally {
         await handle.dispose().catch(() => undefined);
@@ -1038,8 +1346,7 @@ export class PlaywrightCdpBackend implements BrowserBackend {
         url: entry.page.url(),
         title: await safePageTitle(entry.page),
         ref: params.ref,
-        action,
-        targetLabel: target.label,
+        files: validated,
       };
     });
   }

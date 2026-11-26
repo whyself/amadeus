@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
   annotateAriaSnapshot,
+  assertDownloadExtensionAllowed,
   BROWSER_CLICK_TOOL_NAME,
+  BROWSER_DOWNLOAD_TOOL_NAME,
   BROWSER_EXTRACT_TOOL_NAME,
   BROWSER_FILL_TOOL_NAME,
   BROWSER_NAVIGATE_TOOL_NAME,
@@ -13,27 +16,35 @@ import {
   BROWSER_SCREENSHOT_TOOL_NAME,
   BROWSER_SNAPSHOT_TOOL_NAME,
   BROWSER_TABS_TOOL_NAME,
+  BROWSER_UPLOAD_TOOL_NAME,
   buildPersistentLaunchArgs,
   createBrowserPluginWithHandle,
   createDefaultSessionHost,
   DEFAULT_TAB_GROUP_COLOR,
   DEFAULT_TAB_GROUP_TITLE,
   detectAuthSuspectedExpired,
+  downloadUrlWithCookies,
   EmbeddedCdpBackend,
   evaluateBrowserUrlPolicy,
   formatAxTreeSnapshot,
+  isValidHttpReferer,
+  parseContentDispositionFilename,
   reconstructRequestAtWithImages,
   resolveBuiltinExtensionDir,
+  sanitizeDownloadFilename,
   sanitizeTerminalAndMetaText,
   sanitizeUrlForDisplay,
   TabGroupBridge,
   validateSafeRegexPattern,
+  validateUploadPaths,
   wrapUntrustedBrowserOutput,
 } from "../src/index.ts";
 import type {
   BrowserBackend,
   BrowserClickParams,
   BrowserClickResult,
+  BrowserDownloadParams,
+  BrowserDownloadResult,
   BrowserFillParams,
   BrowserFillResult,
   BrowserLaunchMode,
@@ -49,6 +60,8 @@ import type {
   BrowserSnapshotResult,
   BrowserStatusView,
   BrowserTabSummary,
+  BrowserUploadParams,
+  BrowserUploadResult,
   CdpAxNodeLike,
   CdpBrowserLike,
   CdpSessionLike,
@@ -120,6 +133,7 @@ class FakeBrowserBackend implements BrowserBackend {
   snapshotText = '- heading "CS201" [level=1]\n- link "Lab 3" [ref=g1_e1]\n- button "下一页" [ref=g1_e2]';
   extractItems: readonly string[] = ["Lab 3 due 2026-11-30", "Lab 4 due 2026-12-08"];
   longErrorText: string | null = null;
+  nextClickDownload: BrowserDownloadResult | null = null;
   readonly calls: Array<{ readonly method: string; readonly arg?: unknown }> = [];
 
   getTabUrl(tabId?: string): string | null {
@@ -289,6 +303,8 @@ class FakeBrowserBackend implements BrowserBackend {
   async clickByRef(params: BrowserClickParams): Promise<BrowserClickResult> {
     this.calls.push({ method: "clickByRef", arg: params });
     const key = params.tabId ?? this.activeTabId;
+    const dl = this.nextClickDownload;
+    this.nextClickDownload = null;
     return {
       tabId: key,
       url: this.tabUrls.get(key) ?? "about:blank",
@@ -296,6 +312,39 @@ class FakeBrowserBackend implements BrowserBackend {
       ref: params.ref,
       action: params.action ?? "click",
       targetLabel: `button "${params.ref}"`,
+      ...(dl ? { download: dl } : {}),
+    };
+  }
+
+  async download(params: BrowserDownloadParams): Promise<BrowserDownloadResult> {
+    this.calls.push({ method: "download", arg: params });
+    const key = params.tabId ?? this.activeTabId;
+    const url = params.url ?? this.tabUrls.get(key) ?? "about:blank";
+    const filename = params.filename ?? "syllabus.pdf";
+    return {
+      tabId: key,
+      url,
+      path: path.join(os.tmpdir(), "fake-downloads", filename),
+      filename,
+      sizeBytes: 1024,
+      mimeType: "application/pdf",
+      sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    };
+  }
+
+  async uploadFiles(params: BrowserUploadParams): Promise<BrowserUploadResult> {
+    this.calls.push({ method: "uploadFiles", arg: params });
+    const key = params.tabId ?? this.activeTabId;
+    return {
+      tabId: key,
+      url: this.tabUrls.get(key) ?? "about:blank",
+      title: this.activeTitle,
+      ref: params.ref,
+      files: params.paths.map((p) => ({
+        path: path.resolve(p),
+        filename: path.basename(p),
+        sizeBytes: 128,
+      })),
     };
   }
 
@@ -784,6 +833,8 @@ describe("Browser HostPlugin 与 SessionHost 全链路集成", () => {
         BROWSER_CLICK_TOOL_NAME,
         BROWSER_FILL_TOOL_NAME,
         BROWSER_PRESS_KEY_TOOL_NAME,
+        BROWSER_DOWNLOAD_TOOL_NAME,
+        BROWSER_UPLOAD_TOOL_NAME,
         BROWSER_REQUEST_AUTH_TOOL_NAME,
       ]) {
         expect(toolNames).toContain(expected);
@@ -1570,5 +1621,765 @@ describe("EmbeddedCdpBackend（Desktop 原生内嵌路径）", () => {
     await backend.close();
     expect(createdHooks.length).toBe(0);
     await backend.dispose();
+  });
+});
+
+describe("Browser 文件下载与上传核心原语与双后端集成", () => {
+  test("文件名净化、Content-Disposition 解析、高危后缀拦截与 Referer 降级策略", () => {
+    expect(sanitizeDownloadFilename("../../etc/passwd")).toBe("passwd");
+    expect(sanitizeDownloadFilename("CON.txt")).toBe("_CON.txt");
+    expect(sanitizeDownloadFilename("CON.tar.gz")).toBe("_CON.tar.gz");
+    expect(sanitizeDownloadFilename("COM\u00b9.pdf")).toBe("_COM\u00b9.pdf");
+    expect(sanitizeDownloadFilename("nul")).toBe("_nul");
+    expect(sanitizeDownloadFilename("bad<name>:with*chars?.pdf")).toBe("bad_name__with_chars_.pdf");
+    expect(sanitizeDownloadFilename("hello\x00\x1fworld.csv")).toBe("helloworld.csv");
+    expect(sanitizeDownloadFilename(undefined, "application/pdf", "https://cdn.example.edu/files/report")).toBe(
+      "report.pdf",
+    );
+    expect(sanitizeDownloadFilename("", "image/png")).toBe("download.png");
+    const longName = `${"a".repeat(220)}.pdf`;
+    expect(sanitizeDownloadFilename(longName).length).toBeLessThanOrEqual(160);
+    expect(sanitizeDownloadFilename(longName).endsWith(".pdf")).toBe(true);
+
+    expect(
+      parseContentDispositionFilename("attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A%202026.pdf; filename=\"fallback.pdf\""),
+    ).toBe("报告 2026.pdf");
+    expect(parseContentDispositionFilename('attachment; filename="lab_3.zip"')).toBe("lab_3.zip");
+    expect(parseContentDispositionFilename("inline; filename=notes.txt")).toBe("notes.txt");
+
+    expect(() => assertDownloadExtensionAllowed("report.pdf")).not.toThrow();
+    expect(() => assertDownloadExtensionAllowed("setup.exe")).toThrow(/Blocked high-risk/);
+    expect(() => assertDownloadExtensionAllowed("setup.exe", [])).toThrow(/Blocked high-risk/);
+    expect(() => assertDownloadExtensionAllowed("setup.EXE.")).toThrow(/Blocked high-risk/);
+    expect(() => assertDownloadExtensionAllowed("run.ps1")).toThrow(/Blocked high-risk/);
+    expect(() => assertDownloadExtensionAllowed("install.bat")).toThrow(/Blocked high-risk/);
+    expect(() => assertDownloadExtensionAllowed("shortcut.lnk")).toThrow(/Blocked high-risk/);
+    expect(() => assertDownloadExtensionAllowed("script.sh")).toThrow(/Blocked high-risk/);
+    expect(() => assertDownloadExtensionAllowed("disk.iso")).toThrow(/Blocked high-risk/);
+    expect(() => assertDownloadExtensionAllowed("help.chm")).toThrow(/Blocked high-risk/);
+
+    expect(
+      isValidHttpReferer(
+        "https://canvas.example.edu/course/1?token=secret#frag",
+        "https://canvas.example.edu/files/a.pdf",
+      ),
+    ).toBe("https://canvas.example.edu/course/1?token=secret");
+    expect(
+      isValidHttpReferer(
+        "https://canvas.example.edu/course/1?token=secret",
+        "https://cdn.other.edu/files/a.pdf",
+      ),
+    ).toBe("https://canvas.example.edu/");
+    expect(
+      isValidHttpReferer(
+        "https://canvas.example.edu/course/1",
+        "http://cdn.other.edu/files/a.pdf",
+      ),
+    ).toBeUndefined();
+    expect(isValidHttpReferer("about:blank", "https://canvas.example.edu/a.pdf")).toBeUndefined();
+  });
+
+  test("downloadUrlWithCookies 携带 Cookie、逐跳隔离重取、拦截 302 禁域/私网、流式超限清理与防撞名落盘", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "amadeus-browser-dl-"));
+    try {
+      const seenHeaders: Array<{ readonly url: string; readonly cookie: string | null; readonly referer: string | null }> = [];
+      const payload = Buffer.from("%PDF-1.4\nAmadeus syllabus\n");
+      const expectedHash = createHash("sha256").update(payload).digest("hex");
+
+      const mockFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+        const url = typeof input === "string" ? input : input.toString();
+        const hdrs = new Headers(init?.headers);
+        seenHeaders.push({
+          url,
+          cookie: hdrs.get("cookie"),
+          referer: hdrs.get("referer"),
+        });
+        if (url === "https://canvas.example.edu/start") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://files.example.edu/dl/syllabus" },
+          });
+        }
+        if (url === "https://files.example.edu/dl/syllabus") {
+          return new Response(payload, {
+            status: 200,
+            headers: {
+              "content-type": "application/pdf",
+              "content-disposition": 'attachment; filename="syllabus.pdf"',
+            },
+          });
+        }
+        if (url === "https://canvas.example.edu/to-metadata") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "http://169.254.169.254/latest/meta-data" },
+          });
+        }
+        if (url === "https://canvas.example.edu/to-lan") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "http://192.168.1.50/internal.pdf" },
+          });
+        }
+        if (url.startsWith("https://canvas.example.edu/loop/")) {
+          const n = Number(url.split("/").at(-1) ?? "0");
+          return new Response(null, {
+            status: 302,
+            headers: { location: `https://canvas.example.edu/loop/${n + 1}` },
+          });
+        }
+        if (url === "https://canvas.example.edu/huge-stream") {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(64));
+              controller.enqueue(new Uint8Array(64));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const cookieLookup = async (url: string): Promise<string> => {
+        if (url.startsWith("https://canvas.example.edu/")) return "sid=canvas_secret";
+        if (url.startsWith("https://files.example.edu/")) return "cdn=files_token";
+        return "";
+      };
+
+      const first = await downloadUrlWithCookies({
+        initialUrl: "https://canvas.example.edu/start",
+        referer: "https://canvas.example.edu/course/1?token=hide",
+        tabId: "t1",
+        downloadDir: tmpRoot,
+        policy: {},
+        getCookiesForUrl: cookieLookup,
+        fetchImpl: mockFetch,
+      });
+      expect(first.filename).toBe("syllabus.pdf");
+      expect(first.sizeBytes).toBe(payload.byteLength);
+      expect(first.mimeType).toBe("application/pdf");
+      expect(first.sha256).toBe(expectedHash);
+      expect(await readFile(first.path)).toEqual(payload);
+      expect(seenHeaders[0]?.cookie).toBe("sid=canvas_secret");
+      expect(seenHeaders[0]?.referer).toBe("https://canvas.example.edu/course/1?token=hide");
+      expect(seenHeaders[1]?.cookie).toBe("cdn=files_token");
+      expect(seenHeaders[1]?.referer).toBe("https://canvas.example.edu/");
+
+      const second = await downloadUrlWithCookies({
+        initialUrl: "https://files.example.edu/dl/syllabus",
+        tabId: "t1",
+        downloadDir: tmpRoot,
+        policy: {},
+        getCookiesForUrl: cookieLookup,
+        fetchImpl: mockFetch,
+      });
+      expect(second.filename).toBe("syllabus (1).pdf");
+      expect(second.path).not.toBe(first.path);
+
+      await expectReject(
+        downloadUrlWithCookies({
+          initialUrl: "https://canvas.example.edu/to-metadata",
+          tabId: "t1",
+          downloadDir: tmpRoot,
+          policy: {},
+          getCookiesForUrl: cookieLookup,
+          fetchImpl: mockFetch,
+        }),
+        /blocked by browser policy/,
+      );
+
+      await expectReject(
+        downloadUrlWithCookies({
+          initialUrl: "https://canvas.example.edu/to-lan",
+          tabId: "t1",
+          downloadDir: tmpRoot,
+          policy: {},
+          getCookiesForUrl: cookieLookup,
+          fetchImpl: mockFetch,
+        }),
+        /redirect targets requiring approval are disallowed/,
+      );
+
+      await expectReject(
+        downloadUrlWithCookies({
+          initialUrl: "https://canvas.example.edu/loop/0",
+          tabId: "t1",
+          downloadDir: tmpRoot,
+          policy: {},
+          getCookiesForUrl: cookieLookup,
+          fetchImpl: mockFetch,
+        }),
+        /maximum redirect hops/,
+      );
+
+      await expectReject(
+        downloadUrlWithCookies({
+          initialUrl: "https://canvas.example.edu/huge-stream",
+          tabId: "t1",
+          downloadDir: tmpRoot,
+          policy: {},
+          downloadConfig: { maxFileBytes: 100 },
+          getCookiesForUrl: cookieLookup,
+          fetchImpl: mockFetch,
+        }),
+        /exceeds maximum allowed size/,
+      );
+
+      await expectReject(
+        downloadUrlWithCookies({
+          initialUrl: "https://evil-rebind.example.com/a.pdf",
+          tabId: "t1",
+          downloadDir: tmpRoot,
+          policy: {},
+          getCookiesForUrl: cookieLookup,
+          fetchImpl: mockFetch,
+          lookupHostAddresses: async () => ["169.254.169.254"],
+        }),
+        /resolved to blocked link-local\/metadata/,
+      );
+
+      await expectReject(
+        downloadUrlWithCookies({
+          initialUrl: "https://evil-loopback.example.com/a.pdf",
+          tabId: "t1",
+          downloadDir: tmpRoot,
+          policy: {},
+          getCookiesForUrl: cookieLookup,
+          fetchImpl: mockFetch,
+          lookupHostAddresses: async () => ["127.0.0.1"],
+        }),
+        /resolved to blocked loopback/,
+      );
+
+      await expectReject(
+        downloadUrlWithCookies({
+          initialUrl: "https://evil-lan.example.com/a.pdf",
+          tabId: "t1",
+          downloadDir: tmpRoot,
+          policy: {},
+          getCookiesForUrl: cookieLookup,
+          fetchImpl: mockFetch,
+          lookupHostAddresses: async () => ["192.168.1.50"],
+        }),
+        /resolved to unapproved private/,
+      );
+
+      const remaining = await readdir(tmpRoot);
+      expect(remaining.some((name) => name.startsWith(".part-"))).toBe(false);
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("validateUploadPaths 放行常规文件并拦截 .env、符号链接逃逸、目录、profileDir 与超限", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "amadeus-browser-up-"));
+    try {
+      const okFile = path.join(tmpRoot, "homework.pdf");
+      const envFile = path.join(tmpRoot, ".env");
+      const profileDir = path.join(tmpRoot, "profile");
+      const profileCookies = path.join(profileDir, "Cookies");
+      const subDir = path.join(tmpRoot, "folder");
+      await mkdir(profileDir, { recursive: true });
+      await mkdir(subDir, { recursive: true });
+      await writeFile(okFile, "hello upload");
+      await writeFile(envFile, "API_KEY=secret");
+      await writeFile(profileCookies, "cookie-db");
+
+      const okRes = validateUploadPaths({ paths: [okFile], profileDir });
+      expect(okRes.length).toBe(1);
+      expect(okRes[0]?.filename).toBe("homework.pdf");
+      expect(okRes[0]?.sizeBytes).toBe(12);
+
+      expect(() => validateUploadPaths({ paths: [envFile], profileDir })).toThrow(/blocked by path policy/);
+      expect(() =>
+        validateUploadPaths({ paths: ["\\\\attacker.example.com\\share\\secret.txt"], profileDir }),
+      ).toThrow(/network UNC and device/);
+      expect(() =>
+        validateUploadPaths({ paths: ["//attacker.example.com/share/secret.txt"], profileDir }),
+      ).toThrow(/network UNC and device/);
+      expect(() =>
+        validateUploadPaths({ paths: ["\\\\.\\pipe\\amadeus"], profileDir }),
+      ).toThrow(/network UNC and device/);
+      expect(() => validateUploadPaths({ paths: [profileCookies], profileDir })).toThrow(
+        /blocked by path policy/,
+      );
+      expect(() => validateUploadPaths({ paths: [subDir], profileDir })).toThrow(/regular file/);
+      expect(() =>
+        validateUploadPaths({ paths: [path.join(tmpRoot, "missing.txt")], profileDir }),
+      ).toThrow(/does not exist/);
+      expect(() =>
+        validateUploadPaths({
+          paths: [okFile],
+          profileDir,
+          uploadConfig: { maxFileBytes: 5 },
+        }),
+      ).toThrow(/per-file limit/);
+      expect(() =>
+        validateUploadPaths({
+          paths: [okFile, okFile],
+          profileDir,
+          uploadConfig: { maxTotalBytes: 20 },
+        }),
+      ).toThrow(/Total upload size/);
+      expect(() =>
+        validateUploadPaths({
+          paths: [okFile, okFile],
+          profileDir,
+          uploadConfig: { maxFiles: 1 },
+        }),
+      ).toThrow(/Too many upload files/);
+
+      const linkPath = path.join(tmpRoot, "innocent.txt");
+      let symlinkCreated = false;
+      try {
+        await symlink(envFile, linkPath);
+        symlinkCreated = true;
+      } catch {
+        symlinkCreated = false;
+      }
+      if (symlinkCreated) {
+        expect(() => validateUploadPaths({ paths: [linkPath], profileDir })).toThrow(
+          /blocked by path policy/,
+        );
+      }
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("EmbeddedCdpBackend 支持 url 直链 Cookie 流式下载、ref CDP 下载与降级提示，以及双模式文件上传", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "amadeus-browser-emb-xfer-"));
+    const downloadDir = path.join(tmpRoot, "downloads");
+    const uploadFile = path.join(tmpRoot, "submission.txt");
+    await writeFile(uploadFile, "assignment content");
+
+    let seenCookieHeader = "";
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        seenCookieHeader = req.headers.get("cookie") ?? "";
+        return new Response("pdf-bytes-here", {
+          status: 200,
+          headers: {
+            "content-type": "application/pdf",
+            "content-disposition": 'attachment; filename="lecture.pdf"',
+          },
+        });
+      },
+    });
+
+    try {
+      const origin = `http://127.0.0.1:${server.port}`;
+      const listeners = new Map<string, Set<(payload: unknown) => void>>();
+      const commands: Array<{ readonly method: string; readonly params?: Record<string, unknown> }> = [];
+      let supportBrowserDownloadBehavior = true;
+      let supportPageDownloadBehavior = true;
+      let stagedDirFromCdp = "";
+      let nextBegunDownloadUrl = `${origin}/export.csv`;
+      let suppressDownloadComplete = false;
+      let failResolveNode = false;
+      let uploadNodeIsInput = true;
+      let tabUrl = `${origin}/course`;
+
+      const emit = (ev: string, payload: unknown): void => {
+        for (const fn of listeners.get(ev) ?? []) fn(payload);
+      };
+
+      const cdp: CdpSessionLike = {
+        on(ev, fn) {
+          let set = listeners.get(ev);
+          if (!set) {
+            set = new Set();
+            listeners.set(ev, set);
+          }
+          set.add(fn);
+        },
+        off(ev, fn) {
+          listeners.get(ev)?.delete(fn);
+        },
+        async send(method, params) {
+          commands.push({ method, ...(params ? { params } : {}) });
+          if (method === "Network.getCookies") {
+            return { cookies: [{ name: "session", value: "emb_cookie_123" }] };
+          }
+          if (method === "Page.getFrameTree") {
+            return { frameTree: { frame: { id: "frame-tab-e1" }, childFrames: [] } };
+          }
+          if (method === "Browser.setDownloadBehavior") {
+            if (!supportBrowserDownloadBehavior) {
+              throw new Error("Browser.setDownloadBehavior not supported");
+            }
+            if (typeof params?.["downloadPath"] === "string") {
+              stagedDirFromCdp = params["downloadPath"];
+            }
+            return {};
+          }
+          if (method === "Page.setDownloadBehavior") {
+            if (!supportPageDownloadBehavior) {
+              throw new Error("Page.setDownloadBehavior not supported");
+            }
+            if (typeof params?.["downloadPath"] === "string") {
+              stagedDirFromCdp = params["downloadPath"];
+            }
+            return {};
+          }
+          if (method === "Accessibility.getFullAXTree") {
+            return {
+              nodes: [
+                { nodeId: "r", role: { value: "RootWebArea" }, childIds: ["b1", "u1"] },
+                { nodeId: "b1", role: { value: "button" }, name: { value: "Export CSV" }, backendDOMNodeId: 71 },
+                { nodeId: "u1", role: { value: "button" }, name: { value: "Upload File" }, backendDOMNodeId: 72 },
+              ],
+            };
+          }
+          if (method === "DOM.resolveNode") {
+            if (failResolveNode) {
+              throw new Error("Node detached");
+            }
+            const bid = typeof params?.["backendNodeId"] === "number" ? params["backendNodeId"] : 0;
+            return { object: { objectId: `oid-${bid}` } };
+          }
+          if (method === "DOM.getBoxModel") {
+            return { model: { content: [10, 20, 110, 20, 110, 60, 10, 60] } };
+          }
+          if (method === "Runtime.callFunctionOn") {
+            const fnDecl = typeof params?.["functionDeclaration"] === "string" ? params["functionDeclaration"] : "";
+            if (fnDecl.includes("isFileInput")) {
+              return { result: { value: { connected: true, isFileInput: uploadNodeIsInput } } };
+            }
+            return { result: { value: { ok: true } } };
+          }
+          if (method === "Input.dispatchMouseEvent" && params?.["type"] === "mouseReleased") {
+            if (stagedDirFromCdp.length > 0 && listeners.get("Browser.downloadWillBegin")?.size) {
+              const guid = "dl-guid-1";
+              const diskFilename = supportBrowserDownloadBehavior ? guid : "grades.csv";
+              void writeFile(path.join(stagedDirFromCdp, diskFilename), "col1,col2\n1,2\n").then(() => {
+                emit("Browser.downloadWillBegin", {
+                  frameId: "frame-other-tab",
+                  guid: "foreign-guid",
+                  url: `${origin}/foreign.csv`,
+                  suggestedFilename: "foreign.csv",
+                });
+                emit("Browser.downloadWillBegin", {
+                  frameId: "frame-tab-e1",
+                  guid,
+                  url: nextBegunDownloadUrl,
+                  suggestedFilename: "grades.csv",
+                });
+                if (!suppressDownloadComplete) {
+                  emit("Browser.downloadProgress", {
+                    guid,
+                    totalBytes: 14,
+                    receivedBytes: 14,
+                    state: "completed",
+                  });
+                }
+              });
+            }
+            if (listeners.get("Page.fileChooserOpened")?.size) {
+              queueMicrotask(() => {
+                emit("Page.fileChooserOpened", { backendNodeId: 99, mode: "selectSingle" });
+              });
+            }
+            return {};
+          }
+          return {};
+        },
+        async detach() {
+          listeners.clear();
+        },
+      };
+
+      const tabAdapter: EmbeddedBrowserTabAdapter = {
+        tabId: "e1",
+        getUrl: () => tabUrl,
+        getTitle: () => "Course",
+        isClosed: () => false,
+        focus: async () => {},
+        close: async () => {},
+        getCdpSession: async () => cdp,
+      };
+      const hostAdapter: EmbeddedBrowserHostAdapter = {
+        listTabs: () => [tabAdapter],
+        createTab: async () => tabAdapter,
+      };
+
+      const backend = new EmbeddedCdpBackend({
+        hostAdapter,
+        policy: { allowedLocalOrigins: [origin] },
+        download: { downloadDir },
+      });
+
+      await backend.ensureRunning("headless");
+      const snap = await backend.snapshot("e1");
+      const exportRef = /button "Export CSV" \[ref=(g\d+_e\d+)\]/.exec(snap.treeText)?.[1];
+      const uploadRef = /button "Upload File" \[ref=(g\d+_e\d+)\]/.exec(snap.treeText)?.[1];
+      expect(exportRef).toBeDefined();
+      expect(uploadRef).toBeDefined();
+
+      const urlDl = await backend.download({ url: `${origin}/files/lecture.pdf`, tabId: "e1" });
+      expect(seenCookieHeader).toBe("session=emb_cookie_123");
+      expect(urlDl.filename).toBe("lecture.pdf");
+      expect(await readFile(urlDl.path, "utf8")).toBe("pdf-bytes-here");
+
+      const refDl = await backend.download({ ref: exportRef!, tabId: "e1" });
+      expect(refDl.filename).toBe("grades.csv");
+      expect(await readFile(refDl.path, "utf8")).toBe("col1,col2\n1,2\n");
+      expect(
+        commands.some(
+          (c) => c.method === "Browser.setDownloadBehavior" && c.params?.["behavior"] === "default",
+        ),
+      ).toBe(true);
+
+      nextBegunDownloadUrl = "http://192.168.1.88/secret.csv";
+      await expectReject(
+        backend.download({ ref: exportRef!, tabId: "e1" }),
+        /unapproved private address is disallowed/,
+      );
+      nextBegunDownloadUrl = `${origin}/export.csv`;
+
+      suppressDownloadComplete = true;
+      await expectReject(
+        backend.download({ ref: exportRef!, tabId: "e1", timeoutMs: 80 }),
+        /Timed out/,
+      );
+      expect(
+        commands.some((c) => c.method === "Browser.cancelDownload" && c.params?.["guid"] === "dl-guid-1"),
+      ).toBe(true);
+      suppressDownloadComplete = false;
+
+      failResolveNode = true;
+      await expectReject(
+        backend.download({ ref: exportRef!, tabId: "e1" }),
+        /Node detached/,
+      );
+      failResolveNode = false;
+      expect((await readdir(downloadDir)).some((n) => n.startsWith(".stage-"))).toBe(false);
+
+      supportBrowserDownloadBehavior = false;
+      const pageFallbackDl = await backend.download({ ref: exportRef!, tabId: "e1" });
+      expect(pageFallbackDl.filename).toBe("grades (1).csv");
+      expect(
+        commands.some(
+          (c) => c.method === "Page.setDownloadBehavior" && c.params?.["behavior"] === "allow",
+        ),
+      ).toBe(true);
+
+      supportPageDownloadBehavior = false;
+      await expectReject(
+        backend.download({ ref: exportRef!, tabId: "e1" }),
+        /does not support Browser\/Page\.setDownloadBehavior/,
+      );
+
+      uploadNodeIsInput = true;
+      const upDirect = await backend.uploadFiles({ ref: uploadRef!, paths: [uploadFile], tabId: "e1" });
+      expect(upDirect.files[0]?.filename).toBe("submission.txt");
+      expect(
+        commands.some(
+          (c) => c.method === "DOM.setFileInputFiles" && c.params?.["backendNodeId"] === 72,
+        ),
+      ).toBe(true);
+
+      uploadNodeIsInput = false;
+      const upChooser = await backend.uploadFiles({ ref: uploadRef!, paths: [uploadFile], tabId: "e1" });
+      expect(upChooser.files[0]?.filename).toBe("submission.txt");
+      expect(
+        commands.some(
+          (c) => c.method === "DOM.setFileInputFiles" && c.params?.["backendNodeId"] === 99,
+        ),
+      ).toBe(true);
+      expect(
+        commands.some(
+          (c) =>
+            c.method === "Page.setInterceptFileChooserDialog" && c.params?.["enabled"] === false,
+        ),
+      ).toBe(true);
+
+      tabUrl = "about:blank";
+      await backend.dispose();
+    } finally {
+      await server.stop(true);
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("SessionHost 权限与契约集成：常规下载免审批、私网下载 ask、高危后缀与敏感上传硬 deny、合法上传强制审批与意外下载附带", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "amadeus-browser-xfer-host-"));
+    try {
+      const okUpload = path.join(tmpRoot, "report.pdf");
+      const secretEnv = path.join(tmpRoot, ".env");
+      await writeFile(okUpload, "pdf-upload-body");
+      await writeFile(secretEnv, "SECRET=1");
+
+      const backend = new FakeBrowserBackend();
+      backend.running = true;
+      backend.mode = "headless";
+      backend.tabUrls.set("t1", "https://canvas.example.edu/assignments/1?secret=1");
+      backend.nextClickDownload = {
+        tabId: "t1",
+        url: "https://canvas.example.edu/export.csv",
+        path: path.join(tmpRoot, "export.csv"),
+        filename: "export.csv",
+        sizeBytes: 42,
+        mimeType: "text/csv",
+        sha256: "abc123",
+      };
+
+      const { plugin } = createBrowserPluginWithHandle({
+        backend,
+        policy: { allowedDomains: ["canvas.example.edu"] },
+      });
+
+      const { provider, calls } = createScriptedProvider([
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "c_dl_public",
+              name: BROWSER_DOWNLOAD_TOOL_NAME,
+              argumentsDelta: JSON.stringify({ url: "https://canvas.example.edu/files/syllabus.pdf" }),
+            },
+            {
+              type: "tool_call_delta",
+              index: 1,
+              id: "c_dl_private",
+              name: BROWSER_DOWNLOAD_TOOL_NAME,
+              argumentsDelta: JSON.stringify({ url: "http://192.168.1.99/internal.pdf" }),
+            },
+            {
+              type: "tool_call_delta",
+              index: 2,
+              id: "c_dl_exe",
+              name: BROWSER_DOWNLOAD_TOOL_NAME,
+              argumentsDelta: JSON.stringify({
+                url: "https://canvas.example.edu/files/tool",
+                filename: "payload.exe",
+              }),
+            },
+            {
+              type: "tool_call_delta",
+              index: 3,
+              id: "c_up_env",
+              name: BROWSER_UPLOAD_TOOL_NAME,
+              argumentsDelta: JSON.stringify({ ref: "g1_e1", paths: [secretEnv] }),
+            },
+            {
+              type: "tool_call_delta",
+              index: 4,
+              id: "c_up_ok",
+              name: BROWSER_UPLOAD_TOOL_NAME,
+              argumentsDelta: JSON.stringify({ ref: "g1_e1", paths: [okUpload] }),
+            },
+            {
+              type: "tool_call_delta",
+              index: 5,
+              id: "c_click_dl",
+              name: BROWSER_CLICK_TOOL_NAME,
+              argumentsDelta: JSON.stringify({ ref: "g1_e2", intent: "navigate" }),
+            },
+            {
+              type: "tool_call_delta",
+              index: 6,
+              id: "c_dl_ref",
+              name: BROWSER_DOWNLOAD_TOOL_NAME,
+              argumentsDelta: JSON.stringify({ ref: "g1_e2" }),
+            },
+            {
+              type: "tool_call_delta",
+              index: 7,
+              id: "c_dl_both",
+              name: BROWSER_DOWNLOAD_TOOL_NAME,
+              argumentsDelta: JSON.stringify({ url: "https://canvas.example.edu/a.pdf", ref: "g1_e2" }),
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () =>
+          yieldChunks([
+            { type: "text_delta", text: "all transfer checks done" },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "stop" },
+          ]),
+      ]);
+
+      const host = createDefaultSessionHost({
+        sessionId: "browser-xfer",
+        sessionDir: path.join(tmpRoot, "session"),
+        workspaceDir: path.join(tmpRoot, "workspace"),
+        provider,
+        prefixProvider: () => [{ text: "CORE", cacheControl: "ephemeral" }],
+        permissionPolicy: { mode: "default", deny: [], ask: [], allow: [] },
+        contextPressure: { contextWindow: 100_000, maxOutputTokens: 4_000, outputReserveBuffer: 4_000 },
+        loopGuard: { maxIterations: 6, maxTotalTokens: 100_000, maxConsecutiveDuplicates: 3, turnTimeoutMs: 15_000 },
+        plugins: [plugin],
+      });
+
+      const tracker = collectTurnEvents(host);
+      await host.start();
+
+      const t1 = await host.sendMessage({ text: "download and upload" });
+      const f1 = await tracker.waitTurn(t1.turnId);
+      expect(f1.outcome).toBe("completed");
+
+      const systemText = (calls[0]?.system ?? []).map((b) => b.text).join("\n");
+      expect(systemText).toContain('browser_extract(mode: "links")');
+      expect(systemText).toContain("browser_download");
+      expect(systemText).toContain("browser_upload");
+
+      const approvals = tracker.events
+        .filter((e) => e.type === "approval_requested")
+        .map((e) => (e.type === "approval_requested" ? e.request : null))
+        .filter((r): r is NonNullable<typeof r> => r !== null);
+
+      const dlApprovals = approvals.filter((a) => a.toolName === BROWSER_DOWNLOAD_TOOL_NAME);
+      expect(dlApprovals.length).toBe(2);
+      expect(
+        dlApprovals.some(
+          (a) => typeof a.args["url"] === "string" && a.args["url"].includes("192.168.1.99"),
+        ),
+      ).toBe(true);
+      expect(dlApprovals.some((a) => a.args["ref"] === "g1_e2")).toBe(true);
+
+      const bothMsg = (calls[1]?.messages ?? []).find((m) => m.role === "tool" && m.callId === "c_dl_both");
+      expect(bothMsg?.role === "tool" && bothMsg.isError).toBe(true);
+      expect(bothMsg?.role === "tool" && bothMsg.content).toContain("exactly one");
+
+      const upApprovals = approvals.filter((a) => a.toolName === BROWSER_UPLOAD_TOOL_NAME);
+      expect(upApprovals.length).toBe(1);
+      const upReasonText = (upApprovals[0]?.reasons ?? []).join("\n");
+      expect(upReasonText).toContain("report.pdf");
+      expect(upReasonText).toContain("?[query]");
+      expect(upReasonText).not.toContain("secret=1");
+
+      const toolMsgs = calls[1]?.messages ?? [];
+      const exeMsg = toolMsgs.find((m) => m.role === "tool" && m.callId === "c_dl_exe");
+      expect(exeMsg?.role === "tool" && exeMsg.isError).toBe(true);
+      expect(exeMsg?.role === "tool" && exeMsg.content).toContain("Blocked high-risk");
+
+      const envMsg = toolMsgs.find((m) => m.role === "tool" && m.callId === "c_up_env");
+      expect(envMsg?.role === "tool" && envMsg.isError).toBe(true);
+      expect(envMsg?.role === "tool" && envMsg.content).toContain("blocked by path policy");
+
+      const okDlMsg = toolMsgs.find((m) => m.role === "tool" && m.callId === "c_dl_public");
+      expect(okDlMsg?.role === "tool" && okDlMsg.isError).toBe(false);
+      expect(okDlMsg?.role === "tool" && okDlMsg.content).toContain("syllabus.pdf");
+
+      const okUpMsg = toolMsgs.find((m) => m.role === "tool" && m.callId === "c_up_ok");
+      expect(okUpMsg?.role === "tool" && okUpMsg.isError).toBe(false);
+      expect(okUpMsg?.role === "tool" && okUpMsg.content).toContain("report.pdf");
+
+      const clickDlMsg = toolMsgs.find((m) => m.role === "tool" && m.callId === "c_click_dl");
+      expect(clickDlMsg?.role === "tool" && clickDlMsg.isError).toBe(false);
+      expect(clickDlMsg?.role === "tool" && clickDlMsg.content).toContain("export.csv");
+
+      await host.stop();
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

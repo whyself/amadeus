@@ -392,6 +392,25 @@ export type {
   FormattedAxSnapshot,
 } from "./plugins/browser/embedded-cdp-backend.ts";
 export {
+  assertDownloadExtensionAllowed,
+  DEFAULT_BLOCKED_DOWNLOAD_EXTENSIONS,
+  DEFAULT_BROWSER_DOWNLOAD_MAX_BYTES,
+  DEFAULT_BROWSER_DOWNLOAD_MAX_REDIRECTS,
+  DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS,
+  DEFAULT_BROWSER_UPLOAD_MAX_FILE_BYTES,
+  DEFAULT_BROWSER_UPLOAD_MAX_FILES,
+  DEFAULT_BROWSER_UPLOAD_MAX_TOTAL_BYTES,
+  downloadUrlWithCookies,
+  finalizeStagedFileToDownloadDir,
+  inferMimeTypeFromFilename,
+  isValidHttpReferer,
+  parseContentDispositionFilename,
+  resolveDefaultDownloadDir,
+  sanitizeDownloadFilename,
+  validateUploadPaths,
+} from "./plugins/browser/file-transfer.ts";
+export type { BrowserDownloadFetchLike } from "./plugins/browser/file-transfer.ts";
+export {
   annotateAriaSnapshot,
   DEFAULT_AUTH_WAIT_TIMEOUT_MS,
   DEFAULT_BROWSER_ACTION_TIMEOUT_MS,
@@ -411,6 +430,7 @@ export type {
 } from "./plugins/browser/playwright-cdp-backend.ts";
 export {
   BROWSER_CLICK_TOOL_NAME,
+  BROWSER_DOWNLOAD_TOOL_NAME,
   BROWSER_EXTRACT_TOOL_NAME,
   BROWSER_FILL_TOOL_NAME,
   BROWSER_NAVIGATE_TOOL_NAME,
@@ -419,6 +439,7 @@ export {
   BROWSER_SCREENSHOT_TOOL_NAME,
   BROWSER_SNAPSHOT_TOOL_NAME,
   BROWSER_TABS_TOOL_NAME,
+  BROWSER_UPLOAD_TOOL_NAME,
   createBrowserPlugin,
   createBrowserPluginWithHandle,
 } from "./plugins/browser/plugin.ts";
@@ -451,6 +472,9 @@ export type {
   BrowserClickIntent,
   BrowserClickParams,
   BrowserClickResult,
+  BrowserDownloadConfig,
+  BrowserDownloadParams,
+  BrowserDownloadResult,
   BrowserExtractedItem,
   BrowserExtractMode,
   BrowserFillParams,
@@ -474,6 +498,10 @@ export type {
   BrowserTabGroupConfig,
   BrowserTabGroupStatus,
   BrowserTabSummary,
+  BrowserUploadConfig,
+  BrowserUploadedFileSummary,
+  BrowserUploadParams,
+  BrowserUploadResult,
   BrowserWaitUntil,
   ChromeCdpConfig,
   DomExtractFilter,

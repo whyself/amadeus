@@ -1,5 +1,6 @@
 import type { ImageInput } from "../../core/types.ts";
 import type { HostPlugin } from "../../host/types.ts";
+import type { PathPolicyConfig } from "../../runtime/types.ts";
 
 export type BrowserLaunchMode = "headless" | "headed";
 
@@ -38,6 +39,19 @@ export interface BrowserPolicyConfig {
   readonly allowPrivateNetwork?: boolean;
 }
 
+export interface BrowserDownloadConfig {
+  readonly downloadDir?: string;
+  readonly maxFileBytes?: number;
+  readonly maxRedirects?: number;
+  readonly blockedExtensions?: readonly string[];
+}
+
+export interface BrowserUploadConfig {
+  readonly maxFiles?: number;
+  readonly maxFileBytes?: number;
+  readonly maxTotalBytes?: number;
+}
+
 export interface ChromeCdpConfig {
   readonly executablePath?: string;
   readonly profileDir: string;
@@ -48,6 +62,9 @@ export interface ChromeCdpConfig {
   readonly maxSnapshotChars?: number;
   readonly tabGroup?: BrowserTabGroupConfig;
   readonly policy?: BrowserPolicyConfig;
+  readonly download?: BrowserDownloadConfig;
+  readonly upload?: BrowserUploadConfig;
+  readonly pathPolicy?: PathPolicyConfig;
 }
 
 export interface BrowserTabSummary {
@@ -134,6 +151,44 @@ export interface BrowserClickParams {
   readonly intent?: BrowserClickIntent;
 }
 
+export interface BrowserDownloadParams {
+  readonly url?: string;
+  readonly ref?: string;
+  readonly tabId?: string;
+  readonly filename?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface BrowserDownloadResult {
+  readonly tabId: string;
+  readonly url: string;
+  readonly path: string;
+  readonly filename: string;
+  readonly sizeBytes: number;
+  readonly mimeType: string;
+  readonly sha256: string;
+}
+
+export interface BrowserUploadParams {
+  readonly ref: string;
+  readonly paths: readonly string[];
+  readonly tabId?: string;
+}
+
+export interface BrowserUploadedFileSummary {
+  readonly path: string;
+  readonly filename: string;
+  readonly sizeBytes: number;
+}
+
+export interface BrowserUploadResult {
+  readonly tabId: string;
+  readonly url: string;
+  readonly title: string;
+  readonly ref: string;
+  readonly files: readonly BrowserUploadedFileSummary[];
+}
+
 export interface BrowserClickResult {
   readonly tabId: string;
   readonly url: string;
@@ -141,6 +196,7 @@ export interface BrowserClickResult {
   readonly ref: string;
   readonly action: "click" | "hover";
   readonly targetLabel: string;
+  readonly download?: BrowserDownloadResult;
 }
 
 export interface BrowserFillParams {
@@ -223,6 +279,8 @@ export interface BrowserBackend {
   clickByRef(params: BrowserClickParams, signal?: AbortSignal): Promise<BrowserClickResult>;
   fillByRef(params: BrowserFillParams, signal?: AbortSignal): Promise<BrowserFillResult>;
   pressKeyOrScroll(params: BrowserPressKeyParams, signal?: AbortSignal): Promise<BrowserPressKeyResult>;
+  download(params: BrowserDownloadParams, signal?: AbortSignal): Promise<BrowserDownloadResult>;
+  uploadFiles(params: BrowserUploadParams, signal?: AbortSignal): Promise<BrowserUploadResult>;
   requestHumanAuth(
     params: BrowserRequestAuthParams,
     onPromptReady: (info: { readonly loginUrl: string; readonly reason?: string }) => void,
@@ -267,6 +325,9 @@ export interface EmbeddedCdpConfig {
   readonly maxImageBytes?: number;
   readonly maxSnapshotChars?: number;
   readonly policy?: BrowserPolicyConfig;
+  readonly download?: BrowserDownloadConfig;
+  readonly upload?: BrowserUploadConfig;
+  readonly pathPolicy?: PathPolicyConfig;
 }
 
 export interface BrowserPluginOptions {
@@ -274,6 +335,9 @@ export interface BrowserPluginOptions {
   readonly embedded?: EmbeddedCdpConfig;
   readonly backend?: BrowserBackend;
   readonly policy?: BrowserPolicyConfig;
+  readonly download?: BrowserDownloadConfig;
+  readonly upload?: BrowserUploadConfig;
+  readonly pathPolicy?: PathPolicyConfig;
   readonly onError?: (source: string, error: unknown) => void;
 }
 
