@@ -377,6 +377,12 @@ export function createMcpPluginWithHandle(options: McpPluginOptions): McpPluginH
         onStatusChange: (event) => {
           options.onStatusChange?.(event);
           if (!hostApi) return;
+          hostApi.emitPluginEvent("mcp.server_status_changed", {
+            serverId: event.serverId,
+            prev: event.prev,
+            next: event.next,
+            ...(event.error !== undefined ? { error: event.error } : {}),
+          });
           if (event.next === "auth_required") {
             hostApi.notify({
               level: "action_required",
@@ -403,9 +409,44 @@ export function createMcpPluginWithHandle(options: McpPluginOptions): McpPluginH
         },
         onToolsChanged: (serverId) => {
           options.onToolsChanged?.(serverId);
+          if (!hostApi) return;
+          const view = manager.getServerView(serverId);
+          hostApi.emitPluginEvent("mcp.tools_changed", {
+            serverId,
+            toolCount: view?.toolCount ?? 0,
+          });
         },
       });
       activeManager = manager;
+
+      api.registerPluginEventSchema({
+        topic: "mcp.server_status_changed",
+        description: "Emitted when an MCP server changes connection or authentication status.",
+        subscribable: true,
+        payloadSchema: {
+          type: "object",
+          properties: {
+            serverId: { type: "string" },
+            prev: { type: "string" },
+            next: { type: "string" },
+            error: { type: "string" },
+          },
+          required: ["serverId", "prev", "next"],
+        },
+      });
+      api.registerPluginEventSchema({
+        topic: "mcp.tools_changed",
+        description: "Emitted when an MCP server updates its published tool catalog.",
+        subscribable: true,
+        payloadSchema: {
+          type: "object",
+          properties: {
+            serverId: { type: "string" },
+            toolCount: { type: "number" },
+          },
+          required: ["serverId", "toolCount"],
+        },
+      });
 
       api.onHostEvent((event) => {
         if (event.type === "context_relieved") {

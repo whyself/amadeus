@@ -3,6 +3,14 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import type { SessionSegmentEvents } from "../../session/types.ts";
 import { formatSegmentForHistoryIndex } from "./cleaner.ts";
+import {
+  DEFAULT_EXTERNAL_READ_PAGE_CHARS,
+  EXTERNAL_BUILTIN_SOURCE_PLUGIN_PREFIX,
+  externalSourcePluginName,
+  MAX_EXTERNAL_READ_PAGE_CHARS,
+  parseExternalAgentFromSourcePlugin,
+} from "./external/types.ts";
+import type { ExternalAgentId, ExternalSyncStateRow } from "./external/types.ts";
 import { assertSafeManagedPath, getHistoryDbPath, tokenizeZhEn } from "./storage.ts";
 import {
   DEFAULT_HISTORY_DECAY_FLOOR,
@@ -12,6 +20,8 @@ import {
 import type {
   HistoryDocumentInput,
   HistoryIndexStats,
+  HistoryReadDocOptions,
+  HistoryReadDocResult,
   HistorySearchHit,
   HistorySearchOptions,
   HistorySourceType,
@@ -32,11 +42,42 @@ interface CandidateRow {
   readonly source_ref: string;
   readonly title: string;
   readonly raw_body: string;
+  readonly agent: string | null;
+  readonly project: string | null;
   readonly raw_bm25: number;
+}
+
+interface StoredDocRow {
+  readonly doc_id: string;
+  readonly source_type: string;
+  readonly source_plugin: string;
+  readonly valid_from_ms: number;
+  readonly source_ref: string;
+  readonly title: string;
+  readonly raw_body: string;
+  readonly agent: string | null;
+  readonly project: string | null;
+}
+
+interface SyncStateDbRow {
+  readonly agent: string;
+  readonly session_id: string;
+  readonly doc_id: string;
+  readonly candidate_path: string;
+  readonly parser_version: number;
+  readonly file_mtime_ms: number;
+  readonly file_size: number;
+  readonly meta_signature: string;
+  readonly synced_at_ms: number;
+  readonly valid_from_ms: number | null;
 }
 
 function escapeFtsToken(token: string): string {
   return `"${token.replace(/"/g, '""')}"`;
+}
+
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, "\\$&");
 }
 
 function buildFtsMatchQuery(query: string): {
@@ -170,19 +211,50 @@ export class MindHistoryIndex {
           valid_from_ms INTEGER NOT NULL,
           source_ref TEXT NOT NULL,
           title TEXT NOT NULL,
-          raw_body TEXT NOT NULL
+          raw_body TEXT NOT NULL,
+          agent TEXT,
+          project TEXT
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
           doc_id UNINDEXED,
           title_tokens,
           body_tokens
         );
+        CREATE TABLE IF NOT EXISTS external_sync_state (
+          agent TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          doc_id TEXT NOT NULL,
+          candidate_path TEXT NOT NULL,
+          parser_version INTEGER NOT NULL,
+          file_mtime_ms INTEGER NOT NULL,
+          file_size INTEGER NOT NULL,
+          meta_signature TEXT NOT NULL DEFAULT '',
+          synced_at_ms INTEGER NOT NULL,
+          PRIMARY KEY (agent, session_id)
+        );
       `);
+      this.migrateSchema(db);
     } catch (error) {
       db.close(false);
       throw error;
     }
     this.db = db;
+  }
+
+  private migrateSchema(db: Database): void {
+    const columns = db
+      .query<{ readonly name: string }, []>("PRAGMA table_info(history_docs)")
+      .all();
+    const colSet = new Set(columns.map((col) => col.name));
+    if (!colSet.has("agent")) {
+      db.exec("ALTER TABLE history_docs ADD COLUMN agent TEXT;");
+    }
+    if (!colSet.has("project")) {
+      db.exec("ALTER TABLE history_docs ADD COLUMN project TEXT;");
+    }
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_history_docs_source_agent ON history_docs(source_type, agent);",
+    );
   }
 
   static async open(dataDir: string): Promise<MindHistoryIndex> {
@@ -213,14 +285,18 @@ export class MindHistoryIndex {
     );
     const deleteFts = db.query("DELETE FROM history_fts WHERE doc_id = ?1");
     const upsertMeta = db.query(`
-      INSERT INTO history_docs (doc_id, source_type, source_plugin, valid_from_ms, source_ref, title, raw_body)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+      INSERT INTO history_docs (
+        doc_id, source_type, source_plugin, valid_from_ms, source_ref, title, raw_body, agent, project
+      )
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
       ON CONFLICT(doc_id) DO UPDATE SET
         source_type = excluded.source_type,
         valid_from_ms = excluded.valid_from_ms,
         source_ref = excluded.source_ref,
         title = excluded.title,
-        raw_body = excluded.raw_body
+        raw_body = excluded.raw_body,
+        agent = excluded.agent,
+        project = excluded.project
     `);
     const insertFts = db.query(
       "INSERT INTO history_fts (doc_id, title_tokens, body_tokens) VALUES (?1, ?2, ?3)",
@@ -246,6 +322,8 @@ export class MindHistoryIndex {
           doc.sourceRef,
           doc.title,
           doc.body,
+          doc.agent ?? null,
+          doc.project ?? null,
         );
         insertFts.run(doc.docId, titleTokens, bodyTokens);
         count++;
@@ -254,6 +332,156 @@ export class MindHistoryIndex {
     });
 
     return tx(docs);
+  }
+
+  upsertExternalSession(doc: HistoryDocumentInput, syncState: ExternalSyncStateRow): void {
+    const db = this.requireDb();
+    const checkOwner = db.query<{ readonly source_plugin: string }, [string]>(
+      "SELECT source_plugin FROM history_docs WHERE doc_id = ?1",
+    );
+    const deleteFts = db.query("DELETE FROM history_fts WHERE doc_id = ?1");
+    const upsertMeta = db.query(`
+      INSERT INTO history_docs (
+        doc_id, source_type, source_plugin, valid_from_ms, source_ref, title, raw_body, agent, project
+      )
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+      ON CONFLICT(doc_id) DO UPDATE SET
+        source_type = excluded.source_type,
+        valid_from_ms = excluded.valid_from_ms,
+        source_ref = excluded.source_ref,
+        title = excluded.title,
+        raw_body = excluded.raw_body,
+        agent = excluded.agent,
+        project = excluded.project
+    `);
+    const insertFts = db.query(
+      "INSERT INTO history_fts (doc_id, title_tokens, body_tokens) VALUES (?1, ?2, ?3)",
+    );
+    const upsertState = db.query(`
+      INSERT INTO external_sync_state (
+        agent, session_id, doc_id, candidate_path, parser_version, file_mtime_ms, file_size, meta_signature, synced_at_ms
+      )
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+      ON CONFLICT(agent, session_id) DO UPDATE SET
+        doc_id = excluded.doc_id,
+        candidate_path = excluded.candidate_path,
+        parser_version = excluded.parser_version,
+        file_mtime_ms = excluded.file_mtime_ms,
+        file_size = excluded.file_size,
+        meta_signature = excluded.meta_signature,
+        synced_at_ms = excluded.synced_at_ms
+    `);
+
+    const titleTokens = tokenizeZhEn(doc.title).join(" ");
+    const bodyTokens = tokenizeZhEn(doc.body).join(" ");
+
+    const tx = db.transaction(() => {
+      const existing = checkOwner.get(doc.docId);
+      if (existing && existing.source_plugin !== doc.sourcePlugin) {
+        throw new Error(
+          `文档 "${doc.docId}" 归属 "${existing.source_plugin}"，拒绝 "${doc.sourcePlugin}" 越权覆写。`,
+        );
+      }
+      deleteFts.run(doc.docId);
+      upsertMeta.run(
+        doc.docId,
+        doc.sourceType,
+        doc.sourcePlugin,
+        Math.floor(doc.validFromMs),
+        doc.sourceRef,
+        doc.title,
+        doc.body,
+        doc.agent ?? null,
+        doc.project ?? null,
+      );
+      insertFts.run(doc.docId, titleTokens, bodyTokens);
+      upsertState.run(
+        syncState.agent,
+        syncState.sessionId,
+        syncState.docId,
+        syncState.candidatePath,
+        syncState.parserVersion,
+        Math.floor(syncState.fileMtimeMs),
+        Math.floor(syncState.fileSize),
+        syncState.metaSignature,
+        Math.floor(syncState.syncedAtMs),
+      );
+    });
+
+    tx();
+  }
+
+  removeExternalSession(agent: ExternalAgentId, sessionId: string, docId: string): boolean {
+    const db = this.requireDb();
+    const expectedPlugin = externalSourcePluginName(agent);
+    const deleteMeta = db.query(
+      "DELETE FROM history_docs WHERE doc_id = ?1 AND source_plugin = ?2",
+    );
+    const deleteFts = db.query("DELETE FROM history_fts WHERE doc_id = ?1");
+    const deleteState = db.query(
+      "DELETE FROM external_sync_state WHERE agent = ?1 AND session_id = ?2",
+    );
+
+    const tx = db.transaction(() => {
+      const metaRes = deleteMeta.run(docId, expectedPlugin);
+      if (metaRes.changes > 0) {
+        deleteFts.run(docId);
+      }
+      const stateRes = deleteState.run(agent, sessionId);
+      return metaRes.changes > 0 || stateRes.changes > 0;
+    });
+
+    return tx();
+  }
+
+  listExternalSyncStates(agent?: ExternalAgentId): ExternalSyncStateRow[] {
+    const db = this.requireDb();
+    const rows = agent
+      ? db
+          .query<SyncStateDbRow, [string]>(
+            `
+              SELECT
+                s.agent, s.session_id, s.doc_id, s.candidate_path, s.parser_version,
+                s.file_mtime_ms, s.file_size, s.meta_signature, s.synced_at_ms,
+                d.valid_from_ms
+              FROM external_sync_state s
+              LEFT JOIN history_docs d ON d.doc_id = s.doc_id
+              WHERE s.agent = ?1
+            `,
+          )
+          .all(agent)
+      : db
+          .query<SyncStateDbRow, []>(
+            `
+              SELECT
+                s.agent, s.session_id, s.doc_id, s.candidate_path, s.parser_version,
+                s.file_mtime_ms, s.file_size, s.meta_signature, s.synced_at_ms,
+                d.valid_from_ms
+              FROM external_sync_state s
+              LEFT JOIN history_docs d ON d.doc_id = s.doc_id
+            `,
+          )
+          .all();
+
+    const results: ExternalSyncStateRow[] = [];
+    for (const row of rows) {
+      if (row.agent !== "claude-code" && row.agent !== "codex" && row.agent !== "agy") {
+        continue;
+      }
+      results.push({
+        agent: row.agent,
+        sessionId: row.session_id,
+        docId: row.doc_id,
+        candidatePath: row.candidate_path,
+        parserVersion: row.parser_version,
+        fileMtimeMs: row.file_mtime_ms,
+        fileSize: row.file_size,
+        metaSignature: row.meta_signature,
+        syncedAtMs: row.synced_at_ms,
+        ...(row.valid_from_ms !== null ? { validFromMs: row.valid_from_ms } : {}),
+      });
+    }
+    return results;
   }
 
   removeDocuments(docIds: readonly string[], requiredSourcePlugin?: string): number {
@@ -323,60 +551,94 @@ export class MindHistoryIndex {
       return [];
     }
 
-    const limit = Math.max(
-      1,
-      Math.min(MAX_SEARCH_LIMIT, Math.floor(options.limit ?? DEFAULT_SEARCH_LIMIT)),
-    );
-    const nowMs = options.nowMs ?? Date.now();
+    if (options.sourceTypes !== undefined && options.sourceTypes.length === 0) {
+      return [];
+    }
+
     const filterTypes =
       options.sourceTypes && options.sourceTypes.length > 0
         ? [...new Set(options.sourceTypes)]
         : null;
 
-    let rows: CandidateRow[];
-    if (filterTypes) {
-      const placeholders = filterTypes.map((_, i) => `?${i + 3}`).join(", ");
-      const sql = `
-        SELECT
-          d.doc_id,
-          d.source_type,
-          d.source_plugin,
-          d.valid_from_ms,
-          d.source_ref,
-          d.title,
-          d.raw_body,
-          bm25(history_fts, 0.0, 2.0, 1.0) AS raw_bm25
-        FROM history_fts
-        JOIN history_docs d ON d.doc_id = history_fts.doc_id
-        WHERE history_fts MATCH ?1
-          AND d.source_type IN (${placeholders})
-        ORDER BY raw_bm25 ASC
-        LIMIT ?2
-      `;
-      rows = db
-        .query<CandidateRow, (string | number)[]>(sql)
-        .all(built.matchExpr, MAX_FTS_CANDIDATES, ...filterTypes);
-    } else {
-      const sql = `
-        SELECT
-          d.doc_id,
-          d.source_type,
-          d.source_plugin,
-          d.valid_from_ms,
-          d.source_ref,
-          d.title,
-          d.raw_body,
-          bm25(history_fts, 0.0, 2.0, 1.0) AS raw_bm25
-        FROM history_fts
-        JOIN history_docs d ON d.doc_id = history_fts.doc_id
-        WHERE history_fts MATCH ?1
-        ORDER BY raw_bm25 ASC
-        LIMIT ?2
-      `;
-      rows = db
-        .query<CandidateRow, [string, number]>(sql)
-        .all(built.matchExpr, MAX_FTS_CANDIDATES);
+    if (options.agent && filterTypes && !filterTypes.includes("external_harness")) {
+      return [];
     }
+
+    if (
+      options.agent &&
+      options.allowedBuiltinExternalAgents !== undefined &&
+      !options.allowedBuiltinExternalAgents.includes(options.agent)
+    ) {
+      return [];
+    }
+
+    const limit = Math.max(
+      1,
+      Math.min(MAX_SEARCH_LIMIT, Math.floor(options.limit ?? DEFAULT_SEARCH_LIMIT)),
+    );
+    const nowMs = options.nowMs ?? Date.now();
+
+    const whereClauses: string[] = ["history_fts MATCH ?1"];
+    const params: (string | number)[] = [built.matchExpr];
+    const pushParam = (val: string | number): string => {
+      params.push(val);
+      return `?${params.length}`;
+    };
+
+    if (filterTypes) {
+      const placeholders = filterTypes.map((item) => pushParam(item)).join(", ");
+      whereClauses.push(`d.source_type IN (${placeholders})`);
+    }
+
+    if (options.allowedBuiltinExternalAgents !== undefined) {
+      const prefixLike = `${escapeLikePattern(EXTERNAL_BUILTIN_SOURCE_PLUGIN_PREFIX)}%`;
+      const prefixParam = pushParam(prefixLike);
+      const docPrefixParam = pushParam("ext:%");
+      const isBuiltinExpr = `(d.doc_id LIKE ${docPrefixParam} AND d.source_plugin LIKE ${prefixParam} ESCAPE '\\')`;
+      if (options.allowedBuiltinExternalAgents.length === 0) {
+        whereClauses.push(`NOT ${isBuiltinExpr}`);
+      } else {
+        const pluginPlaceholders = options.allowedBuiltinExternalAgents
+          .map((agent) => pushParam(externalSourcePluginName(agent)))
+          .join(", ");
+        whereClauses.push(
+          `(NOT ${isBuiltinExpr} OR d.source_plugin IN (${pluginPlaceholders}))`,
+        );
+      }
+    }
+
+    if (options.agent) {
+      const agentParam = pushParam(options.agent);
+      whereClauses.push(`d.agent = ${agentParam}`);
+    }
+
+    const projectFilter = options.project?.trim();
+    if (projectFilter && projectFilter.length > 0) {
+      const projParam = pushParam(`%${escapeLikePattern(projectFilter.toLowerCase())}%`);
+      whereClauses.push(`LOWER(COALESCE(d.project, '')) LIKE ${projParam} ESCAPE '\\'`);
+    }
+
+    const limitParam = pushParam(MAX_FTS_CANDIDATES);
+    const sql = `
+      SELECT
+        d.doc_id,
+        d.source_type,
+        d.source_plugin,
+        d.valid_from_ms,
+        d.source_ref,
+        d.title,
+        d.raw_body,
+        d.agent,
+        d.project,
+        bm25(history_fts, 0.0, 2.0, 1.0) AS raw_bm25
+      FROM history_fts
+      JOIN history_docs d ON d.doc_id = history_fts.doc_id
+      WHERE ${whereClauses.join(" AND ")}
+      ORDER BY raw_bm25 ASC
+      LIMIT ${limitParam}
+    `;
+
+    const rows = db.query<CandidateRow, (string | number)[]>(sql).all(...params);
 
     const hits: HistorySearchHit[] = [];
     for (const row of rows) {
@@ -395,6 +657,8 @@ export class MindHistoryIndex {
         validFromMs: row.valid_from_ms,
         snippet,
         ...(anchor ? { anchor } : {}),
+        ...(row.agent ? { agent: row.agent } : {}),
+        ...(row.project ? { project: row.project } : {}),
         score,
       });
     }
@@ -407,23 +671,87 @@ export class MindHistoryIndex {
     return hits.slice(0, limit);
   }
 
+  readDocumentPage(
+    docId: string,
+    options?: HistoryReadDocOptions,
+  ): HistoryReadDocResult | null {
+    const db = this.requireDb();
+    const row = db
+      .query<StoredDocRow, [string]>(
+        `
+          SELECT doc_id, source_type, source_plugin, valid_from_ms, source_ref, title, raw_body, agent, project
+          FROM history_docs
+          WHERE doc_id = ?1
+        `,
+      )
+      .get(docId);
+
+    if (!row) {
+      return null;
+    }
+
+    const isBuiltinDoc = row.doc_id.startsWith("ext:");
+    const builtinAgent = isBuiltinDoc ? parseExternalAgentFromSourcePlugin(row.source_plugin) : null;
+    if (
+      builtinAgent &&
+      options?.allowedBuiltinExternalAgents !== undefined &&
+      !options.allowedBuiltinExternalAgents.includes(builtinAgent)
+    ) {
+      return null;
+    }
+
+    const chars = Array.from(row.raw_body);
+    const totalChars = chars.length;
+    const rawOffset = options?.offsetChars ?? 0;
+    const offsetChars = Math.max(0, Math.min(totalChars, Math.floor(rawOffset)));
+    const rawMax = options?.maxChars ?? DEFAULT_EXTERNAL_READ_PAGE_CHARS;
+    const maxChars = Math.max(100, Math.min(MAX_EXTERNAL_READ_PAGE_CHARS, Math.floor(rawMax)));
+    const end = Math.min(totalChars, offsetChars + maxChars);
+    const content = chars.slice(offsetChars, end).join("");
+    const returnedChars = end - offsetChars;
+    const nextOffset = end < totalChars ? end : null;
+
+    return {
+      docId: row.doc_id,
+      sourceType: row.source_type === "external_harness" ? "external_harness" : "session",
+      sourcePlugin: row.source_plugin,
+      sourceRef: row.source_ref,
+      title: row.title,
+      validFromMs: row.valid_from_ms,
+      ...(row.agent ? { agent: row.agent } : {}),
+      ...(row.project ? { project: row.project } : {}),
+      offsetChars,
+      returnedChars,
+      totalChars,
+      nextOffset,
+      content,
+    };
+  }
+
   getStats(): HistoryIndexStats {
     const db = this.requireDb();
     const rows = db
-      .query<{ readonly source_type: string; readonly cnt: number }, []>(
-        "SELECT source_type, COUNT(*) AS cnt FROM history_docs GROUP BY source_type",
+      .query<{ readonly source_type: string; readonly agent: string | null; readonly cnt: number }, []>(
+        "SELECT source_type, agent, COUNT(*) AS cnt FROM history_docs GROUP BY source_type, agent",
       )
       .all();
     let sessionDocuments = 0;
     let externalDocuments = 0;
+    const externalByAgent: Record<string, number> = {};
     for (const row of rows) {
-      if (row.source_type === "session") sessionDocuments = row.cnt;
-      if (row.source_type === "external_harness") externalDocuments = row.cnt;
+      if (row.source_type === "session") {
+        sessionDocuments += row.cnt;
+      } else if (row.source_type === "external_harness") {
+        externalDocuments += row.cnt;
+        const key = row.agent && row.agent.length > 0 ? row.agent : "plugin";
+        externalByAgent[key] = (externalByAgent[key] ?? 0) + row.cnt;
+      }
     }
     return {
       totalDocuments: sessionDocuments + externalDocuments,
       sessionDocuments,
       externalDocuments,
+      ...(Object.keys(externalByAgent).length > 0 ? { externalByAgent } : {}),
     };
   }
 

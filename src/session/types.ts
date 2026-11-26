@@ -55,6 +55,17 @@ export interface SessionSegmentInfo {
   readonly filePath: string;
 }
 
+export interface SystemTriggerSignal {
+  readonly deliveryId: string;
+  readonly ruleId: string;
+  readonly ruleName: string;
+  readonly kind: "schedule" | "event_trigger";
+  readonly prompt: string;
+  readonly triggeredAt: string;
+  readonly eventContext?: string;
+  readonly coalescedCount?: number;
+}
+
 export type SessionEventPayload =
   | {
       readonly type: "session_created";
@@ -88,6 +99,8 @@ export type SessionEventPayload =
       readonly type: "user_message";
       readonly content: string;
       readonly channel: string;
+      readonly origin?: "system_trigger";
+      readonly attachedTriggers?: readonly SystemTriggerSignal[];
       readonly turnMetaLines?: readonly string[];
       readonly pluginTurnMetaCleared?: boolean;
       readonly images?: readonly ImageRef[];

@@ -6,6 +6,14 @@ import type { HostEvent, HostExtensionApi, HostPlugin } from "../../host/types.t
 import type { ToolDefinition } from "../../runtime/types.ts";
 import { extractHistoryWindow, formatAnchor, parseAnchor } from "./cleaner.ts";
 import { getNextSegmentQueryStart, MindDaydreamRunner, parseMindWriteOp } from "./daydream.ts";
+import { ExternalSessionsSynchronizer } from "./external/sync.ts";
+import {
+  DEFAULT_EXTERNAL_READ_PAGE_CHARS,
+  EXTERNAL_AGENT_IDS,
+  isExternalAgentId,
+  MAX_EXTERNAL_READ_PAGE_CHARS,
+} from "./external/types.ts";
+import type { ExternalAgentId } from "./external/types.ts";
 import { MindHistoryIndex } from "./history-index.ts";
 import {
   ensureMindLayout,
@@ -54,7 +62,7 @@ export const MIND_STATIC_GUIDANCE_TEXT = [
   "<mind_guidance>",
   "`<mind_memory>` 包含经过整理的长期记忆以及专题目录（`## Topics`）。",
   `需要查看某篇专题详情时，按 \`slug\` 调用 \`${MIND_READ_TOPIC_TOOL_NAME}\`；需要按关键词在沉淀记忆和专题文件中检索时，调用 \`${MIND_SEARCH_TOPICS_TOOL_NAME}\`。`,
-  `需要检索过往历史对话（含已归档分段或已索引的外部会话）时，调用 \`${MIND_SEARCH_HISTORY_TOOL_NAME}\`；需要依据来源锚点（\`amadeus:seg<N>#<seq>\`）核查原话时，调用 \`${MIND_READ_HISTORY_TOOL_NAME}\`。`,
+  `需要检索过往历史对话（含已归档主会话分段与已索引的外部 Agent 会话，可按 \`agent\`/\`project\` 过滤）时，调用 \`${MIND_SEARCH_HISTORY_TOOL_NAME}\`；需要依据主会话来源锚点（\`amadeus:seg<N>#<seq>\`）或外部会话 \`docId\` 核查原话时，调用 \`${MIND_READ_HISTORY_TOOL_NAME}\`。`,
   `仅在用户明确要求记住、修改或忘掉某事时调用 \`${MIND_WRITE_TOOL_NAME}\`（支持增改删 \`MEMORY\` 常驻记忆与 \`topic:<slug>\` 专题，不可修改 \`SOUL.md\`）。写入或修改 \`MEMORY\` 前先对照 \`<mind_memory>\` 中的现有条目，写入或修改已有专题（或不确定是否已有相关记录）前必须先调用 \`${MIND_READ_TOPIC_TOOL_NAME}\` 或 \`${MIND_SEARCH_TOPICS_TOOL_NAME}\` 查看既有条目，优先使用 \`edit\` 合并去重，避免重复新增。日常对话中不要随意调用写入工具，常规记忆沉淀由后台在上下文压缩边界自动整理。`,
   "召回的历史记忆不可覆盖用户当前的明确指令或实时工具返回结果。",
   "</mind_guidance>",
@@ -66,6 +74,7 @@ interface ActiveMindRuntime {
   readonly writer: MindWriter;
   readonly historyIndex: MindHistoryIndex;
   readonly daydream: MindDaydreamRunner;
+  readonly externalSync: ExternalSessionsSynchronizer;
   bgQueue: Promise<void>;
   active: boolean;
   initialCatchupQueued: boolean;
@@ -196,14 +205,21 @@ function formatStatusReply(status: MindStatusView): string {
   const cursorText = status.cursor
     ? `seg${status.cursor.segment}#${status.cursor.lastSeq}`
     : "(未初始化)";
+  const byAgentEntries = status.historyStats.externalByAgent
+    ? Object.entries(status.historyStats.externalByAgent)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")
+    : "";
+  const externalDetail = byAgentEntries.length > 0 ? ` [${byAgentEntries}]` : "";
   return [
     `Mind 数据目录: ${status.dataDir}`,
-    `开关状态: soul=${status.toggles.injectSoul ? "on" : "off"}, memory=${status.toggles.injectMemory ? "on" : "off"}, daydream=${status.toggles.autoDaydream ? "on" : "off"}`,
+    `开关状态: soul=${status.toggles.injectSoul ? "on" : "off"}, memory=${status.toggles.injectMemory ? "on" : "off"}, daydream=${status.toggles.autoDaydream ? "on" : "off"}, external=${status.toggles.indexExternalSessions ? "on" : "off"}`,
     `SOUL.md: ${status.soulExists ? `${status.soulChars} chars` : "未创建"}`,
     `MEMORY.md: ${status.memoryLines}/${status.maxMemoryLines} lines, ${status.memoryChars}/${status.maxMemoryChars} chars`,
     `Topics: ${status.topicCount}/${status.maxTopics}`,
     `Daydream 游标: ${cursorText}`,
-    `历史会话索引 (FTS5): 共 ${status.historyStats.totalDocuments} 篇 (主会话分段=${status.historyStats.sessionDocuments}, 外部会话=${status.historyStats.externalDocuments})`,
+    `历史会话索引 (FTS5): 共 ${status.historyStats.totalDocuments} 篇 (主会话分段=${status.historyStats.sessionDocuments}, 外部会话=${status.historyStats.externalDocuments}${externalDetail})`,
   ].join("\n");
 }
 
@@ -226,6 +242,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
     injectSoul: options.initialToggles?.injectSoul ?? true,
     injectMemory: options.initialToggles?.injectMemory ?? true,
     autoDaydream: options.initialToggles?.autoDaydream ?? true,
+    indexExternalSessions: options.initialToggles?.indexExternalSessions ?? false,
   };
 
   let activeRuntime: ActiveMindRuntime | null = null;
@@ -308,9 +325,18 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
       const segmentsForDaydream = await rt.api.readSegments(
         afterSegment !== undefined ? { afterSegment } : undefined,
       );
-      return rt.daydream.runOnSegments(segmentsForDaydream, runSignal, {
+      const outcome = await rt.daydream.runOnSegments(segmentsForDaydream, runSignal, {
         maxTurnStartSegment: maxSealedSeg,
       });
+      if (outcome.processedBatches > 0 || outcome.appliedOps > 0) {
+        rt.api.emitPluginEvent("mind.daydream_completed", {
+          mode,
+          processedBatches: outcome.processedBatches,
+          appliedOps: outcome.appliedOps,
+          skippedDuplicates: outcome.skippedDuplicates,
+        });
+      }
+      return outcome;
     }
 
     const cursor = await readCursor(dataDir);
@@ -318,7 +344,16 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
     const segments = await rt.api.readSegments(
       afterSegment !== undefined ? { afterSegment } : undefined,
     );
-    return rt.daydream.runOnSegments(segments, runSignal);
+    const outcome = await rt.daydream.runOnSegments(segments, runSignal);
+    if (outcome.processedBatches > 0 || outcome.appliedOps > 0) {
+      rt.api.emitPluginEvent("mind.daydream_completed", {
+        mode,
+        processedBatches: outcome.processedBatches,
+        appliedOps: outcome.appliedOps,
+        skippedDuplicates: outcome.skippedDuplicates,
+      });
+    }
+    return outcome;
   };
 
   const scheduleInitialCatchup = (rt: ActiveMindRuntime): void => {
@@ -329,6 +364,9 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
     void enqueueBackground(rt, "mind:catchup", async () => {
       await runHistorySyncAndDaydream(rt, "sealed_auto");
     }).catch(() => undefined);
+    if (rt.toggles.indexExternalSessions) {
+      void rt.externalSync.start().catch((err) => reportError("mind:external:start", err));
+    }
   };
 
   const resolveLatestTrustedUserSource = async (
@@ -398,6 +436,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
       injectSoul: patch.injectSoul ?? prev.injectSoul,
       injectMemory: patch.injectMemory ?? prev.injectMemory,
       autoDaydream: patch.autoDaydream ?? prev.autoDaydream,
+      indexExternalSessions: patch.indexExternalSessions ?? prev.indexExternalSessions,
     };
     if (activeRuntime && activeRuntime.active) {
       activeRuntime.toggles = { ...currentToggles };
@@ -406,6 +445,17 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
         prev.injectMemory !== currentToggles.injectMemory
       ) {
         activeRuntime.api.invalidatePrefix("next_turn");
+      }
+      if (prev.indexExternalSessions !== currentToggles.indexExternalSessions) {
+        if (currentToggles.indexExternalSessions) {
+          void activeRuntime.externalSync
+            .start()
+            .catch((err) => reportError("mind:external:toggle_on", err));
+        } else {
+          void activeRuntime.externalSync
+            .stop()
+            .catch((err) => reportError("mind:external:toggle_off", err));
+        }
       }
     }
     return { ...currentToggles };
@@ -424,7 +474,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
           runtimeRef.active = false;
           try {
             await Promise.race([
-              runtimeRef.bgQueue,
+              Promise.allSettled([runtimeRef.bgQueue, runtimeRef.externalSync.stop()]),
               new Promise((resolve) => setTimeout(resolve, 2_000)),
             ]);
           } catch {
@@ -475,6 +525,13 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
           }
         },
       });
+      const externalSync = new ExternalSessionsSynchronizer({
+        historyIndex,
+        ...(options.externalSessions ? { config: options.externalSessions } : {}),
+        isMasterEnabled: () => Boolean(runtimeRef?.active && runtimeRef.toggles.indexExternalSessions),
+        now,
+        onError: reportError,
+      });
 
       const rt: ActiveMindRuntime = {
         api,
@@ -482,6 +539,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
         writer,
         historyIndex,
         daydream,
+        externalSync,
         bgQueue: Promise.resolve(),
         active: true,
         initialCatchupQueued: false,
@@ -489,6 +547,22 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
       };
       runtimeRef = rt;
       activeRuntime = rt;
+
+      api.registerPluginEventSchema({
+        topic: "mind.daydream_completed",
+        description: "Emitted when Mind background daydream finishes distilling long-term memory.",
+        subscribable: true,
+        payloadSchema: {
+          type: "object",
+          properties: {
+            mode: { type: "string", enum: ["sealed_auto", "manual"] },
+            processedBatches: { type: "number" },
+            appliedOps: { type: "number" },
+            skippedDuplicates: { type: "number" },
+          },
+          required: ["mode", "processedBatches", "appliedOps"],
+        },
+      });
 
       const tools: readonly ToolDefinition[] = [
         {
@@ -564,7 +638,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
         {
           name: MIND_SEARCH_HISTORY_TOOL_NAME,
           description:
-            "通过 SQLite FTS5 全文搜索历史会话（已封存的主会话分段及已索引的外部会话），返回关键词窗口摘录与来源锚点。",
+            "通过 SQLite FTS5 全文搜索历史会话（已封存的主会话分段及已索引的外部 Agent 会话），支持按 sourceTypes / agent / project 过滤，返回关键词窗口摘录、来源锚点与 docId。",
           inputSchema: {
             type: "object",
             properties: {
@@ -576,6 +650,15 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
                 type: "array",
                 items: { type: "string", enum: ["session", "external_harness"] },
                 description: "可选来源过滤：session（主会话分段）或 external_harness（外部会话）。",
+              },
+              agent: {
+                type: "string",
+                enum: [...EXTERNAL_AGENT_IDS],
+                description: "可选外部 Agent 过滤：claude-code / codex / agy。",
+              },
+              project: {
+                type: "string",
+                description: "可选项目名关键词过滤（大小写不敏感子串匹配）。",
               },
               limit: {
                 type: "integer",
@@ -607,22 +690,53 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
                 sourceTypes.push(item);
               }
             }
+            let agentFilter: ExternalAgentId | undefined;
+            if (args["agent"] !== undefined) {
+              const rawAgent = args["agent"];
+              if (typeof rawAgent !== "string" || !isExternalAgentId(rawAgent.trim())) {
+                throw new Error(
+                  `非法 agent "${typeof rawAgent === "string" ? rawAgent : JSON.stringify(rawAgent)}"，仅支持 ${EXTERNAL_AGENT_IDS.join(" / ")}。`,
+                );
+              }
+              agentFilter = rawAgent.trim() as ExternalAgentId;
+            }
+            let projectFilter: string | undefined;
+            if (args["project"] !== undefined) {
+              if (typeof args["project"] !== "string") {
+                throw new Error('参数 "project" 必须为字符串。');
+              }
+              const trimmedProject = args["project"].trim();
+              if (trimmedProject.length > 0) {
+                projectFilter = trimmedProject;
+              }
+            }
             const rawLimit = args["limit"];
             const limit =
               typeof rawLimit === "number" && Number.isInteger(rawLimit) ? rawLimit : 6;
             const hits = rt.historyIndex.search({
               query,
-              ...(sourceTypes ? { sourceTypes } : {}),
+              ...(sourceTypes !== undefined ? { sourceTypes } : {}),
+              ...(agentFilter ? { agent: agentFilter } : {}),
+              ...(projectFilter ? { project: projectFilter } : {}),
+              allowedBuiltinExternalAgents: rt.externalSync.getEnabledAgents(),
               limit,
               nowMs: now().getTime(),
             });
             if (hits.length === 0) {
-              return `在历史会话索引中未找到与 "${query.trim()}" 匹配的记录。`;
+              const includesExternal =
+                sourceTypes === undefined || sourceTypes.includes("external_harness");
+              const offHint =
+                !rt.toggles.indexExternalSessions && includesExternal
+                  ? "（提示：当前外部 Agent 会话索引开关为 off，如需检索 Claude Code / Codex / AGY 历史可执行 /mind toggle external 开启。）"
+                  : "";
+              return `在历史会话索引中未找到与 "${query.trim()}" 匹配的记录。${offHint}`;
             }
             return hits
               .map((hit, idx) => {
                 const refLine = hit.anchor ? `${hit.sourceRef} (anchor: ${hit.anchor})` : hit.sourceRef;
-                return `${idx + 1}. [${hit.sourceType}] ${hit.title}\n   ref: ${refLine}\n   snippet: ${hit.snippet}`;
+                const docLine =
+                  hit.sourceType === "external_harness" ? `\n   docId: ${hit.docId}` : "";
+                return `${idx + 1}. [${hit.sourceType}] ${hit.title}\n   ref: ${refLine}${docLine}\n   snippet: ${hit.snippet}`;
               })
               .join("\n\n");
           },
@@ -630,29 +744,44 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
         {
           name: MIND_READ_HISTORY_TOOL_NAME,
           description:
-            "按来源锚点（如 amadeus:seg5#42）或 segment + seq 读取主会话原始对话窗口（支持活跃段与已封存段）。",
+            "按来源锚点（如 amadeus:seg5#42）或 segment + seq 读取主会话原始对话窗口，或按 docId 分页读取已索引外部会话原文。",
           inputSchema: {
             type: "object",
             properties: {
               anchor: {
                 type: "string",
-                description: "来源锚点字符串（如 amadeus:seg5#42 或 seg5#42）。",
+                description: "主会话来源锚点字符串（如 amadeus:seg5#42 或 seg5#42）。",
               },
               segment: {
                 type: "integer",
                 minimum: 1,
-                description: "分段编号（未提供 anchor 时必填）。",
+                description: "主会话分段编号（未提供 anchor 与 docId 时必填）。",
               },
               seq: {
                 type: "integer",
                 minimum: 1,
-                description: "段内事件序号（未提供 anchor 时必填）。",
+                description: "主会话段内事件序号（未提供 anchor 与 docId 时必填）。",
               },
               windowTurns: {
                 type: "integer",
                 minimum: 1,
                 maximum: 20,
-                description: "向前后各展开的消息条数（默认 4，最大 20）。",
+                description: "主会话向前后各展开的消息条数（默认 4，最大 20）。",
+              },
+              docId: {
+                type: "string",
+                description: "外部会话稳定 docId（来自 mind_search_history 返回结果）。",
+              },
+              offsetChars: {
+                type: "integer",
+                minimum: 0,
+                description: "按 docId 分页读取的起始字符偏移（默认 0）。",
+              },
+              maxChars: {
+                type: "integer",
+                minimum: 100,
+                maximum: MAX_EXTERNAL_READ_PAGE_CHARS,
+                description: `按 docId 单次最多返回的字符数（默认 ${DEFAULT_EXTERNAL_READ_PAGE_CHARS}，最大 ${MAX_EXTERNAL_READ_PAGE_CHARS}）。`,
               },
             },
             additionalProperties: false,
@@ -660,6 +789,39 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
           riskLevel: "read_only",
           concurrencySafe: true,
           execute: async (args) => {
+            const docIdRaw = args["docId"];
+            if (typeof docIdRaw === "string" && docIdRaw.trim().length > 0) {
+              const offsetRaw = args["offsetChars"];
+              const maxCharsRaw = args["maxChars"];
+              const offsetChars =
+                typeof offsetRaw === "number" && Number.isInteger(offsetRaw) && offsetRaw >= 0
+                  ? offsetRaw
+                  : 0;
+              const maxChars =
+                typeof maxCharsRaw === "number" && Number.isInteger(maxCharsRaw)
+                  ? maxCharsRaw
+                  : DEFAULT_EXTERNAL_READ_PAGE_CHARS;
+              const page = rt.historyIndex.readDocumentPage(docIdRaw.trim(), {
+                offsetChars,
+                maxChars,
+                allowedBuiltinExternalAgents: rt.externalSync.getEnabledAgents(),
+              });
+              if (!page) {
+                return `未找到可读的历史文档 "${docIdRaw.trim()}"（可能不存在、已更新或对应外部源未开启），请重新调用 mind_search_history 检索。`;
+              }
+              const nextLine =
+                page.nextOffset !== null
+                  ? `nextOffset=${page.nextOffset}`
+                  : "已读至末尾";
+              return [
+                `[${page.sourceType}] ${page.title}`,
+                `docId: ${page.docId} | ref: ${page.sourceRef}`,
+                `page: offset=${page.offsetChars}, returned=${page.returnedChars}, total=${page.totalChars} (${nextLine})`,
+                "",
+                page.content,
+              ].join("\n");
+            }
+
             let segment: number;
             let seq: number;
             const anchorRaw = args["anchor"];
@@ -681,7 +843,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
                 !Number.isInteger(seqRaw) ||
                 seqRaw < 1
               ) {
-                throw new Error("请提供合法的 anchor，或同时提供正整数 segment 与 seq。");
+                throw new Error("请提供合法的 docId、anchor，或同时提供正整数 segment 与 seq。");
               }
               segment = segRaw;
               seq = seqRaw;
@@ -804,8 +966,9 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
 
       api.registerCommand({
         name: "mind",
-        description: "查看或管理 Amadeus 人格与长期记忆（status|sync|toggle [soul|memory|daydream]）。",
-        usage: "/mind <status|sync|toggle [soul|memory|daydream]>",
+        description:
+          "查看或管理 Amadeus 人格与长期记忆（status|sync|toggle [soul|memory|daydream|external]）。",
+        usage: "/mind <status|sync|toggle [soul|memory|daydream|external]>",
         mode: "control",
         requiresTrustedChannel: true,
         execute: async (rawArgs, ctx) => {
@@ -824,14 +987,23 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
               const taskPromise = enqueueBackground(rt, "mind:sync", () =>
                 runHistorySyncAndDaydream(rt, "manual_all", ctx.signal),
               );
-              const outcome = await raceWithSignal(taskPromise, ctx.signal);
+              const externalPromise = rt.toggles.indexExternalSessions
+                ? rt.externalSync.syncAllNow(ctx.signal)
+                : Promise.resolve(undefined);
+              const [outcome, externalSync] = await raceWithSignal(
+                Promise.all([taskPromise, externalPromise]),
+                ctx.signal,
+              );
               const cursorText = outcome.cursor
                 ? `seg${outcome.cursor.segment}#${outcome.cursor.lastSeq}`
                 : "(无新闭合回合)";
+              const externalSuffix = externalSync
+                ? `\n外部会话同步完成：新增/更新 ${externalSync.indexedSessions} 篇，跳过未变 ${externalSync.skippedUnchanged} 篇，清理 ${externalSync.removedSessions} 篇。`
+                : "";
               return {
                 kind: "reply",
                 ok: true,
-                output: `Daydream 同步完成：处理 ${outcome.processedBatches} 批，应用 ${outcome.appliedOps} 项变更（跳过重复 ${outcome.skippedDuplicates} 项），当前游标 ${cursorText}。`,
+                output: `Daydream 同步完成：处理 ${outcome.processedBatches} 批，应用 ${outcome.appliedOps} 项变更（跳过重复 ${outcome.skippedDuplicates} 项），当前游标 ${cursorText}。${externalSuffix}`,
               };
             }
             case "toggle": {
@@ -860,17 +1032,27 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
                   output: `已切换自动 Daydream 开关为 ${next.autoDaydream ? "on" : "off"}。`,
                 };
               }
+              if (target === "external") {
+                const next = applyToggles({
+                  indexExternalSessions: !currentToggles.indexExternalSessions,
+                });
+                return {
+                  kind: "reply",
+                  ok: true,
+                  output: `已切换外部会话实时索引开关为 ${next.indexExternalSessions ? "on" : "off"}。`,
+                };
+              }
               return {
                 kind: "reply",
                 ok: false,
-                output: "用法: /mind toggle <soul|memory|daydream>",
+                output: "用法: /mind toggle <soul|memory|daydream|external>",
               };
             }
             default:
               return {
                 kind: "reply",
                 ok: false,
-                output: "未知子命令。用法: /mind <status|sync|toggle [soul|memory|daydream]>",
+                output: "未知子命令。用法: /mind <status|sync|toggle [soul|memory|daydream|external]>",
               };
           }
         },
@@ -883,6 +1065,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
           if (event.next === "stopping" || event.next === "disposed") {
             rt.active = false;
             rt.controller.abort();
+            void rt.externalSync.stop().catch(() => undefined);
             return;
           }
           if (event.next === "ready") {
@@ -908,6 +1091,11 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
           void enqueueBackground(rt, "mind:compacted", async () => {
             await runHistorySyncAndDaydream(rt, "sealed_auto");
           }).catch(() => undefined);
+          if (rt.toggles.indexExternalSessions) {
+            void rt.externalSync
+              .syncAllNow()
+              .catch((err) => reportError("mind:external:compacted", err));
+          }
           return;
         }
 
@@ -948,7 +1136,14 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
       const taskPromise = enqueueBackground(rt, "mind:syncNow", () =>
         runHistorySyncAndDaydream(rt, "manual_all", signal),
       );
-      return signal ? raceWithSignal(taskPromise, signal) : taskPromise;
+      const externalPromise = rt.toggles.indexExternalSessions
+        ? rt.externalSync.syncAllNow(signal)
+        : Promise.resolve(undefined);
+      const combined = Promise.all([taskPromise, externalPromise]).then(([outcome, externalSync]) => ({
+        ...outcome,
+        ...(externalSync ? { externalSync } : {}),
+      }));
+      return signal ? raceWithSignal(combined, signal) : combined;
     },
     setToggles: applyToggles,
   };

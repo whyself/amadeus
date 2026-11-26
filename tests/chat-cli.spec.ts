@@ -171,12 +171,14 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
     ]);
     expect(completeCliInput("/plugins set mcp c", ctx)).toEqual([["configFile"], "c"]);
     expect(completeCliInput("/plugins set mind ", ctx)).toEqual([
-      ["dataDir", "injectSoul", "injectMemory", "autoDaydream"],
+      ["dataDir", "injectSoul", "injectMemory", "autoDaydream", "indexExternalSessions"],
       "",
     ]);
     expect(completeCliInput("/plugins set mind autoDaydream f", ctx)).toEqual([["false"], "f"]);
+    expect(completeCliInput("/plugins set mind indexExternalSessions t", ctx)).toEqual([["true"], "t"]);
     expect(completeCliInput("/mind ", ctx)).toEqual([["status", "sync", "toggle"], ""]);
     expect(completeCliInput("/mind toggle s", ctx)).toEqual([["soul"], "s"]);
+    expect(completeCliInput("/mind toggle e", ctx)).toEqual([["external"], "e"]);
   });
 
   test("plugins.yaml 解析、持久化往返、顺序保留、配置修改与非法值拦截", async () => {
@@ -287,6 +289,7 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
             injectSoul: true,
             injectMemory: true,
             autoDaydream: true,
+            indexExternalSessions: false,
           },
         },
         {
@@ -321,6 +324,7 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
             injectSoul: true,
             injectMemory: true,
             autoDaydream: true,
+            indexExternalSessions: false,
           },
         },
       },

@@ -484,14 +484,19 @@ export function createBrowserPluginWithHandle(options: BrowserPluginOptions): Br
 
   const notifyAuthRequired = (url: string, detail?: string): void => {
     const safeUrl = sanitizeUrlForDisplay(url);
+    const safeBody = sanitizeTerminalAndMetaText(
+      detail ?? `Please complete sign-in / CAPTCHA in the visible Amadeus browser window (${safeUrl}).`,
+      300,
+    );
     hostApi?.notify({
       level: "action_required",
       title: "Browser login or verification required",
-      body: sanitizeTerminalAndMetaText(
-        detail ?? `Please complete sign-in / CAPTCHA in the visible Amadeus browser window (${safeUrl}).`,
-        300,
-      ),
+      body: safeBody,
       metadata: { url: safeUrl },
+    });
+    hostApi?.emitPluginEvent("browser.auth_required", {
+      url: safeUrl,
+      reason: safeBody,
     });
   };
 
@@ -1000,6 +1005,20 @@ export function createBrowserPluginWithHandle(options: BrowserPluginOptions): Br
     name: "browser",
     setup(api) {
       hostApi = api;
+
+      api.registerPluginEventSchema({
+        topic: "browser.auth_required",
+        description: "Emitted when the browser encounters a sign-in or human verification wall.",
+        subscribable: true,
+        payloadSchema: {
+          type: "object",
+          properties: {
+            url: { type: "string" },
+            reason: { type: "string" },
+          },
+          required: ["url", "reason"],
+        },
+      });
 
       for (const tool of tools) {
         api.registerTool(tool);

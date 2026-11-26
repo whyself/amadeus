@@ -76,6 +76,7 @@ export type {
   SessionRecoveryReport,
   SessionSegmentEvents,
   SessionSegmentInfo,
+  SystemTriggerSignal,
 } from "./session/types.ts";
 
 export { createAnthropicProvider } from "./providers/anthropic.ts";
@@ -167,6 +168,7 @@ export type {
   ToolReturnValue,
   ToolRichOutput,
   ToolRiskLevel,
+  TurnExecutionMeta,
   TurnPermissionOverride,
 } from "./runtime/types.ts";
 
@@ -263,6 +265,7 @@ export type {
   ControlCommandContext,
   ControlCommandOutcome,
   EffectivePressureReliefResult,
+  EnqueueTriggerInput,
   ExpandCommandContext,
   ExpandCommandOutcome,
   HostErrorHandler,
@@ -279,10 +282,12 @@ export type {
   PendingApprovalView,
   PluginChangeAction,
   PluginControlOptions,
+  PluginEventSchemaDefinition,
   PluginMeta,
   PrefixProvider,
   PrefixRefreshUrgency,
   RecentFileCandidate,
+  RegisteredPluginEventMeta,
   RunCommandOptions,
   SendDeliveryMode,
   SendMessageInput,
@@ -292,6 +297,11 @@ export type {
   SlashCommandDefinition,
   SlashCommandMode,
   SubscribeOptions,
+  TriggerDeliveryDisposition,
+  TriggerDeliveryMode,
+  TriggerDeliveryReceipt,
+  TriggerDeliverySettlement,
+  TriggerSettlementStatus,
   TurnMetaProvider,
   TurnOutcome,
   TurnTightenPolicy,
@@ -531,6 +541,61 @@ export {
 export type { DaydreamRunnerConfig } from "./plugins/mind/daydream.ts";
 export { MindHistoryIndex } from "./plugins/mind/history-index.ts";
 export {
+  discoverAgyCandidates,
+  getDefaultAgyWatchTargets,
+  parseAgyCandidate,
+  resolveAgyBrainRoots,
+} from "./plugins/mind/external/agy.ts";
+export type { AgyBrainRootEntry } from "./plugins/mind/external/agy.ts";
+export {
+  discoverClaudeCodeCandidates,
+  getDefaultClaudeCodeRoots,
+  parseClaudeCodeCandidate,
+} from "./plugins/mind/external/claude-code.ts";
+export {
+  discoverCodexCandidates,
+  getDefaultCodexRoots,
+  parseCodexCandidate,
+} from "./plugins/mind/external/codex.ts";
+export {
+  deriveProjectNameFromPath,
+  formatExternalSessionDocument,
+  redactSecrets,
+  stripXmlTagBlocks,
+} from "./plugins/mind/external/sanitize.ts";
+export { ExternalSessionsSynchronizer } from "./plugins/mind/external/sync.ts";
+export type { ExternalSessionsSynchronizerOptions } from "./plugins/mind/external/sync.ts";
+export {
+  DEFAULT_EXTERNAL_DEBOUNCE_MS,
+  DEFAULT_EXTERNAL_MAX_FILE_BYTES,
+  DEFAULT_EXTERNAL_MAX_LINE_CHARS,
+  DEFAULT_EXTERNAL_MAX_SESSION_BODY_CHARS,
+  DEFAULT_EXTERNAL_MAX_SINGLE_MESSAGE_CHARS,
+  DEFAULT_EXTERNAL_MAX_SUMMARIES_DB_BYTES,
+  DEFAULT_EXTERNAL_READ_PAGE_CHARS,
+  encodeExternalBuiltinDocId,
+  EXTERNAL_AGENT_IDS,
+  EXTERNAL_BUILTIN_SOURCE_PLUGIN_PREFIX,
+  EXTERNAL_PARSER_VERSION,
+  externalSourcePluginName,
+  isExternalAgentId,
+  MAX_EXTERNAL_READ_PAGE_CHARS,
+  parseExternalAgentFromSourcePlugin,
+  resolveExternalSourceConfigs,
+} from "./plugins/mind/external/types.ts";
+export type {
+  ExternalAgentId,
+  ExternalCandidateFile,
+  ExternalSessionMessage,
+  ExternalSessionsConfig,
+  ExternalSessionsSourcesConfig,
+  ExternalSourceOverride,
+  ExternalSyncOutcome,
+  ExternalSyncStateRow,
+  NormalizedExternalSession,
+  ResolvedExternalSourceConfig,
+} from "./plugins/mind/external/types.ts";
+export {
   createMindPlugin,
   createMindPluginWithHandle,
   MIND_STATIC_GUIDANCE_TEXT,
@@ -612,6 +677,8 @@ export type {
   DaydreamBatchOutcome,
   HistoryDocumentInput,
   HistoryIndexStats,
+  HistoryReadDocOptions,
+  HistoryReadDocResult,
   HistorySearchHit,
   HistorySearchOptions,
   HistorySourceType,
@@ -634,3 +701,190 @@ export type {
 } from "./plugins/mind/types.ts";
 export { MindWriter } from "./plugins/mind/writer.ts";
 export type { ApplyMindOpsInput } from "./plugins/mind/writer.ts";
+
+export {
+  computeNextCronTime,
+  computeNextScheduleTime,
+  formatCronCalendarKey,
+  parseCronExpression,
+  validateScheduleSpec,
+  validateTimezone,
+} from "./plugins/scheduler/cron.ts";
+export type { ParsedCronExpression, ParsedCronField } from "./plugins/scheduler/cron.ts";
+export {
+  BUILTIN_SYSTEM_EVENT_CATALOG,
+  extractDotPathValue,
+  matchesEventTrigger,
+  normalizeGroupKey,
+  toMatchedEventEnvelope,
+  validateDotPath,
+  validateTriggerSpec,
+} from "./plugins/scheduler/matcher.ts";
+export {
+  createSchedulerPlugin,
+  createSchedulerPluginWithHandle,
+  SCHEDULER_STATIC_GUIDANCE_TEXT,
+} from "./plugins/scheduler/plugin.ts";
+export type { SchedulerPluginBundle } from "./plugins/scheduler/plugin.ts";
+export { SchedulerRunner } from "./plugins/scheduler/runner.ts";
+export type {
+  SchedulerRunnerCallbacks,
+  SchedulerRunnerOptions,
+} from "./plugins/scheduler/runner.ts";
+export {
+  resolveDefaultSchedulerDataDir,
+  SchedulerFileLock,
+  SchedulerRunnerLease,
+  SchedulerStore,
+  validateStoredRule,
+} from "./plugins/scheduler/store.ts";
+export {
+  DEFAULT_BURST_LIMIT_PER_HOUR,
+  DEFAULT_BURST_LIMIT_PER_MINUTE,
+  DEFAULT_MAX_ACTIVE_RULES,
+  DEFAULT_MAX_EVENT_CONTEXT_CHARS,
+  DEFAULT_MAX_FILTERS_PER_RULE,
+  DEFAULT_MAX_RULE_PROMPT_CHARS,
+  DEFAULT_MIN_SCHEDULE_INTERVAL_MS,
+  DEFAULT_MISSED_GRACE_MS,
+  DEFAULT_SCHEDULER_LOCK_POLL_MS,
+  DEFAULT_SCHEDULER_LOCK_TIMEOUT_MS,
+  DEFAULT_TICK_MAX_SLEEP_MS,
+  SCHEDULER_CREATE_SCHEDULE_TOOL_NAME,
+  SCHEDULER_CREATE_TRIGGER_TOOL_NAME,
+  SCHEDULER_DELETE_TOOL_NAME,
+  SCHEDULER_LIST_EVENTS_TOOL_NAME,
+  SCHEDULER_LIST_TOOL_NAME,
+  SCHEDULER_PLUGIN_NAME,
+  SCHEDULER_RULE_FIRED_TOPIC,
+  SCHEDULER_RULES_CHANGED_TOPIC,
+  SCHEDULER_UPDATE_TOOL_NAME,
+} from "./plugins/scheduler/types.ts";
+export type {
+  CreateScheduleInput,
+  CreateTriggerInput,
+  EventTriggerRule,
+  EventTriggerSpec,
+  FilterOperator,
+  FilterScalarValue,
+  MatchedEventEnvelope,
+  ScheduleMissedPolicy,
+  ScheduleRule,
+  ScheduleSpec,
+  SchedulerEventCatalogSnapshot,
+  SchedulerHandle,
+  SchedulerPluginOptions,
+  SchedulerRule,
+  SchedulerRuleAction,
+  SchedulerRuleKind,
+  SchedulerRuleStatus,
+  SchedulerRuleStoreFile,
+  SchedulerRuleView,
+  SchedulerRunRecord,
+  SystemEventCatalogEntry,
+  TriggerEventSourceKind,
+  TriggerFilterCondition,
+  TriggerSettlementCallbackInfo,
+  UpdateRulePatch,
+} from "./plugins/scheduler/types.ts";
+
+export { HerdrAppCliBridge } from "./plugins/herdr/app-bridge.ts";
+export type { HerdrAppCliBridgeOptions } from "./plugins/herdr/app-bridge.ts";
+export {
+  buildMinimalHerdrEnv,
+  HcConnectBackend,
+  resolveTrustedExecutable,
+} from "./plugins/herdr/core-client.ts";
+export type { HcConnectBackendOptions } from "./plugins/herdr/core-client.ts";
+export {
+  createHerdrPlugin,
+  createHerdrPluginWithHandle,
+  HERDR_STATIC_GUIDANCE_TEXT,
+} from "./plugins/herdr/plugin.ts";
+export {
+  computeScreenFingerprint,
+  computeTemplateDigest,
+  DEFAULT_ALLOWED_AGENT_EXECUTABLES,
+  FORBIDDEN_SHELL_EXECUTABLES,
+  getAllowedAgentSet,
+  isAllowedAgentExecutable,
+  isForbiddenShellCommand,
+  isLiveControlledAgentTerminal,
+  isOutboundSensitivePath,
+  loadHerdrProgramsConfig,
+  normalizeExecutableId,
+  readVerifiedPutFileSnapshot,
+  resolveDefaultProgramsJsonPath,
+  resolveSpawnPlan,
+  stripAnsiAndControlChars,
+  validateExtraArgsForAgent,
+  wrapUntrustedHerdrOutput,
+} from "./plugins/herdr/policy.ts";
+export type { ResolvedSpawnPlan, VerifiedPutFileSnapshot } from "./plugins/herdr/policy.ts";
+export {
+  buildTerminalInstanceId,
+  HerdrTranscriptMapper,
+  mapHerdrAgentToTranscriptAgent,
+} from "./plugins/herdr/transcript.ts";
+export type { SupportedTranscriptAgent } from "./plugins/herdr/transcript.ts";
+export {
+  DEFAULT_FAST_RPC_TIMEOUT_MS,
+  DEFAULT_LONG_RPC_TIMEOUT_MS,
+  DEFAULT_RECONNECT_BASE_MS,
+  DEFAULT_RECONNECT_MAX_MS,
+  DEFAULT_RPC_MAX_FRAME_BYTES,
+  DEFAULT_WAIT_TIMEOUT_MS,
+  HERDR_AGENT_EXITED_TOPIC,
+  HERDR_AGENT_STATUS_CHANGED_TOPIC,
+  HERDR_CLOSE_AGENT_TOOL_NAME,
+  HERDR_CONNECTION_CHANGED_TOPIC,
+  HERDR_FOCUS_AGENT_TOOL_NAME,
+  HERDR_INTERRUPT_AGENT_TOOL_NAME,
+  HERDR_LIST_TOOL_NAME,
+  HERDR_PLUGIN_NAME,
+  HERDR_PUT_FILE_TOOL_NAME,
+  HERDR_READ_AGENT_TOOL_NAME,
+  HERDR_RESPOND_BLOCKED_TOOL_NAME,
+  HERDR_SEND_AGENT_TOOL_NAME,
+  HERDR_SPAWN_AGENT_TOOL_NAME,
+  HERDR_TOPOLOGY_CHANGED_TOPIC,
+  HERDR_WAIT_AGENT_TOOL_NAME,
+  MAX_PUT_FILE_BYTES,
+  MAX_WAIT_TIMEOUT_MS,
+} from "./plugins/herdr/types.ts";
+export type {
+  HerdrAgentStatus,
+  HerdrAppBridge,
+  HerdrAppSpaceNewParams,
+  HerdrAppSpaceNewResult,
+  HerdrChatMessage,
+  HerdrChatToolCall,
+  HerdrChatView,
+  HerdrCoreBackend,
+  HerdrCoreEvent,
+  HerdrCoreHelloInfo,
+  HerdrDocResult,
+  HerdrExitReason,
+  HerdrFirstMessageInfo,
+  HerdrForegroundInfo,
+  HerdrMachineInfo,
+  HerdrPluginHandle,
+  HerdrPluginOptions,
+  HerdrPluginSnapshot,
+  HerdrPolicyConfig,
+  HerdrProgramEntry,
+  HerdrPutParams,
+  HerdrPutResult,
+  HerdrReadScreenResult,
+  HerdrRunParams,
+  HerdrRunResult,
+  HerdrSendParams,
+  HerdrSendResult,
+  HerdrSnapshotTerminalView,
+  HerdrSpaceInfo,
+  HerdrSpaceTabInfo,
+  HerdrTemplateInfo,
+  HerdrTerminalInfo,
+  HerdrTerminalState,
+  HerdrTranscriptRootsConfig,
+} from "./plugins/herdr/types.ts";

@@ -8,9 +8,11 @@ import { createInterface } from "node:readline/promises";
 import {
   createBrowserPlugin,
   createDefaultSessionHost,
+  createHerdrPlugin,
   createMcpPlugin,
   createMindPlugin,
   createModelProvider,
+  createSchedulerPluginWithHandle,
   FileMcpTokenStore,
   formatIsoDate,
   getMemoryPath,
@@ -75,7 +77,7 @@ const BROWSER_SUBCOMMANDS: readonly string[] = [
   "close",
 ];
 const MIND_SUBCOMMANDS: readonly string[] = ["status", "sync", "toggle"];
-const MIND_TOGGLE_TARGETS: readonly string[] = ["soul", "memory", "daydream"];
+const MIND_TOGGLE_TARGETS: readonly string[] = ["soul", "memory", "daydream", "external"];
 const BROWSER_GROUP_COLORS: readonly BrowserTabGroupColor[] = [
   "grey",
   "blue",
@@ -91,7 +93,7 @@ const BROWSER_GROUP_COLOR_SET = new Set<BrowserTabGroupColor>(BROWSER_GROUP_COLO
 const BROWSER_MODES: readonly ("headless" | "headed")[] = ["headless", "headed"];
 const BOOLEAN_LITERAL_VALUES: readonly string[] = ["true", "false"];
 const PLUGIN_CONFIG_KEYS: Readonly<Record<CliPluginId, readonly string[]>> = {
-  mind: ["dataDir", "injectSoul", "injectMemory", "autoDaydream"],
+  mind: ["dataDir", "injectSoul", "injectMemory", "autoDaydream", "indexExternalSessions"],
   mcp: ["configFile"],
   browser: [
     "defaultMode",
@@ -129,6 +131,7 @@ export interface CliMindPluginConfig {
   readonly injectSoul: boolean;
   readonly injectMemory: boolean;
   readonly autoDaydream: boolean;
+  readonly indexExternalSessions: boolean;
 }
 
 export interface CliMcpPluginConfig {
@@ -407,6 +410,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
   const mindInjectSoul = parseBooleanEnv("AMADEUS_MIND_INJECT_SOUL", true);
   const mindInjectMemory = parseBooleanEnv("AMADEUS_MIND_INJECT_MEMORY", true);
   const mindAutoDaydream = parseBooleanEnv("AMADEUS_MIND_AUTO_DAYDREAM", true);
+  const mindIndexExternalSessions = parseBooleanEnv("AMADEUS_MIND_INDEX_EXTERNAL_SESSIONS", true);
   const mcpEnabled = parseBooleanEnv("AMADEUS_MCP_ENABLED", true);
   const browserEnabled = parseBooleanEnv("AMADEUS_BROWSER_ENABLED", true);
   const browserExecutable = process.env["AMADEUS_BROWSER_EXECUTABLE"]?.trim();
@@ -437,6 +441,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
         injectSoul: mindInjectSoul,
         injectMemory: mindInjectMemory,
         autoDaydream: mindAutoDaydream,
+        indexExternalSessions: mindIndexExternalSessions,
       },
     },
     mcpDefaults: {
@@ -554,7 +559,15 @@ function parseMindPluginConfigObject(
     autoDaydream = raw["autoDaydream"];
   }
 
-  return { dataDir, injectSoul, injectMemory, autoDaydream };
+  let indexExternalSessions = fallback.indexExternalSessions;
+  if (raw["indexExternalSessions"] !== undefined) {
+    if (typeof raw["indexExternalSessions"] !== "boolean") {
+      throw new Error(`Expected boolean at ${fieldPath}.indexExternalSessions.`);
+    }
+    indexExternalSessions = raw["indexExternalSessions"];
+  }
+
+  return { dataDir, injectSoul, injectMemory, autoDaydream, indexExternalSessions };
 }
 
 function parseMcpPluginConfigObject(
@@ -770,6 +783,7 @@ export function serializeCliPluginsYaml(config: CliPluginsConfig): string {
             injectSoul: entry.config.injectSoul,
             injectMemory: entry.config.injectMemory,
             autoDaydream: entry.config.autoDaydream,
+            indexExternalSessions: entry.config.indexExternalSessions,
           },
         };
       }
@@ -884,7 +898,8 @@ export function updateCliPluginSetting(
       }
       case "injectSoul":
       case "injectMemory":
-      case "autoDaydream": {
+      case "autoDaydream":
+      case "indexExternalSessions": {
         const lowerVal = value.toLowerCase();
         if (lowerVal !== "true" && lowerVal !== "false") {
           throw new Error(`Setting "mind.${key}" must be "true" or "false".`);
@@ -1169,6 +1184,7 @@ async function buildConfiguredPlugin(
           injectSoul: entry.config.injectSoul,
           injectMemory: entry.config.injectMemory,
           autoDaydream: entry.config.autoDaydream,
+          indexExternalSessions: entry.config.indexExternalSessions,
         },
         onError: (source, error) => {
           const detail = error instanceof Error ? error.message : String(error);
@@ -1278,6 +1294,7 @@ export function buildSharedPathPolicy(
   );
   const protectedWritePaths = new Set<string>([
     path.join(env.dataDir, "sessions"),
+    path.join(env.dataDir, "scheduler"),
     getSoulPath(protectedMindDataDir),
     getMemoryPath(protectedMindDataDir),
     getTopicsDir(protectedMindDataDir),
@@ -1310,6 +1327,7 @@ async function buildSessionHost(
   readonly sessionDir: string;
   readonly protectedMindDataDir: string;
   readonly pluginNotes: ReadonlyMap<CliPluginId, string>;
+  readonly attachSchedulerHost?: (host: SessionHost) => () => void;
 }> {
   const sessionDir = path.join(env.dataDir, "sessions", sessionName);
   const permissionPolicy: PermissionPolicyConfig = {
@@ -1344,6 +1362,30 @@ async function buildSessionHost(
     }
   }
 
+  const onPluginError = (source: string, error: unknown): void => {
+    const detail = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
+  };
+
+  extraPlugins.push(
+    createHerdrPlugin({
+      sessionId: sessionName,
+      pathPolicy: sharedPathPolicy,
+      onError: onPluginError,
+    }),
+  );
+
+  let attachSchedulerHost: ((targetHost: SessionHost) => () => void) | undefined;
+  if (sessionName === "main") {
+    const schedulerBundle = createSchedulerPluginWithHandle({
+      dataDir: path.join(env.dataDir, "scheduler"),
+      sessionId: sessionName,
+      onError: onPluginError,
+    });
+    extraPlugins.push(schedulerBundle.plugin);
+    attachSchedulerHost = (targetHost: SessionHost) => schedulerBundle.attachHost(targetHost);
+  }
+
   const host = createDefaultSessionHost({
     sessionId: sessionName,
     sessionDir,
@@ -1374,12 +1416,16 @@ async function buildSessionHost(
     },
     plugins: extraPlugins,
     ...(disabledPlugins.length > 0 ? { disabledPlugins } : {}),
-    onError: (source, error) => {
-      const detail = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
-    },
+    onError: onPluginError,
   });
-  return { host, sessionName, sessionDir, protectedMindDataDir, pluginNotes };
+  return {
+    host,
+    sessionName,
+    sessionDir,
+    protectedMindDataDir,
+    pluginNotes,
+    ...(attachSchedulerHost ? { attachSchedulerHost } : {}),
+  };
 }
 
 function formatCompletionPath(raw: string, withAtPrefix: boolean): string {
@@ -1533,7 +1579,10 @@ export function completeCliInput(
             const lower = partial.toLowerCase();
             if (
               pluginArg === "mind" &&
-              (keyArg === "injectSoul" || keyArg === "injectMemory" || keyArg === "autoDaydream")
+              (keyArg === "injectSoul" ||
+                keyArg === "injectMemory" ||
+                keyArg === "autoDaydream" ||
+                keyArg === "indexExternalSessions")
             ) {
               return [BOOLEAN_LITERAL_VALUES.filter((val) => val.startsWith(lower)), partial];
             }
@@ -1824,6 +1873,7 @@ interface AttachedSession {
   readonly sessionDir: string;
   readonly protectedMindDataDir: string;
   readonly subscription: HostSubscription;
+  readonly detachScheduler?: () => void;
   readonly restoredCount: number;
   readonly pluginNotes: Map<CliPluginId, string>;
 }
@@ -1839,7 +1889,7 @@ function formatPluginEntrySummary(
     entry.id === "browser"
       ? `mode=${entry.config.defaultMode} color=${entry.config.groupColor} privateNet=${entry.config.allowPrivateNetwork}`
       : entry.id === "mind"
-        ? `dataDir=${entry.config.dataDir} soul=${entry.config.injectSoul} memory=${entry.config.injectMemory} daydream=${entry.config.autoDaydream}`
+        ? `dataDir=${entry.config.dataDir} soul=${entry.config.injectSoul} memory=${entry.config.injectMemory} daydream=${entry.config.autoDaydream} external=${entry.config.indexExternalSessions}`
         : `config=${entry.config.configFile}`;
   const runtimePart = meta
     ? `tools=${meta.toolNames.length} cmds=${meta.commandNames.length}`
@@ -2262,6 +2312,7 @@ async function main(): Promise<void> {
       { canApprove: true, approverId: "cli-user" },
     );
 
+    const detachScheduler = built.attachSchedulerHost?.(host);
     try {
       await host.start();
       refreshRecentFiles(host);
@@ -2272,10 +2323,12 @@ async function main(): Promise<void> {
         sessionDir: built.sessionDir,
         protectedMindDataDir: built.protectedMindDataDir,
         subscription: subRef,
+        ...(detachScheduler ? { detachScheduler } : {}),
         restoredCount: history.length,
         pluginNotes: new Map(built.pluginNotes),
       };
     } catch (error) {
+      detachScheduler?.();
       subRef.unsubscribe();
       await host.stop().catch(() => {});
       throw error;
@@ -2723,6 +2776,7 @@ async function main(): Promise<void> {
         const customName = trimmed.slice(4).trim().replace(/[^a-zA-Z0-9_-]/g, "_");
         const previous = attached;
         attached = null;
+        previous.detachScheduler?.();
         previous.subscription.unsubscribe();
         await previous.host.stop();
         sessionAllowedTools.clear();
@@ -2812,6 +2866,7 @@ async function main(): Promise<void> {
     process.off("SIGINT", handleSigint);
     onBusyLine = null;
     if (attached) {
+      attached.detachScheduler?.();
       attached.subscription.unsubscribe();
       await attached.host.stop();
     }

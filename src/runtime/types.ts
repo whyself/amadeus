@@ -43,7 +43,8 @@ export interface ToolDefinition {
   readonly concurrencySafe: boolean;
   readonly resolvePolicyTarget?: (
     args: Readonly<Record<string, unknown>>,
-  ) => PolicyTargetResolution;
+    signal?: AbortSignal,
+  ) => PolicyTargetResolution | Promise<PolicyTargetResolution>;
   execute(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<ToolReturnValue>;
 }
 
@@ -101,6 +102,13 @@ export interface TurnPermissionOverride {
   readonly deny?: readonly DenyRule[];
   readonly ask?: readonly AskRule[];
   readonly disableFullAccess?: boolean;
+  readonly requireAskNonReadOnly?: boolean;
+}
+
+export interface TurnExecutionMeta {
+  readonly turnOrigin?: "human" | "system_trigger";
+  readonly hasAttachedTriggers?: boolean;
+  readonly trustedChannel?: boolean;
 }
 
 export type ApprovalResponse =
@@ -129,6 +137,9 @@ export interface PreToolUseHookContext {
   readonly args: Readonly<Record<string, unknown>>;
   readonly tool: ToolDefinition;
   readonly policyTarget?: ResolvedPolicyTarget;
+  readonly turnOrigin?: "human" | "system_trigger";
+  readonly hasAttachedTriggers?: boolean;
+  readonly trustedChannel?: boolean;
   readonly signal: AbortSignal;
 }
 

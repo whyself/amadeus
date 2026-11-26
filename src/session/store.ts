@@ -265,6 +265,26 @@ function isRequestHeaderSnapshot(value: unknown): boolean {
   return true;
 }
 
+function isSystemTriggerSignal(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value["deliveryId"] === "string" &&
+    value["deliveryId"].length > 0 &&
+    typeof value["ruleId"] === "string" &&
+    value["ruleId"].length > 0 &&
+    typeof value["ruleName"] === "string" &&
+    (value["kind"] === "schedule" || value["kind"] === "event_trigger") &&
+    typeof value["prompt"] === "string" &&
+    typeof value["triggeredAt"] === "string" &&
+    (value["eventContext"] === undefined || typeof value["eventContext"] === "string") &&
+    (value["coalescedCount"] === undefined || isPositiveInteger(value["coalescedCount"]))
+  );
+}
+
+function isSystemTriggerSignalArray(value: unknown): boolean {
+  return Array.isArray(value) && value.every(isSystemTriggerSignal);
+}
+
 function isCarriedFromRef(value: unknown): value is CarriedFromRef {
   if (!isPlainObject(value)) return false;
   return (
@@ -335,6 +355,9 @@ function hasValidPayload(value: Record<string, unknown>, type: SessionEventPaylo
       return (
         typeof value["content"] === "string" &&
         typeof value["channel"] === "string" &&
+        (value["origin"] === undefined || value["origin"] === "system_trigger") &&
+        (value["attachedTriggers"] === undefined ||
+          isSystemTriggerSignalArray(value["attachedTriggers"])) &&
         (value["turnMetaLines"] === undefined || isStringArray(value["turnMetaLines"])) &&
         (value["pluginTurnMetaCleared"] === undefined ||
           typeof value["pluginTurnMetaCleared"] === "boolean") &&
@@ -527,6 +550,10 @@ function cloneCarriedPayload(
         type: "user_message",
         content: ev.content,
         channel: ev.channel,
+        ...(ev.origin !== undefined ? { origin: ev.origin } : {}),
+        ...(ev.attachedTriggers !== undefined
+          ? { attachedTriggers: ev.attachedTriggers.map((sig) => ({ ...sig })) }
+          : {}),
         ...(ev.turnMetaLines !== undefined ? { turnMetaLines: [...ev.turnMetaLines] } : {}),
         ...(ev.pluginTurnMetaCleared !== undefined
           ? { pluginTurnMetaCleared: ev.pluginTurnMetaCleared }

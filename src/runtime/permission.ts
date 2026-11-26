@@ -245,10 +245,19 @@ export class PermissionGate {
     }
 
     const hookStrictest = mergeTightenOnly({ decision: "allow" }, params.hookDecisions);
+    const effectiveRiskLevel = params.policyTarget?.riskLevel ?? params.tool.riskLevel;
+    const nonReadOnlyAsk: PermissionDecision | undefined =
+      params.turnPolicy?.requireAskNonReadOnly === true && effectiveRiskLevel !== "read_only"
+        ? {
+            decision: "ask",
+            reason: `Trigger policy requires explicit approval for ${effectiveRiskLevel} tool "${params.policyTarget?.toolName ?? params.call.name}".`,
+          }
+        : undefined;
     const finalDecision = mergeTightenOnly(outerStatic.decision, [
       innerStatic?.decision,
       outerTurn?.decision,
       innerTurn?.decision,
+      nonReadOnlyAsk,
       hookStrictest,
     ]);
 
@@ -269,6 +278,7 @@ export class PermissionGate {
     const forced =
       outerTurn?.forcedAsk === true ||
       innerTurn?.forcedAsk === true ||
+      nonReadOnlyAsk !== undefined ||
       params.turnPolicy?.disableFullAccess === true;
 
     if (!forced && this.mode === "full_access") {
@@ -305,6 +315,7 @@ export class PermissionGate {
     const reasons = collectAskReasons([
       outerTurn?.decision,
       innerTurn?.decision,
+      nonReadOnlyAsk,
       ...params.hookDecisions,
       innerStatic?.decision,
       outerStatic.decision,

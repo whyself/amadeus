@@ -7,6 +7,7 @@ import type {
   ApprovalHandler,
   HookBlockedRecord,
   ResolvedPolicyTarget,
+  TurnExecutionMeta,
   TurnPermissionOverride,
 } from "./types.ts";
 
@@ -26,6 +27,7 @@ export interface RuntimeLoopBridge {
   createTurnExecuteTool(
     turnPolicy?: TurnPermissionOverride,
     requestApprovalOverride?: ApprovalHandler,
+    turnContext?: TurnExecutionMeta,
   ): AgentLoopDeps["executeTool"];
   readonly isConcurrencySafe: (toolName: string) => boolean;
   wrapOnEvent(
@@ -56,6 +58,7 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopB
     signal: AbortSignal,
     turnPolicy?: TurnPermissionOverride,
     requestApprovalOverride?: ApprovalHandler,
+    turnContext?: TurnExecutionMeta,
   ): Promise<ToolExecutionOutcome> => {
     const tool = options.tools.get(call.name);
     if (!tool) {
@@ -74,8 +77,14 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopB
     if (tool.resolvePolicyTarget) {
       let resolution;
       try {
-        resolution = tool.resolvePolicyTarget(argsSnapshot);
+        resolution = await tool.resolvePolicyTarget(argsSnapshot, signal);
       } catch (error) {
+        if (signal.aborted) {
+          return {
+            output: `Error: tool "${call.name}" skipped because the operation was aborted.`,
+            isError: true,
+          };
+        }
         const reason = `Policy target resolution failed for "${call.name}": ${error instanceof Error ? error.message : String(error)}`;
         await options.onBlocked?.({
           hookName: "policy_target",
@@ -83,6 +92,12 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopB
           reason,
         });
         return { output: `Error: permission denied (policy_target): ${reason}`, isError: true };
+      }
+      if (signal.aborted) {
+        return {
+          output: `Error: tool "${call.name}" skipped because the operation was aborted.`,
+          isError: true,
+        };
       }
       if (resolution.kind === "deny") {
         await options.onBlocked?.({
@@ -103,6 +118,13 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopB
       args: argsSnapshot,
       tool,
       ...(resolvedPolicyTarget ? { policyTarget: resolvedPolicyTarget } : {}),
+      ...(turnContext?.turnOrigin !== undefined ? { turnOrigin: turnContext.turnOrigin } : {}),
+      ...(turnContext?.hasAttachedTriggers !== undefined
+        ? { hasAttachedTriggers: turnContext.hasAttachedTriggers }
+        : {}),
+      ...(turnContext?.trustedChannel !== undefined
+        ? { trustedChannel: turnContext.trustedChannel }
+        : {}),
       signal,
     });
 
@@ -190,9 +212,9 @@ export function createRuntimeBridge(options: RuntimeBridgeOptions): RuntimeLoopB
       return runExecuteTool(call, args, signal);
     },
 
-    createTurnExecuteTool(turnPolicy, requestApprovalOverride) {
+    createTurnExecuteTool(turnPolicy, requestApprovalOverride, turnContext) {
       return (call, args, signal) =>
-        runExecuteTool(call, args, signal, turnPolicy, requestApprovalOverride);
+        runExecuteTool(call, args, signal, turnPolicy, requestApprovalOverride, turnContext);
     },
 
     wrapOnEvent(baseOnEvent) {

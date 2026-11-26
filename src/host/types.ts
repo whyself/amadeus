@@ -3,6 +3,7 @@ import type { ToolTruncationConfig } from "../context/truncation.ts";
 import type {
   AgentLoopEvent,
   ImageInput,
+  JsonSchemaObject,
   LoopGuardConfig,
   ModelProvider,
   SystemBlock,
@@ -39,6 +40,69 @@ export type HostLifecycleStatus =
 export type PrefixRefreshUrgency = "next_turn" | "on_boundary";
 
 export type SendDeliveryMode = "queue" | "interrupt";
+
+export type TriggerDeliveryMode = "coalesce_or_wake" | "piggyback_only" | "wake_alone";
+
+export type TriggerDeliveryDisposition =
+  | "queued_wake"
+  | "buffered_for_coalesce"
+  | "coalesced_into_existing"
+  | "dropped_queue_full";
+
+export type TriggerSettlementStatus =
+  | "committed"
+  | "replaced"
+  | "expired"
+  | "dropped"
+  | "failed"
+  | "cancelled";
+
+export interface TriggerDeliverySettlement {
+  readonly deliveryId: string;
+  readonly status: TriggerSettlementStatus;
+  readonly turnId?: string;
+  readonly reason?: string;
+}
+
+export interface EnqueueTriggerInput {
+  readonly deliveryId?: string;
+  readonly ruleId: string;
+  readonly ruleName: string;
+  readonly kind: "schedule" | "event_trigger";
+  readonly prompt: string;
+  readonly triggeredAt?: string;
+  readonly eventContext?: string;
+  readonly deliveryMode?: TriggerDeliveryMode;
+  readonly coalesceKey?: string;
+  readonly groupKey?: string;
+  readonly ttlMs?: number;
+  readonly disableFullAccess?: boolean;
+  readonly turnPolicy?: TurnTightenPolicy;
+  readonly correlationMeta?: JsonObject;
+  readonly shouldCommit?: () => boolean;
+  readonly onSettled?: (settlement: TriggerDeliverySettlement) => void;
+}
+
+export interface TriggerDeliveryReceipt {
+  readonly deliveryId: string;
+  readonly disposition: TriggerDeliveryDisposition;
+  readonly turnId?: string;
+}
+
+export interface PluginEventSchemaDefinition {
+  readonly topic: string;
+  readonly description: string;
+  readonly payloadSchema?: JsonSchemaObject;
+  readonly subscribable?: boolean;
+}
+
+export interface RegisteredPluginEventMeta {
+  readonly source: string;
+  readonly topic: string;
+  readonly description: string;
+  readonly payloadSchema?: JsonSchemaObject;
+  readonly subscribable: boolean;
+}
 
 export type TurnOutcome = "completed" | "aborted" | "cancelled" | "failed";
 
@@ -239,12 +303,16 @@ export type HostEvent =
       readonly type: "turn_started";
       readonly turnId: string;
       readonly channel: string;
+      readonly origin?: "system_trigger";
+      readonly deliveryIds?: readonly string[];
       readonly correlationMeta?: JsonObject;
     }
   | {
       readonly type: "turn_finished";
       readonly turnId: string;
       readonly channel: string;
+      readonly origin?: "system_trigger";
+      readonly deliveryIds?: readonly string[];
       readonly outcome: TurnOutcome;
       readonly error?: string;
       readonly correlationMeta?: JsonObject;
@@ -317,10 +385,12 @@ export interface HostExtensionApi extends PluginApi {
   registerCommand(command: SlashCommandDefinition): void;
   registerPrefixProvider(provider: PrefixProvider): void;
   registerTurnMetaProvider(provider: TurnMetaProvider): void;
+  registerPluginEventSchema(schema: PluginEventSchemaDefinition): void;
   invalidatePrefix(urgency: PrefixRefreshUrgency): void;
   notify(notification: Omit<HostNotification, "source">): void;
   emitPluginEvent(topic: string, payload?: JsonObject): void;
   listPlugins(): readonly PluginMeta[];
+  listPluginEvents(): readonly RegisteredPluginEventMeta[];
   readEvents(): Promise<readonly SessionEvent[]>;
   readSegments(options?: ReadSegmentsOptions): Promise<readonly SessionSegmentEvents[]>;
   onHostEvent(listener: (event: HostEvent) => Promise<void> | void): void;
@@ -365,6 +435,11 @@ export interface SessionHost {
   stop(): Promise<void>;
 
   sendMessage(input: SendMessageInput): Promise<SendMessageReceipt>;
+  enqueueTrigger(input: EnqueueTriggerInput): Promise<TriggerDeliveryReceipt>;
+  cancelPendingTriggers(
+    predicate?: (meta: { readonly deliveryId: string; readonly ruleId: string }) => boolean,
+    reason?: string,
+  ): number;
   abort(): void;
   compact(): Promise<PressureReliefResult>;
 
@@ -376,6 +451,7 @@ export interface SessionHost {
   ): Promise<CommandResult>;
 
   listPlugins(): readonly PluginMeta[];
+  listPluginEvents(): readonly RegisteredPluginEventMeta[];
   loadPlugin(plugin: HostPlugin, options?: PluginControlOptions): Promise<void>;
   unloadPlugin(pluginName: string, options?: PluginControlOptions): Promise<boolean>;
   setPluginEnabled(

@@ -156,7 +156,7 @@ function buildClosedTurns(
       if (maxTurnStartSegment !== undefined && rec.origSegment > maxTurnStartSegment) {
         break;
       }
-      const trusted = trustedChannels.has(ev.channel);
+      const trusted = ev.origin !== "system_trigger" && trustedChannels.has(ev.channel);
       const { date } = formatLocalTimestamp(ev.ts);
       const cleanText = truncateHeadTail(ev.content.trim(), maxSingleMessageChars);
       activeTurn = {
@@ -404,7 +404,8 @@ export function formatSegmentForHistoryIndex(
   for (const ev of seg.events) {
     if (ev.carriedFrom) {
       if (ev.type === "user_message") {
-        currentTurnTrusted = !trustedChannels || trustedChannels.has(ev.channel);
+        currentTurnTrusted =
+          ev.origin !== "system_trigger" && (!trustedChannels || trustedChannels.has(ev.channel));
       }
       continue;
     }
@@ -414,7 +415,8 @@ export function formatSegmentForHistoryIndex(
     }
 
     if (ev.type === "user_message") {
-      currentTurnTrusted = !trustedChannels || trustedChannels.has(ev.channel);
+      currentTurnTrusted =
+        ev.origin !== "system_trigger" && (!trustedChannels || trustedChannels.has(ev.channel));
       if (!currentTurnTrusted) continue;
       const trimmed = ev.content.trim();
       if (trimmed.length === 0) continue;
@@ -463,12 +465,14 @@ export function extractHistoryWindow(
   for (const ev of seg.events) {
     if (ev.carriedFrom) {
       if (ev.type === "user_message") {
-        currentTurnTrusted = !trustedChannels || trustedChannels.has(ev.channel);
+        currentTurnTrusted =
+          ev.origin !== "system_trigger" && (!trustedChannels || trustedChannels.has(ev.channel));
       }
       continue;
     }
     if (ev.type === "user_message") {
-      currentTurnTrusted = !trustedChannels || trustedChannels.has(ev.channel);
+      currentTurnTrusted =
+        ev.origin !== "system_trigger" && (!trustedChannels || trustedChannels.has(ev.channel));
       if (!currentTurnTrusted) continue;
       const trimmed = ev.content.trim();
       if (trimmed.length === 0) continue;

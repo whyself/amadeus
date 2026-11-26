@@ -10,7 +10,7 @@ import { assemblePrompt, formatIsoDate, freezePrefix } from "../context/prefix.t
 import type { FrozenPrefix } from "../context/prefix.ts";
 import { runAgentLoop } from "../core/agent-loop.ts";
 import { totalInputTokens } from "../core/types.ts";
-import type { AgentLoopEvent, SystemBlock, TurnRecord } from "../core/types.ts";
+import type { AgentLoopEvent, JsonSchemaObject, SystemBlock, TurnRecord } from "../core/types.ts";
 import { createRuntimeBridge } from "../runtime/bridge.ts";
 import { createBuiltinToolsPlugin } from "../runtime/builtin-tools.ts";
 import type { BuiltinToolsOptions } from "../runtime/builtin-tools.ts";
@@ -43,6 +43,7 @@ import type {
   RequestHeaderSnapshot,
   SessionEvent,
   SessionMetrics,
+  SystemTriggerSignal,
 } from "../session/types.ts";
 import {
   createPlatformAttachmentOpener,
@@ -59,6 +60,7 @@ import type {
   CommandMeta,
   CommandResult,
   ControlCommandContext,
+  EnqueueTriggerInput,
   ExpandCommandContext,
   HostEvent,
   HostExtensionApi,
@@ -71,10 +73,12 @@ import type {
   JsonValue,
   PendingApprovalView,
   PluginControlOptions,
+  PluginEventSchemaDefinition,
   PluginMeta,
   PrefixProvider,
   PrefixRefreshUrgency,
   RecentFileCandidate,
+  RegisteredPluginEventMeta,
   RunCommandOptions,
   SendMessageInput,
   SendMessageReceipt,
@@ -82,6 +86,10 @@ import type {
   SessionHostConfig,
   SlashCommandDefinition,
   SubscribeOptions,
+  TriggerDeliveryMode,
+  TriggerDeliveryReceipt,
+  TriggerDeliverySettlement,
+  TriggerSettlementStatus,
   TurnMetaProvider,
   TurnOutcome,
   TurnTightenPolicy,
@@ -156,6 +164,26 @@ interface PendingApprovalEntry {
   readonly resolve: (response: ApprovalResponse) => void;
 }
 
+interface BufferedTriggerEntry {
+  readonly deliveryId: string;
+  readonly ruleId: string;
+  readonly ruleName: string;
+  readonly kind: "schedule" | "event_trigger";
+  readonly prompt: string;
+  readonly triggeredAt: string;
+  readonly eventContext: string | undefined;
+  readonly deliveryMode: TriggerDeliveryMode;
+  readonly mergeKey: string | undefined;
+  readonly expiresAtMs: number;
+  readonly disableFullAccess: boolean;
+  readonly turnPolicySnapshot: TurnTightenPolicy | undefined;
+  readonly correlationMeta: JsonObject | undefined;
+  readonly shouldCommit: (() => boolean) | undefined;
+  readonly onSettled: ((settlement: TriggerDeliverySettlement) => void) | undefined;
+  coalescedCount: number;
+  settled: boolean;
+}
+
 interface QueuedTurnTask {
   readonly kind: "turn";
   readonly turnId: string;
@@ -164,6 +192,8 @@ interface QueuedTurnTask {
   readonly attachments: readonly UserAttachment[];
   readonly correlationMeta: JsonObject | undefined;
   readonly channel: string;
+  readonly origin?: "system_trigger";
+  readonly standaloneTriggers?: readonly BufferedTriggerEntry[];
   readonly turnPolicySnapshot: TurnTightenPolicy | undefined;
   finished: boolean;
 }
@@ -248,10 +278,172 @@ interface DeactivationImpact {
 
 const DEFAULT_TRUSTED_CHANNELS: readonly string[] = ["cli", "desktop", "web_local"];
 const EMPTY_PLUGIN_META_LIST: readonly PluginMeta[] = Object.freeze([]);
+const EMPTY_PLUGIN_EVENT_LIST: readonly RegisteredPluginEventMeta[] = Object.freeze([]);
 const DEFAULT_TURN_META_TIMEOUT_MS = 3_000;
 const MAX_TURN_META_LINE_CHARS = 512;
 const MAX_TURN_META_TOTAL_CHARS = 4_096;
 const PLUGIN_EVENT_TOPIC_RE = /^[a-z][a-z0-9._:-]{0,127}$/;
+const MAX_EVENT_DESCRIPTION_CHARS = 512;
+const MAX_EVENT_SCHEMA_JSON_CHARS = 8_192;
+const MAX_PENDING_TRIGGER_BUFFER = 16;
+const MAX_QUEUED_WAKE_ALONE_TRIGGERS = 16;
+const MAX_TRIGGER_PROMPT_CHARS = 4_096;
+const MAX_TRIGGER_EVENT_CONTEXT_CHARS = 4_096;
+const DEFAULT_TRIGGER_BUFFER_TTL_MS = 30 * 60 * 1_000;
+const TRIGGER_WRITE_DENY_RULES: readonly DenyRule[] = Object.freeze([
+  Object.freeze({
+    tool: "scheduler_create_schedule",
+    reason: "Creating schedules is forbidden inside trigger or attached-trigger turns.",
+  }),
+  Object.freeze({
+    tool: "scheduler_create_trigger",
+    reason: "Creating triggers is forbidden inside trigger or attached-trigger turns.",
+  }),
+  Object.freeze({
+    tool: "scheduler_update",
+    reason: "Updating scheduler rules is forbidden inside trigger or attached-trigger turns.",
+  }),
+  Object.freeze({
+    tool: "scheduler_delete",
+    reason: "Deleting scheduler rules is forbidden inside trigger or attached-trigger turns.",
+  }),
+]);
+
+function pluginEventSchemaKey(source: string, topic: string): string {
+  return `${source}\0${topic}`;
+}
+
+function sliceUtf8Bytes(raw: string, maxBytes: number): string {
+  const buf = Buffer.from(raw, "utf8");
+  if (buf.length <= maxBytes) return raw;
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function truncateTriggerEventContext(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const cleaned = raw.replace(/\r\n/g, "\n").trim();
+  if (cleaned.length === 0) return undefined;
+  if (Buffer.byteLength(cleaned, "utf8") <= MAX_TRIGGER_EVENT_CONTEXT_CHARS) return cleaned;
+  const preview = sliceUtf8Bytes(cleaned, Math.max(256, MAX_TRIGGER_EVENT_CONTEXT_CHARS - 96));
+  return JSON.stringify({ truncated: true, preview });
+}
+
+function toSystemTriggerSignal(entry: BufferedTriggerEntry): SystemTriggerSignal {
+  return {
+    deliveryId: entry.deliveryId,
+    ruleId: entry.ruleId,
+    ruleName: entry.ruleName,
+    kind: entry.kind,
+    prompt: entry.prompt,
+    triggeredAt: entry.triggeredAt,
+    ...(entry.eventContext !== undefined ? { eventContext: entry.eventContext } : {}),
+    ...(entry.coalescedCount > 1 ? { coalescedCount: entry.coalescedCount } : {}),
+  };
+}
+
+function settleTriggerEntryOnce(
+  entry: BufferedTriggerEntry,
+  status: TriggerSettlementStatus,
+  turnId?: string,
+  reason?: string,
+): void {
+  if (entry.settled) return;
+  entry.settled = true;
+  if (!entry.onSettled) return;
+  try {
+    entry.onSettled({
+      deliveryId: entry.deliveryId,
+      status,
+      ...(turnId !== undefined ? { turnId } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    });
+  } catch {
+  }
+}
+
+function validateAndFreezeEventSchema(
+  source: string,
+  schema: PluginEventSchemaDefinition,
+): RegisteredPluginEventMeta {
+  assertValidPluginEventTopic(schema.topic);
+  if (typeof schema.description !== "string" || schema.description.trim().length === 0) {
+    throw new Error(`Plugin "${source}" event "${schema.topic}" must provide a non-empty description.`);
+  }
+  const description = schema.description.trim();
+  if (description.length > MAX_EVENT_DESCRIPTION_CHARS) {
+    throw new Error(
+      `Plugin "${source}" event "${schema.topic}" description exceeds ${MAX_EVENT_DESCRIPTION_CHARS} chars.`,
+    );
+  }
+  let frozenPayloadSchema: JsonSchemaObject | undefined;
+  if (schema.payloadSchema !== undefined) {
+    const cloned = cloneAndFreezeJsonObject(
+      schema.payloadSchema as JsonObject,
+      `eventSchema(${schema.topic}).payloadSchema`,
+    );
+    const serialized = JSON.stringify(cloned);
+    if (serialized.length > MAX_EVENT_SCHEMA_JSON_CHARS) {
+      throw new Error(
+        `Plugin "${source}" event "${schema.topic}" payloadSchema exceeds ${MAX_EVENT_SCHEMA_JSON_CHARS} chars.`,
+      );
+    }
+    frozenPayloadSchema = cloned as JsonSchemaObject;
+  }
+  return Object.freeze({
+    source,
+    topic: schema.topic,
+    description,
+    ...(frozenPayloadSchema !== undefined ? { payloadSchema: frozenPayloadSchema } : {}),
+    subscribable: schema.subscribable ?? true,
+  });
+}
+
+function buildEffectiveTurnPermissionOverride(params: {
+  readonly isStandaloneTrigger: boolean;
+  readonly triggers: readonly BufferedTriggerEntry[];
+  readonly untrustedBase: TurnTightenPolicy | undefined;
+  readonly turnSnapshot: TurnTightenPolicy | undefined;
+  readonly trusted: boolean;
+}): TurnPermissionOverride | undefined {
+  const hasTriggers = params.triggers.length > 0;
+  if (!params.isStandaloneTrigger && !hasTriggers) {
+    return mergeTurnPermissionOverride(params.untrustedBase, params.turnSnapshot, params.trusted);
+  }
+
+  const deny: DenyRule[] = [...TRIGGER_WRITE_DENY_RULES];
+  const ask: AskRule[] = [];
+  let disableFullAccess = false;
+  let requireAskNonReadOnly = false;
+
+  if (!params.isStandaloneTrigger && !params.trusted) {
+    if (params.untrustedBase?.deny) deny.push(...params.untrustedBase.deny);
+    if (params.untrustedBase?.ask) ask.push(...params.untrustedBase.ask);
+    disableFullAccess = true;
+  }
+
+  if (params.turnSnapshot?.deny) deny.push(...params.turnSnapshot.deny);
+  if (params.turnSnapshot?.ask) ask.push(...params.turnSnapshot.ask);
+
+  for (const sig of params.triggers) {
+    if (sig.turnPolicySnapshot?.deny) deny.push(...sig.turnPolicySnapshot.deny);
+    if (sig.turnPolicySnapshot?.ask) ask.push(...sig.turnPolicySnapshot.ask);
+    if (sig.disableFullAccess) {
+      disableFullAccess = true;
+      requireAskNonReadOnly = true;
+    }
+  }
+
+  return {
+    deny,
+    ...(ask.length > 0 ? { ask } : {}),
+    ...(disableFullAccess ? { disableFullAccess: true } : {}),
+    ...(requireAskNonReadOnly ? { requireAskNonReadOnly: true } : {}),
+  };
+}
 
 function assertValidPluginEventTopic(topic: string): void {
   if (typeof topic !== "string" || !PLUGIN_EVENT_TOPIC_RE.test(topic)) {
@@ -663,6 +855,9 @@ export class DefaultSessionHost implements SessionHost {
   private readonly pluginListeners = new Set<PluginListenerEntry>();
   private readonly prefixProviders = new Set<PrefixProviderEntry>();
   private readonly turnMetaProviders = new Set<TurnMetaProviderEntry>();
+  private readonly pluginEventSchemas = new Map<string, RegisteredPluginEventMeta>();
+  private readonly pendingTriggerBuffer: BufferedTriggerEntry[] = [];
+  private suppressTriggerFlushAfterAbort = false;
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
   private readonly taskQueue: ScheduledTask[] = [];
   private readonly hostDisposers: Disposer[] = [];
@@ -1131,6 +1326,8 @@ export class DefaultSessionHost implements SessionHost {
     const stagedCommandNames = new Set<string>();
     const stagedPrefixProviders: PrefixProvider[] = [];
     const stagedTurnMetaProviders: TurnMetaProvider[] = [];
+    const stagedEventSchemas: RegisteredPluginEventMeta[] = [];
+    const stagedEventSchemaKeys = new Set<string>();
     const stagedListeners: Array<(event: HostEvent) => Promise<void> | void> = [];
     const stagedEvents: StagedPluginBroadcastEvent[] = [];
     const stagedInvalidations: PrefixRefreshUrgency[] = [];
@@ -1164,8 +1361,10 @@ export class DefaultSessionHost implements SessionHost {
           concurrencySafe: tool.concurrencySafe,
           ...(tool.resolvePolicyTarget
             ? {
-                resolvePolicyTarget: (args: Readonly<Record<string, unknown>>) =>
-                  tool.resolvePolicyTarget!(args),
+                resolvePolicyTarget: (
+                  args: Readonly<Record<string, unknown>>,
+                  targetSignal?: AbortSignal,
+                ) => tool.resolvePolicyTarget!(args, targetSignal),
               }
             : {}),
           execute: (args: Record<string, unknown>, ctx: ToolExecutionContext) =>
@@ -1217,6 +1416,18 @@ export class DefaultSessionHost implements SessionHost {
       registerTurnMetaProvider: (provider) => {
         assertRegistrationAllowed("registerTurnMetaProvider");
         stagedTurnMetaProviders.push(provider);
+      },
+      registerPluginEventSchema: (schema) => {
+        assertRegistrationAllowed("registerPluginEventSchema");
+        const meta = validateAndFreezeEventSchema(pluginName, schema);
+        const key = pluginEventSchemaKey(pluginName, meta.topic);
+        if (this.pluginEventSchemas.has(key) || stagedEventSchemaKeys.has(key)) {
+          throw new Error(
+            `Plugin "${pluginName}" event schema "${meta.topic}" is already registered.`,
+          );
+        }
+        stagedEventSchemaKeys.add(key);
+        stagedEventSchemas.push(meta);
       },
       invalidatePrefix: (urgency) => {
         if (writeRevoked) return;
@@ -1289,6 +1500,10 @@ export class DefaultSessionHost implements SessionHost {
         if (!isReadAllowed()) return EMPTY_PLUGIN_META_LIST;
         return this.listPlugins();
       },
+      listPluginEvents: () => {
+        if (!isReadAllowed()) return EMPTY_PLUGIN_EVENT_LIST;
+        return this.listPluginEvents();
+      },
       readEvents: async () => {
         if (!isReadAllowed()) return [];
         const events = await this.store.loadAll();
@@ -1349,6 +1564,14 @@ export class DefaultSessionHost implements SessionHost {
           throw new Error(`Slash command "/${staged.name}" is already registered.`);
         }
       }
+      for (const staged of stagedEventSchemas) {
+        const key = pluginEventSchemaKey(pluginName, staged.topic);
+        if (this.pluginEventSchemas.has(key)) {
+          throw new Error(
+            `Plugin "${pluginName}" event schema "${staged.topic}" is already registered.`,
+          );
+        }
+      }
 
       for (const staged of stagedTools) {
         this.tools.register(staged.tool);
@@ -1405,6 +1628,15 @@ export class DefaultSessionHost implements SessionHost {
         entry.slotDisposers.push(() => {
           listenerEntry.active = false;
           this.pluginListeners.delete(listenerEntry);
+        });
+      }
+      for (const schema of stagedEventSchemas) {
+        const key = pluginEventSchemaKey(pluginName, schema.topic);
+        this.pluginEventSchemas.set(key, schema);
+        entry.slotDisposers.push(() => {
+          if (this.pluginEventSchemas.get(key) === schema) {
+            this.pluginEventSchemas.delete(key);
+          }
         });
       }
 
@@ -1763,11 +1995,121 @@ export class DefaultSessionHost implements SessionHost {
     return this.stopPromise;
   }
 
+  private settlePendingTriggerBuffer(status: TriggerSettlementStatus, reason: string): void {
+    while (this.pendingTriggerBuffer.length > 0) {
+      const entry = this.pendingTriggerBuffer.shift();
+      if (!entry) continue;
+      settleTriggerEntryOnce(entry, status, undefined, reason);
+    }
+  }
+
+  private pruneExpiredBufferedTriggers(nowMs: number): void {
+    for (let i = this.pendingTriggerBuffer.length - 1; i >= 0; i--) {
+      const entry = this.pendingTriggerBuffer[i];
+      if (entry && entry.expiresAtMs <= nowMs) {
+        this.pendingTriggerBuffer.splice(i, 1);
+        settleTriggerEntryOnce(entry, "expired", undefined, "Trigger buffer entry expired before delivery.");
+      }
+    }
+  }
+
+  private evaluateTriggerValidity(entry: BufferedTriggerEntry): boolean {
+    if (!entry.shouldCommit) return true;
+    try {
+      return entry.shouldCommit();
+    } catch {
+      return false;
+    }
+  }
+
+  private hasWakeableBufferedTrigger(): boolean {
+    return this.pendingTriggerBuffer.some((entry) => entry.deliveryMode !== "piggyback_only");
+  }
+
+  private takeBufferedTriggers(
+    nowMs: number,
+    mode: "all" | "wake_eligible" = "all",
+  ): BufferedTriggerEntry[] {
+    this.pruneExpiredBufferedTriggers(nowMs);
+    if (this.pendingTriggerBuffer.length === 0) return [];
+    const selected: BufferedTriggerEntry[] = [];
+    const remaining: BufferedTriggerEntry[] = [];
+    for (const entry of this.pendingTriggerBuffer) {
+      if (!this.evaluateTriggerValidity(entry)) {
+        settleTriggerEntryOnce(entry, "cancelled", undefined, "Trigger rule or plugin was revoked before delivery.");
+        continue;
+      }
+      if (mode === "wake_eligible" && entry.deliveryMode === "piggyback_only") {
+        remaining.push(entry);
+        continue;
+      }
+      selected.push(entry);
+    }
+    this.pendingTriggerBuffer.length = 0;
+    this.pendingTriggerBuffer.push(...remaining);
+    return selected;
+  }
+
+  private restoreBufferedTriggers(entries: readonly BufferedTriggerEntry[], nowMs: number): void {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (!entry || entry.settled) continue;
+      if (entry.expiresAtMs <= nowMs) {
+        settleTriggerEntryOnce(entry, "expired", undefined, "Trigger expired before turn persisted.");
+        continue;
+      }
+      if (this.pendingTriggerBuffer.length >= MAX_PENDING_TRIGGER_BUFFER) {
+        settleTriggerEntryOnce(entry, "dropped", undefined, "Trigger buffer full while restoring.");
+        continue;
+      }
+      this.pendingTriggerBuffer.unshift(entry);
+    }
+  }
+
+  private shiftNextScheduledTask(): ScheduledTask | undefined {
+    const maintenanceIdx = this.taskQueue.findIndex((t) => t.kind !== "turn");
+    if (maintenanceIdx !== -1) {
+      return this.taskQueue.splice(maintenanceIdx, 1)[0];
+    }
+    const humanIdx = this.taskQueue.findIndex(
+      (t) => t.kind === "turn" && t.origin !== "system_trigger",
+    );
+    if (humanIdx !== -1) {
+      return this.taskQueue.splice(humanIdx, 1)[0];
+    }
+    return this.taskQueue.shift();
+  }
+
+  private createStandaloneTriggerTask(entries: readonly BufferedTriggerEntry[]): QueuedTurnTask {
+    const firstCorrelation = entries.find((e) => e.correlationMeta !== undefined)?.correlationMeta;
+    return {
+      kind: "turn",
+      turnId: crypto.randomUUID(),
+      text: "",
+      skipInlineExpand: true,
+      attachments: [],
+      correlationMeta: firstCorrelation,
+      channel: "scheduler",
+      origin: "system_trigger",
+      standaloneTriggers: entries,
+      turnPolicySnapshot: undefined,
+      finished: false,
+    };
+  }
+
   private cancelAllQueuedTasks(turnOutcome: TurnOutcome, reason: string): void {
+    const triggerStatus: TriggerSettlementStatus =
+      turnOutcome === "failed" ? "failed" : "cancelled";
+    this.settlePendingTriggerBuffer(triggerStatus, reason);
     while (this.taskQueue.length > 0) {
       const task = this.taskQueue.shift();
       if (!task) continue;
       if (task.kind === "turn") {
+        if (task.standaloneTriggers) {
+          for (const entry of task.standaloneTriggers) {
+            settleTriggerEntryOnce(entry, triggerStatus, task.turnId, reason);
+          }
+        }
         this.finishTurnOnce(task, turnOutcome, turnOutcome === "failed" ? reason : undefined);
       } else if (!task.settled) {
         task.settled = true;
@@ -1776,13 +2118,26 @@ export class DefaultSessionHost implements SessionHost {
     }
   }
 
-  private finishTurnOnce(task: QueuedTurnTask, outcome: TurnOutcome, error?: string): void {
+  private finishTurnOnce(
+    task: QueuedTurnTask,
+    outcome: TurnOutcome,
+    error?: string,
+    deliveryIds?: readonly string[],
+  ): void {
     if (task.finished) return;
     task.finished = true;
+    const effectiveDeliveryIds =
+      deliveryIds && deliveryIds.length > 0
+        ? deliveryIds
+        : task.standaloneTriggers && task.standaloneTriggers.length > 0
+          ? task.standaloneTriggers.map((t) => t.deliveryId)
+          : undefined;
     this.emitEvent({
       type: "turn_finished",
       turnId: task.turnId,
       channel: task.channel,
+      ...(task.origin !== undefined ? { origin: task.origin } : {}),
+      ...(effectiveDeliveryIds !== undefined ? { deliveryIds: effectiveDeliveryIds } : {}),
       outcome,
       ...(error !== undefined ? { error } : {}),
       ...(task.correlationMeta !== undefined ? { correlationMeta: task.correlationMeta } : {}),
@@ -1802,19 +2157,33 @@ export class DefaultSessionHost implements SessionHost {
       .then(() => this.drainQueue())
       .finally(() => {
         this.drainPromise = null;
-        if (this.taskQueue.length > 0 && this.status === "ready" && !this.stopRequested) {
+        if (
+          this.status === "ready" &&
+          !this.stopRequested &&
+          (this.taskQueue.length > 0 ||
+            (!this.suppressTriggerFlushAfterAbort && this.hasWakeableBufferedTrigger()))
+        ) {
           this.ensureDrainScheduled();
         }
       });
   }
 
   private async drainQueue(): Promise<void> {
-    while (this.taskQueue.length > 0) {
+    while (true) {
       if (this.stopRequested || this.status === "recovery_required" || this.status === "disposed") {
         break;
       }
-      const next = this.taskQueue.shift();
-      if (!next) continue;
+      let next = this.shiftNextScheduledTask();
+      if (!next) {
+        this.pruneExpiredBufferedTriggers(this.now().getTime());
+        if (!this.suppressTriggerFlushAfterAbort && this.hasWakeableBufferedTrigger()) {
+          const batch = this.takeBufferedTriggers(this.now().getTime(), "wake_eligible");
+          if (batch.length > 0) {
+            next = this.createStandaloneTriggerTask(batch);
+          }
+        }
+      }
+      if (!next) break;
       if (next.kind === "turn") {
         await this.executeTurnTask(next);
       } else {
@@ -2259,15 +2628,27 @@ export class DefaultSessionHost implements SessionHost {
     this.activeTurnWriteFailed = false;
     this.activeTurnWriteFailureMessage = null;
 
+    const isStandaloneTrigger = task.origin === "system_trigger";
+    const trusted = isStandaloneTrigger ? false : this.isTrustedChannel(task.channel);
+    let claimedTriggers: BufferedTriggerEntry[] = isStandaloneTrigger
+      ? [...(task.standaloneTriggers ?? [])]
+      : [];
+    let triggersCommitted = false;
+    const committedDeliveryIds: string[] = [];
+
+    const initialDeliveryIds =
+      claimedTriggers.length > 0 ? claimedTriggers.map((t) => t.deliveryId) : undefined;
+
     this.setStatus("running");
     this.emitEvent({
       type: "turn_started",
       turnId: task.turnId,
       channel: task.channel,
+      ...(task.origin !== undefined ? { origin: task.origin } : {}),
+      ...(initialDeliveryIds !== undefined ? { deliveryIds: initialDeliveryIds } : {}),
       ...(task.correlationMeta !== undefined ? { correlationMeta: task.correlationMeta } : {}),
     });
 
-    const trusted = this.isTrustedChannel(task.channel);
     let outcome: TurnOutcome = "completed";
     let errorMessage: string | undefined;
     let userMessageDate = formatIsoDate(this.now());
@@ -2278,59 +2659,72 @@ export class DefaultSessionHost implements SessionHost {
     let wroteCheckpointOnAbort = false;
 
     try {
-      const expandCtx: ExpandCommandContext = {
-        signal: controller.signal,
-        channel: task.channel,
-        trustedChannel: trusted,
-        getState: () => this.getState(),
-        getMetrics: () => this.getMetrics(),
-        listCommands: () => this.listCommands(),
-        listPlugins: () => this.listPlugins(),
-      };
+      let combinedContent = "";
+      let normalizedImages: readonly { readonly path: string; readonly mediaType: "image/png" | "image/jpeg" | "image/webp" | "image/gif"; readonly sha256?: string }[] = [];
+      let normalizedAttachedPaths: readonly string[] = [];
 
-      const expanded = task.skipInlineExpand
-        ? { text: task.text, attachments: [] as readonly UserAttachment[] }
-        : await expandInlineCommands(task.text, this.commands, expandCtx);
-      if (controller.signal.aborted) {
-        outcome = "aborted";
-        return;
-      }
+      if (!isStandaloneTrigger) {
+        const expandCtx: ExpandCommandContext = {
+          signal: controller.signal,
+          channel: task.channel,
+          trustedChannel: trusted,
+          getState: () => this.getState(),
+          getMetrics: () => this.getMetrics(),
+          listCommands: () => this.listCommands(),
+          listPlugins: () => this.listPlugins(),
+        };
 
-      const mergedAttachments: UserAttachment[] = [...task.attachments, ...expanded.attachments];
-      const normalizedAttachments = await normalizeAttachments(mergedAttachments, {
-        workspaceDir: this.config.workspaceDir,
-        sessionDir: this.sessionDir,
-        blobDir: this.blobDir,
-        pathPolicy: this.config.pathPolicy ?? {},
-        trustedChannel: trusted,
-        fileOpener: this.fileOpener,
-        ...(this.config.maxInlineAttachmentBytes !== undefined
-          ? { maxInlineAttachmentBytes: this.config.maxInlineAttachmentBytes }
-          : {}),
-        ...(this.config.maxInlineAttachmentTokens !== undefined
-          ? { maxInlineAttachmentTokens: this.config.maxInlineAttachmentTokens }
-          : {}),
-        ...(this.config.maxImageBytes !== undefined
-          ? { maxImageBytes: this.config.maxImageBytes }
-          : {}),
-        ...(this.config.maxAttachmentsPerTurn !== undefined
-          ? { maxAttachmentsPerTurn: this.config.maxAttachmentsPerTurn }
-          : {}),
-        ...(this.config.maxTotalInlineAttachmentBytes !== undefined
-          ? { maxTotalInlineAttachmentBytes: this.config.maxTotalInlineAttachmentBytes }
-          : {}),
-        ...(this.config.maxTotalInlineAttachmentTokens !== undefined
-          ? { maxTotalInlineAttachmentTokens: this.config.maxTotalInlineAttachmentTokens }
-          : {}),
-        ...(this.config.maxTotalImageBytes !== undefined
-          ? { maxTotalImageBytes: this.config.maxTotalImageBytes }
-          : {}),
-        signal: controller.signal,
-      });
+        const expanded = task.skipInlineExpand
+          ? { text: task.text, attachments: [] as readonly UserAttachment[] }
+          : await expandInlineCommands(task.text, this.commands, expandCtx);
+        if (controller.signal.aborted) {
+          outcome = "aborted";
+          return;
+        }
 
-      if (controller.signal.aborted) {
-        outcome = "aborted";
-        return;
+        const mergedAttachments: UserAttachment[] = [...task.attachments, ...expanded.attachments];
+        const normalizedAttachments = await normalizeAttachments(mergedAttachments, {
+          workspaceDir: this.config.workspaceDir,
+          sessionDir: this.sessionDir,
+          blobDir: this.blobDir,
+          pathPolicy: this.config.pathPolicy ?? {},
+          trustedChannel: trusted,
+          fileOpener: this.fileOpener,
+          ...(this.config.maxInlineAttachmentBytes !== undefined
+            ? { maxInlineAttachmentBytes: this.config.maxInlineAttachmentBytes }
+            : {}),
+          ...(this.config.maxInlineAttachmentTokens !== undefined
+            ? { maxInlineAttachmentTokens: this.config.maxInlineAttachmentTokens }
+            : {}),
+          ...(this.config.maxImageBytes !== undefined
+            ? { maxImageBytes: this.config.maxImageBytes }
+            : {}),
+          ...(this.config.maxAttachmentsPerTurn !== undefined
+            ? { maxAttachmentsPerTurn: this.config.maxAttachmentsPerTurn }
+            : {}),
+          ...(this.config.maxTotalInlineAttachmentBytes !== undefined
+            ? { maxTotalInlineAttachmentBytes: this.config.maxTotalInlineAttachmentBytes }
+            : {}),
+          ...(this.config.maxTotalInlineAttachmentTokens !== undefined
+            ? { maxTotalInlineAttachmentTokens: this.config.maxTotalInlineAttachmentTokens }
+            : {}),
+          ...(this.config.maxTotalImageBytes !== undefined
+            ? { maxTotalImageBytes: this.config.maxTotalImageBytes }
+            : {}),
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted) {
+          outcome = "aborted";
+          return;
+        }
+
+        combinedContent =
+          normalizedAttachments.textBlocks.length > 0
+            ? `${normalizedAttachments.textBlocks.join("\n\n")}\n\n${expanded.text}`.trim()
+            : expanded.text;
+        normalizedImages = normalizedAttachments.images;
+        normalizedAttachedPaths = normalizedAttachments.attachedPaths;
       }
 
       await this.ensurePrefixFreshForModelCall(controller.signal);
@@ -2339,11 +2733,6 @@ export class DefaultSessionHost implements SessionHost {
         outcome = "aborted";
         return;
       }
-
-      const combinedContent =
-        normalizedAttachments.textBlocks.length > 0
-          ? `${normalizedAttachments.textBlocks.join("\n\n")}\n\n${expanded.text}`.trim()
-          : expanded.text;
 
       const pluginTurnMeta = await this.collectPluginTurnMeta(controller.signal);
       if (controller.signal.aborted) {
@@ -2367,23 +2756,57 @@ export class DefaultSessionHost implements SessionHost {
         ...(emitPluginMeta ? pluginTurnMeta : []),
       ];
 
+      if (!isStandaloneTrigger && trusted) {
+        claimedTriggers = this.takeBufferedTriggers(turnNow.getTime(), "all");
+      } else if (isStandaloneTrigger) {
+        const validStandalone: BufferedTriggerEntry[] = [];
+        for (const entry of claimedTriggers) {
+          if (entry.expiresAtMs <= turnNow.getTime()) {
+            settleTriggerEntryOnce(entry, "expired", task.turnId, "Trigger expired before turn persisted.");
+          } else if (!this.evaluateTriggerValidity(entry)) {
+            settleTriggerEntryOnce(
+              entry,
+              "cancelled",
+              task.turnId,
+              "Trigger rule or plugin was revoked before turn persisted.",
+            );
+          } else {
+            validStandalone.push(entry);
+          }
+        }
+        claimedTriggers = validStandalone;
+        if (claimedTriggers.length === 0) {
+          outcome = "cancelled";
+          return;
+        }
+      }
+      const attachedTriggerSignals =
+        claimedTriggers.length > 0 ? claimedTriggers.map(toSystemTriggerSignal) : undefined;
+
       try {
         await this.store.append(
           {
             type: "user_message",
             content: combinedContent,
             channel: task.channel,
+            ...(isStandaloneTrigger ? { origin: "system_trigger" as const } : {}),
+            ...(attachedTriggerSignals !== undefined
+              ? { attachedTriggers: attachedTriggerSignals }
+              : {}),
             ...(turnMetaLines.length > 0 ? { turnMetaLines } : {}),
             ...(clearedPluginMeta ? { pluginTurnMetaCleared: true } : {}),
-            ...(normalizedAttachments.images.length > 0
-              ? { images: normalizedAttachments.images }
-              : {}),
-            ...(normalizedAttachments.attachedPaths.length > 0
-              ? { attachedPaths: normalizedAttachments.attachedPaths }
+            ...(normalizedImages.length > 0 ? { images: normalizedImages } : {}),
+            ...(normalizedAttachedPaths.length > 0
+              ? { attachedPaths: normalizedAttachedPaths }
               : {}),
           },
           { ts: turnTs },
         );
+        triggersCommitted = true;
+        for (const entry of claimedTriggers) {
+          committedDeliveryIds.push(entry.deliveryId);
+          settleTriggerEntryOnce(entry, "committed", task.turnId);
+        }
         if (emitPluginMeta) {
           this.lastEmittedPluginTurnMeta = pluginTurnMeta;
         } else if (
@@ -2395,6 +2818,9 @@ export class DefaultSessionHost implements SessionHost {
       } catch (writeError) {
         this.activeTurnWriteFailed = true;
         const detail = writeError instanceof Error ? writeError.message : String(writeError);
+        for (const entry of claimedTriggers) {
+          settleTriggerEntryOnce(entry, "failed", task.turnId, detail);
+        }
         this.enterRecoveryRequired(`Failed to append user_message: ${detail}`);
         outcome = "failed";
         errorMessage = detail;
@@ -2407,15 +2833,22 @@ export class DefaultSessionHost implements SessionHost {
         return;
       }
 
-      const effectiveTurnPolicy = mergeTurnPermissionOverride(
-        this.untrustedChannelPolicy,
-        task.turnPolicySnapshot,
+      const effectiveTurnPolicy = buildEffectiveTurnPermissionOverride({
+        isStandaloneTrigger,
+        triggers: claimedTriggers,
+        untrustedBase: this.untrustedChannelPolicy,
+        turnSnapshot: task.turnPolicySnapshot,
         trusted,
-      );
+      });
 
       const turnExecuteTool = this.bridge.createTurnExecuteTool(
         effectiveTurnPolicy,
         this.createTurnApprovalHandler(task.turnId, task.channel),
+        {
+          turnOrigin: isStandaloneTrigger ? "system_trigger" : "human",
+          hasAttachedTriggers: claimedTriggers.length > 0,
+          trustedChannel: isStandaloneTrigger ? false : trusted,
+        },
       );
 
       const handleLoopEvent = this.bridge.wrapOnEvent((event: AgentLoopEvent) => {
@@ -2605,6 +3038,22 @@ export class DefaultSessionHost implements SessionHost {
         });
       }
     } finally {
+      if (!triggersCommitted && claimedTriggers.length > 0) {
+        if (this.stopRequested || this.status === "recovery_required") {
+          const settleStatus: TriggerSettlementStatus =
+            this.status === "recovery_required" ? "failed" : "cancelled";
+          for (const entry of claimedTriggers) {
+            settleTriggerEntryOnce(
+              entry,
+              settleStatus,
+              task.turnId,
+              errorMessage ?? "Turn aborted before persistence.",
+            );
+          }
+        } else {
+          this.restoreBufferedTriggers(claimedTriggers, this.now().getTime());
+        }
+      }
       this.rejectAllPendingApprovals("Turn ended.");
       if (this.activeWorkController === controller) {
         this.activeWorkController = null;
@@ -2620,7 +3069,7 @@ export class DefaultSessionHost implements SessionHost {
       ) {
         this.setStatus("ready");
       }
-      this.finishTurnOnce(task, outcome, errorMessage);
+      this.finishTurnOnce(task, outcome, errorMessage, committedDeliveryIds);
     }
   }
 
@@ -2678,13 +3127,16 @@ export class DefaultSessionHost implements SessionHost {
       finished: false,
     };
 
+    this.suppressTriggerFlushAfterAbort = false;
+
     let interruptedTurnId: string | undefined;
     if (deliveryMode === "interrupt" && isBusy) {
       if (this.activeTurnId !== null) {
         interruptedTurnId = this.activeTurnId;
       }
       this.taskQueue.unshift(task);
-      this.abort();
+      this.rejectAllPendingApprovals("Turn interrupted by new message.");
+      this.activeWorkController?.abort();
     } else {
       this.taskQueue.push(task);
     }
@@ -2702,7 +3154,217 @@ export class DefaultSessionHost implements SessionHost {
     return this.enqueueTurnMessage(input, { skipInlineExpand: false });
   }
 
+  enqueueTrigger(input: EnqueueTriggerInput): Promise<TriggerDeliveryReceipt> {
+    if (
+      this.status === "created" ||
+      this.status === "starting" ||
+      this.status === "stopping" ||
+      this.status === "recovery_required" ||
+      this.status === "disposed"
+    ) {
+      return Promise.reject(
+        new Error(`Cannot enqueueTrigger while SessionHost is in status "${this.status}".`),
+      );
+    }
+
+    if (typeof input.ruleId !== "string" || input.ruleId.trim().length === 0) {
+      return Promise.reject(new Error("Invalid trigger input: ruleId must be a non-empty string."));
+    }
+    if (typeof input.ruleName !== "string" || input.ruleName.trim().length === 0) {
+      return Promise.reject(new Error("Invalid trigger input: ruleName must be a non-empty string."));
+    }
+    if (typeof input.prompt !== "string" || input.prompt.trim().length === 0) {
+      return Promise.reject(new Error("Invalid trigger input: prompt must be a non-empty string."));
+    }
+    if (input.prompt.length > MAX_TRIGGER_PROMPT_CHARS) {
+      return Promise.reject(
+        new Error(`Invalid trigger input: prompt exceeds ${MAX_TRIGGER_PROMPT_CHARS} chars.`),
+      );
+    }
+
+    let safeCorrelationMeta: JsonObject | undefined;
+    if (input.correlationMeta !== undefined) {
+      try {
+        safeCorrelationMeta = cloneAndFreezeJsonObject(input.correlationMeta, "correlationMeta");
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    }
+
+    let turnPolicySnapshot: TurnTightenPolicy | undefined;
+    try {
+      turnPolicySnapshot = cloneTurnPolicy(input.turnPolicy);
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+
+    const nowDate = this.now();
+    const nowMs = nowDate.getTime();
+    this.pruneExpiredBufferedTriggers(nowMs);
+
+    const deliveryId = input.deliveryId?.trim() || crypto.randomUUID();
+    const deliveryMode: TriggerDeliveryMode = input.deliveryMode ?? "coalesce_or_wake";
+    const ttlMs =
+      input.ttlMs !== undefined && Number.isFinite(input.ttlMs) && input.ttlMs > 0
+        ? Math.floor(input.ttlMs)
+        : DEFAULT_TRIGGER_BUFFER_TTL_MS;
+    const mergeKey =
+      input.coalesceKey !== undefined || input.groupKey !== undefined
+        ? `${input.ruleId}\0${input.coalesceKey ?? ""}\0${input.groupKey ?? ""}`
+        : undefined;
+
+    const entry: BufferedTriggerEntry = {
+      deliveryId,
+      ruleId: input.ruleId.trim(),
+      ruleName: input.ruleName.trim(),
+      kind: input.kind,
+      prompt: input.prompt,
+      triggeredAt: input.triggeredAt ?? nowDate.toISOString(),
+      eventContext: truncateTriggerEventContext(input.eventContext),
+      deliveryMode,
+      mergeKey,
+      expiresAtMs: nowMs + ttlMs,
+      disableFullAccess: input.disableFullAccess === true,
+      turnPolicySnapshot,
+      correlationMeta: safeCorrelationMeta,
+      shouldCommit: input.shouldCommit,
+      onSettled: input.onSettled,
+      coalescedCount: 1,
+      settled: false,
+    };
+
+    const isBusy =
+      this.status === "running" ||
+      this.status === "awaiting_approval" ||
+      this.status === "compacting" ||
+      this.drainPromise !== null ||
+      this.taskQueue.length > 0;
+
+    if (deliveryMode === "wake_alone") {
+      const queuedWakeCount = this.taskQueue.filter(
+        (t) => t.kind === "turn" && t.origin === "system_trigger",
+      ).length;
+      if (queuedWakeCount >= MAX_QUEUED_WAKE_ALONE_TRIGGERS) {
+        settleTriggerEntryOnce(entry, "dropped", undefined, "Standalone trigger queue is full.");
+        return Promise.resolve({
+          deliveryId,
+          disposition: "dropped_queue_full",
+        });
+      }
+      this.suppressTriggerFlushAfterAbort = false;
+      const task = this.createStandaloneTriggerTask([entry]);
+      this.taskQueue.push(task);
+      this.ensureDrainScheduled();
+      return Promise.resolve({
+        deliveryId,
+        disposition: "queued_wake",
+        turnId: task.turnId,
+      });
+    }
+
+    if (deliveryMode === "coalesce_or_wake" && !isBusy) {
+      this.suppressTriggerFlushAfterAbort = false;
+      const existing = this.takeBufferedTriggers(nowMs, "wake_eligible");
+      const batch = [...existing, entry];
+      const task = this.createStandaloneTriggerTask(batch);
+      this.taskQueue.push(task);
+      this.ensureDrainScheduled();
+      return Promise.resolve({
+        deliveryId,
+        disposition: "queued_wake",
+        turnId: task.turnId,
+      });
+    }
+
+    if (mergeKey !== undefined) {
+      const existingIdx = this.pendingTriggerBuffer.findIndex((item) => item.mergeKey === mergeKey);
+      if (existingIdx !== -1) {
+        const previous = this.pendingTriggerBuffer[existingIdx]!;
+        entry.coalescedCount = previous.coalescedCount + 1;
+        this.pendingTriggerBuffer[existingIdx] = entry;
+        settleTriggerEntryOnce(
+          previous,
+          "replaced",
+          undefined,
+          `Replaced by newer trigger delivery "${deliveryId}".`,
+        );
+        if (deliveryMode === "coalesce_or_wake") {
+          this.suppressTriggerFlushAfterAbort = false;
+          this.ensureDrainScheduled();
+        }
+        return Promise.resolve({
+          deliveryId,
+          disposition: "coalesced_into_existing",
+        });
+      }
+    }
+
+    if (this.pendingTriggerBuffer.length >= MAX_PENDING_TRIGGER_BUFFER) {
+      settleTriggerEntryOnce(entry, "dropped", undefined, "Pending trigger buffer is full.");
+      return Promise.resolve({
+        deliveryId,
+        disposition: "dropped_queue_full",
+      });
+    }
+
+    this.pendingTriggerBuffer.push(entry);
+    if (deliveryMode === "coalesce_or_wake") {
+      this.suppressTriggerFlushAfterAbort = false;
+      this.ensureDrainScheduled();
+    }
+    return Promise.resolve({
+      deliveryId,
+      disposition: "buffered_for_coalesce",
+    });
+  }
+
+  cancelPendingTriggers(
+    predicate?: (meta: { readonly deliveryId: string; readonly ruleId: string }) => boolean,
+    reason = "Pending trigger cancelled by caller.",
+  ): number {
+    const match = predicate ?? (() => true);
+    let cancelledCount = 0;
+
+    for (let i = this.pendingTriggerBuffer.length - 1; i >= 0; i--) {
+      const entry = this.pendingTriggerBuffer[i];
+      if (!entry) continue;
+      if (match({ deliveryId: entry.deliveryId, ruleId: entry.ruleId })) {
+        this.pendingTriggerBuffer.splice(i, 1);
+        settleTriggerEntryOnce(entry, "cancelled", undefined, reason);
+        cancelledCount += 1;
+      }
+    }
+
+    for (let i = this.taskQueue.length - 1; i >= 0; i--) {
+      const task = this.taskQueue[i];
+      if (!task || task.kind !== "turn" || task.origin !== "system_trigger" || !task.standaloneTriggers) {
+        continue;
+      }
+      const surviving: BufferedTriggerEntry[] = [];
+      let changed = false;
+      for (const entry of task.standaloneTriggers) {
+        if (match({ deliveryId: entry.deliveryId, ruleId: entry.ruleId })) {
+          settleTriggerEntryOnce(entry, "cancelled", task.turnId, reason);
+          cancelledCount += 1;
+          changed = true;
+        } else {
+          surviving.push(entry);
+        }
+      }
+      if (!changed) continue;
+      if (surviving.length === 0) {
+        this.taskQueue.splice(i, 1);
+        this.finishTurnOnce(task, "cancelled");
+      } else {
+        this.taskQueue[i] = { ...task, standaloneTriggers: surviving };
+      }
+    }
+
+    return cancelledCount;
+  }
+
   abort(): void {
+    this.suppressTriggerFlushAfterAbort = true;
     this.rejectAllPendingApprovals("Turn aborted by user.");
     this.activeWorkController?.abort();
   }
@@ -2974,6 +3636,15 @@ export class DefaultSessionHost implements SessionHost {
             turnMetaProviderCount: entry.turnMetaProviderCount,
           }),
         ),
+    );
+  }
+
+  listPluginEvents(): readonly RegisteredPluginEventMeta[] {
+    return Object.freeze(
+      [...this.pluginEventSchemas.values()].sort((a, b) => {
+        if (a.source !== b.source) return a.source.localeCompare(b.source);
+        return a.topic.localeCompare(b.topic);
+      }),
     );
   }
 

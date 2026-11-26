@@ -61,6 +61,15 @@ export function estimateEventTokens(event: SessionEvent): number {
   switch (event.type) {
     case "user_message": {
       let tokens = MESSAGE_ROLE_OVERHEAD + estimateTokens(event.content);
+      if (event.attachedTriggers && event.attachedTriggers.length > 0) {
+        tokens += 32;
+        for (const sig of event.attachedTriggers) {
+          tokens += 24 + estimateTokens(sig.ruleName) + estimateTokens(sig.prompt);
+          if (sig.eventContext) {
+            tokens += estimateTokens(sig.eventContext) + 12;
+          }
+        }
+      }
       if (event.turnMetaLines && event.turnMetaLines.length > 0) {
         tokens += estimateTokens(event.turnMetaLines.join("\n")) + 6;
       }

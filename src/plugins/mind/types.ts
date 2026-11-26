@@ -1,5 +1,10 @@
 import type { LlmUsage, ModelProvider } from "../../core/types.ts";
 import type { HostPlugin } from "../../host/types.ts";
+import type {
+  ExternalAgentId,
+  ExternalSessionsConfig,
+  ExternalSyncOutcome,
+} from "./external/types.ts";
 
 export const MIND_PLUGIN_NAME = "mind";
 
@@ -49,6 +54,7 @@ export interface MindToggles {
   readonly injectSoul: boolean;
   readonly injectMemory: boolean;
   readonly autoDaydream: boolean;
+  readonly indexExternalSessions: boolean;
 }
 
 export interface MindPluginOptions {
@@ -56,6 +62,7 @@ export interface MindPluginOptions {
   readonly modelProvider: ModelProvider;
   readonly trustedChannels?: readonly string[];
   readonly allowedIndexSources?: readonly string[];
+  readonly externalSessions?: ExternalSessionsConfig;
   readonly initialToggles?: Partial<MindToggles>;
   readonly budgets?: Partial<MindBudgets>;
   readonly maxBatchChars?: number;
@@ -206,11 +213,16 @@ export interface HistoryDocumentInput {
   readonly sourceRef: string;
   readonly title: string;
   readonly body: string;
+  readonly agent?: string;
+  readonly project?: string;
 }
 
 export interface HistorySearchOptions {
   readonly query: string;
   readonly sourceTypes?: readonly HistorySourceType[];
+  readonly agent?: ExternalAgentId;
+  readonly project?: string;
+  readonly allowedBuiltinExternalAgents?: readonly ExternalAgentId[];
   readonly limit?: number;
   readonly nowMs?: number;
 }
@@ -224,13 +236,38 @@ export interface HistorySearchHit {
   readonly validFromMs: number;
   readonly snippet: string;
   readonly anchor?: string;
+  readonly agent?: string;
+  readonly project?: string;
   readonly score: number;
+}
+
+export interface HistoryReadDocOptions {
+  readonly offsetChars?: number;
+  readonly maxChars?: number;
+  readonly allowedBuiltinExternalAgents?: readonly ExternalAgentId[];
+}
+
+export interface HistoryReadDocResult {
+  readonly docId: string;
+  readonly sourceType: HistorySourceType;
+  readonly sourcePlugin: string;
+  readonly sourceRef: string;
+  readonly title: string;
+  readonly validFromMs: number;
+  readonly agent?: string;
+  readonly project?: string;
+  readonly offsetChars: number;
+  readonly returnedChars: number;
+  readonly totalChars: number;
+  readonly nextOffset: number | null;
+  readonly content: string;
 }
 
 export interface HistoryIndexStats {
   readonly totalDocuments: number;
   readonly sessionDocuments: number;
   readonly externalDocuments: number;
+  readonly externalByAgent?: Readonly<Record<string, number>>;
 }
 
 export interface DaydreamBatchOutcome {
@@ -239,6 +276,7 @@ export interface DaydreamBatchOutcome {
   readonly skippedDuplicates: number;
   readonly usage: LlmUsage;
   readonly cursor: MindCursor | null;
+  readonly externalSync?: ExternalSyncOutcome;
 }
 
 export interface MindStatusView {

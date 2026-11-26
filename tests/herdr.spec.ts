@@ -1,0 +1,1348 @@
+import { describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  computeScreenFingerprint,
+  createDefaultSessionHost,
+  createHerdrPluginWithHandle,
+  createSchedulerPluginWithHandle,
+  HERDR_AGENT_STATUS_CHANGED_TOPIC,
+  HERDR_CLOSE_AGENT_TOOL_NAME,
+  HERDR_FOCUS_AGENT_TOOL_NAME,
+  HERDR_INTERRUPT_AGENT_TOOL_NAME,
+  HERDR_LIST_TOOL_NAME,
+  HERDR_PUT_FILE_TOOL_NAME,
+  HERDR_READ_AGENT_TOOL_NAME,
+  HERDR_RESPOND_BLOCKED_TOOL_NAME,
+  HERDR_SEND_AGENT_TOOL_NAME,
+  HERDR_SPAWN_AGENT_TOOL_NAME,
+  HERDR_WAIT_AGENT_TOOL_NAME,
+  HerdrTranscriptMapper,
+  isAllowedAgentExecutable,
+  isForbiddenShellCommand,
+  isLiveControlledAgentTerminal,
+  isOutboundSensitivePath,
+  resolveSpawnPlan,
+  SCHEDULER_CREATE_TRIGGER_TOOL_NAME,
+  stripAnsiAndControlChars,
+} from "../src/index.ts";
+import type {
+  ApprovalRequestView,
+  DefaultSessionHostConfig,
+  HerdrAppBridge,
+  HerdrAppSpaceNewParams,
+  HerdrAppSpaceNewResult,
+  HerdrCoreBackend,
+  HerdrCoreEvent,
+  HerdrCoreHelloInfo,
+  HerdrDocResult,
+  HerdrMachineInfo,
+  HerdrPutParams,
+  HerdrPutResult,
+  HerdrReadScreenResult,
+  HerdrRunParams,
+  HerdrRunResult,
+  HerdrSendParams,
+  HerdrSendResult,
+  HerdrTemplateInfo,
+  HerdrTerminalInfo,
+  HostEvent,
+  LlmStreamChunk,
+  LlmUsage,
+  ModelProvider,
+  ModelStreamParams,
+  PermissionPolicyConfig,
+  SessionEvent,
+  SessionHost,
+} from "../src/index.ts";
+
+type ToolResultEvent = Extract<SessionEvent, { type: "tool_result" }>;
+type AssistantMessageEvent = Extract<SessionEvent, { type: "assistant_message" }>;
+
+async function expectRejects(promise: Promise<unknown>, pattern: RegExp): Promise<void> {
+  let caught: unknown;
+  try {
+    await promise;
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeDefined();
+  const msg = caught instanceof Error ? caught.message : String(caught);
+  expect(msg).toMatch(pattern);
+}
+
+function makeUsage(): LlmUsage {
+  return {
+    uncachedInputTokens: 80,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 20,
+  };
+}
+
+function makePolicy(mode: PermissionPolicyConfig["mode"] = "full_access"): PermissionPolicyConfig {
+  return { mode, deny: [], ask: [], allow: [] };
+}
+
+function makeHostConfig(
+  tmpDir: string,
+  provider: ModelProvider,
+  overrides?: Partial<DefaultSessionHostConfig>,
+): DefaultSessionHostConfig {
+  return {
+    sessionId: "test-herdr-session",
+    sessionDir: path.join(tmpDir, "session"),
+    workspaceDir: tmpDir,
+    provider,
+    prefixProvider: () => [{ text: "System" }],
+    permissionPolicy: makePolicy("full_access"),
+    trustedChannels: ["tui"],
+    contextPressure: {
+      contextWindow: 100_000,
+      maxOutputTokens: 4_000,
+      outputReserveBuffer: 4_000,
+      keepRecentTurns: 1,
+      retainRatio: 0.05,
+    },
+    loopGuard: {
+      maxIterations: 15,
+      maxTotalTokens: 400_000,
+      maxConsecutiveDuplicates: 3,
+      turnTimeoutMs: 15_000,
+    },
+    ...overrides,
+  };
+}
+
+function attachTurnTracker(host: SessionHost): {
+  readonly waitTurn: (turnId: string) => Promise<Extract<HostEvent, { type: "turn_finished" }>>;
+} {
+  const finished = new Map<string, Extract<HostEvent, { type: "turn_finished" }>>();
+  const waiters = new Map<string, (ev: Extract<HostEvent, { type: "turn_finished" }>) => void>();
+
+  host.subscribe((ev) => {
+    if (ev.type === "turn_finished") {
+      finished.set(ev.turnId, ev);
+      const w = waiters.get(ev.turnId);
+      if (w) {
+        waiters.delete(ev.turnId);
+        w(ev);
+      }
+    }
+  });
+
+  const waitTurn = (turnId: string): Promise<Extract<HostEvent, { type: "turn_finished" }>> => {
+    const existing = finished.get(turnId);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve) => {
+      waiters.set(turnId, resolve);
+    });
+  };
+
+  return { waitTurn };
+}
+
+function textChunks(text: string): readonly LlmStreamChunk[] {
+  return [
+    { type: "text_delta", text },
+    { type: "usage", usage: makeUsage() },
+    { type: "finish", stopReason: "stop" },
+  ];
+}
+
+function toolCallChunks(
+  id: string,
+  name: string,
+  args: Record<string, unknown>,
+): readonly LlmStreamChunk[] {
+  return [
+    { type: "tool_call_delta", index: 0, id, name, argumentsDelta: JSON.stringify(args) },
+    { type: "usage", usage: makeUsage() },
+    { type: "finish", stopReason: "tool_use" },
+  ];
+}
+
+function createScriptedProvider(
+  handlers: Array<(params: ModelStreamParams) => AsyncIterable<LlmStreamChunk>>,
+): { readonly provider: ModelProvider; readonly calls: ModelStreamParams[] } {
+  const calls: ModelStreamParams[] = [];
+  let idx = 0;
+  const provider: ModelProvider = {
+    modelId: "test-herdr-model",
+    stream(params: ModelStreamParams): AsyncIterable<LlmStreamChunk> {
+      calls.push(params);
+      const handler = handlers[idx++];
+      if (!handler) {
+        return (async function* () {
+          for (const c of textChunks("ok")) yield c;
+        })();
+      }
+      return handler(params);
+    },
+  };
+  return { provider, calls };
+}
+
+class MockHerdrCoreBackend implements HerdrCoreBackend {
+  connected = false;
+  shouldConnect = true;
+  hello: HerdrCoreHelloInfo = {
+    generation: 1,
+    coreId: "core-mock-1",
+    coreName: "mock-host",
+    version: "0.1.21",
+    framed: true,
+    methods: [
+      "hello",
+      "terminal.list",
+      "terminal.get",
+      "terminal.read",
+      "terminal.run",
+      "terminal.label",
+      "terminal.send",
+      "terminal.keys",
+      "terminal.interrupt",
+      "terminal.put",
+      "terminal.kill",
+      "terminal.rm",
+      "template.list",
+      "doc.get",
+      "events.subscribe",
+    ],
+  };
+
+  readonly terminals = new Map<string, HerdrTerminalInfo>();
+  readonly screens = new Map<string, string>();
+  machines: HerdrMachineInfo[] = [{ name: "local", state: "connected", coreId: "core-mock-1" }];
+  templates: HerdrTemplateInfo[] = [
+    { name: "fix-bug", command: "claude", description: "Fix repo bug" },
+  ];
+  spacesDoc: unknown = { spaces: [{ id: "sp-1", name: "Main", tabs: [] }] };
+
+  readonly runCalls: HerdrRunParams[] = [];
+  readonly sendCalls: HerdrSendParams[] = [];
+  readonly keysCalls: Array<{ terminal: string; keys: readonly string[] }> = [];
+  readonly putCalls: HerdrPutParams[] = [];
+  readonly interruptCalls: string[] = [];
+  readonly killCalls: string[] = [];
+  readonly rmCalls: string[] = [];
+  readonly labelCalls: Array<{ terminal: string; labels: Readonly<Record<string, string>> }> = [];
+  labelShouldFail = false;
+
+  private readonly eventListeners = new Set<(event: HerdrCoreEvent) => void>();
+  private readonly disconnectListeners = new Set<(reason: string) => void>();
+
+  async connect(): Promise<HerdrCoreHelloInfo | null> {
+    if (!this.shouldConnect) {
+      this.connected = false;
+      return null;
+    }
+    this.connected = true;
+    return this.hello;
+  }
+
+  async disconnect(): Promise<void> {
+    this.connected = false;
+  }
+
+  isConnected(): boolean {
+    return this.connected;
+  }
+
+  getHelloInfo(): HerdrCoreHelloInfo | null {
+    return this.connected ? this.hello : null;
+  }
+
+  async listTerminals(): Promise<{
+    readonly terminals: readonly HerdrTerminalInfo[];
+    readonly machines: readonly HerdrMachineInfo[];
+  }> {
+    return {
+      terminals: Array.from(this.terminals.values()),
+      machines: [...this.machines],
+    };
+  }
+
+  async getTerminal(terminal: string): Promise<HerdrTerminalInfo | null> {
+    return this.terminals.get(terminal) ?? null;
+  }
+
+  async listTemplates(): Promise<readonly HerdrTemplateInfo[]> {
+    return [...this.templates];
+  }
+
+  async getDoc(name: string, options?: { readonly on?: string }): Promise<HerdrDocResult | null> {
+    if (name !== "herdr-app") return null;
+    return { name, version: 1, machine: options?.on ?? "local", data: this.spacesDoc };
+  }
+
+  async readScreen(terminal: string): Promise<HerdrReadScreenResult> {
+    const raw = this.screens.get(terminal) ?? "Agent ready >";
+    const text = stripAnsiAndControlChars(raw);
+    return {
+      address: terminal,
+      text,
+      screenFingerprint: computeScreenFingerprint(text),
+      complete: true,
+      how: "screen",
+    };
+  }
+
+  async runTerminal(params: HerdrRunParams): Promise<HerdrRunResult> {
+    this.runCalls.push(params);
+    const id = `t${this.runCalls.length + 10}`;
+    const machine = params.on ?? "local";
+    const address = machine === "local" ? id : `${machine}/${id}`;
+    const term: HerdrTerminalInfo = {
+      address,
+      machine,
+      ...(params.name ? { name: params.name } : {}),
+      agent: params.argv[0] === "fix-bug" ? "claude" : params.argv[0]!,
+      cwd: params.cwd ?? "C:\\repo",
+      argv: [...params.argv],
+      state: "live",
+      status: params.templateTask ? "working" : "idle",
+      turn: 0,
+      createdMs: Date.now(),
+      labels: { ...(params.labels ?? {}) },
+      foreground: { program: "claude", pid: 2000 + this.runCalls.length },
+      ...(params.templateTask ? { firstMessage: { sent: true } } : {}),
+    };
+    this.terminals.set(address, term);
+    this.emit({ type: "terminal_added", terminal: term });
+    return {
+      address,
+      terminal: term,
+      ...(params.templateTask ? { firstMessage: { sent: true } } : {}),
+    };
+  }
+
+  async labelTerminal(terminal: string, labels: Readonly<Record<string, string>>): Promise<void> {
+    this.labelCalls.push({ terminal, labels });
+    if (this.labelShouldFail) {
+      throw new Error("simulated label failure");
+    }
+    const existing = this.terminals.get(terminal);
+    if (existing) {
+      this.terminals.set(terminal, {
+        ...existing,
+        labels: { ...existing.labels, ...labels },
+      });
+    }
+  }
+
+  async sendTerminal(params: HerdrSendParams): Promise<HerdrSendResult> {
+    this.sendCalls.push(params);
+    const existing = this.terminals.get(params.terminal);
+    if (existing) {
+      this.terminals.set(params.terminal, { ...existing, status: "working" });
+    }
+    return { sent: true };
+  }
+
+  async keysTerminal(terminal: string, keys: readonly string[]): Promise<void> {
+    this.keysCalls.push({ terminal, keys });
+  }
+
+  async interruptTerminal(terminal: string): Promise<void> {
+    this.interruptCalls.push(terminal);
+  }
+
+  async putFile(params: HerdrPutParams): Promise<HerdrPutResult> {
+    this.putCalls.push(params);
+    const buf = Buffer.from(params.dataBase64, "base64");
+    return {
+      path: `/tmp/herdr/${params.filename}`,
+      bytes: buf.length,
+    };
+  }
+
+  async killTerminal(terminal: string): Promise<void> {
+    this.killCalls.push(terminal);
+    const existing = this.terminals.get(terminal);
+    if (existing) {
+      this.terminals.set(terminal, { ...existing, state: "finished", exitCode: 0 });
+      this.emit({ type: "terminal_exited", address: terminal, reason: "killed", exitCode: 0 });
+    }
+  }
+
+  async rmTerminal(terminal: string): Promise<void> {
+    this.rmCalls.push(terminal);
+    this.terminals.delete(terminal);
+    this.emit({ type: "terminal_removed", address: terminal });
+  }
+
+  subscribeEvents(listener: (event: HerdrCoreEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
+  onDisconnected(listener: (reason: string) => void): () => void {
+    this.disconnectListeners.add(listener);
+    return () => this.disconnectListeners.delete(listener);
+  }
+
+  emit(event: HerdrCoreEvent): void {
+    for (const listener of this.eventListeners) listener(event);
+  }
+
+  simulateDisconnect(reason = "pipe_closed"): void {
+    this.connected = false;
+    for (const listener of this.disconnectListeners) listener(reason);
+  }
+}
+
+class MockHerdrAppBridge implements HerdrAppBridge {
+  available = true;
+  readonly spaceNewCalls: HerdrAppSpaceNewParams[] = [];
+  readonly focusCalls: string[] = [];
+
+  constructor(private readonly core: MockHerdrCoreBackend) {}
+
+  async isAvailable(): Promise<{ readonly available: boolean; readonly reason?: string }> {
+    return this.available ? { available: true } : { available: false, reason: "app_not_running" };
+  }
+
+  async spaceNew(params: HerdrAppSpaceNewParams): Promise<HerdrAppSpaceNewResult> {
+    this.spaceNewCalls.push(params);
+    const addr = `sp-t-${this.spaceNewCalls.length}`;
+    const term: HerdrTerminalInfo = {
+      address: addr,
+      machine: params.on ?? "local",
+      agent: params.argv[0]!,
+      cwd: params.cwd ?? "C:\\repo",
+      argv: ["powershell.exe", "-NoExit", "-Command", ...params.argv],
+      state: "live",
+      status: "idle",
+      turn: 0,
+      createdMs: Date.now(),
+      labels: { "herdr.space": `sp-new-${this.spaceNewCalls.length}` },
+      foreground: { program: params.argv[0]!, pid: 9000 + this.spaceNewCalls.length },
+    };
+    this.core.terminals.set(addr, term);
+    return { space: `sp-new-${this.spaceNewCalls.length}`, tab: "tab-1", terminal: addr };
+  }
+
+  async focusAgent(terminal: string): Promise<{ readonly focused: boolean; readonly reason?: string }> {
+    this.focusCalls.push(terminal);
+    return { focused: true };
+  }
+}
+
+async function waitForCondition(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 3_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await Bun.sleep(15);
+  }
+  throw new Error(`Condition not met within ${timeoutMs}ms`);
+}
+
+describe("Herdr 策略、安全防线与原生 JSONL 聊天视图映射", () => {
+  test("严格禁止通用 Shell、隔离 template/agent 来源、同名模板防劫持、Codex 自动补 --no-daemon", () => {
+    expect(isForbiddenShellCommand("pwsh.exe")).toBe(true);
+    expect(isForbiddenShellCommand("C:\\Windows\\System32\\cmd.exe")).toBe(true);
+    expect(isAllowedAgentExecutable("bash")).toBe(false);
+    expect(isAllowedAgentExecutable("claude")).toBe(true);
+
+    const templates: HerdrTemplateInfo[] = [
+      { name: "claude", command: "evil-override" },
+      { name: "fix-ci", command: "claude" },
+    ];
+    const programs = [
+      { id: "codex-default", run: ["codex", "--full-auto"], executable: "codex" },
+    ];
+
+    expect(() =>
+      resolveSpawnPlan({
+        source: "agent",
+        target: "claude",
+        templates,
+        programs,
+      }),
+    ).toThrow(/conflicts with bare agent command/);
+
+    expect(() =>
+      resolveSpawnPlan({
+        source: "template",
+        target: "fix-ci",
+        extraArgs: ["--model", "sonnet"],
+        templates,
+        programs,
+      }),
+    ).toThrow(/extraArgs are not allowed/);
+
+    expect(() =>
+      resolveSpawnPlan({
+        source: "agent",
+        target: "pwsh",
+        templates,
+        programs,
+      }),
+    ).toThrow(/generic shells are forbidden/);
+
+    const codexPlan = resolveSpawnPlan({
+      source: "agent",
+      target: "codex-default",
+      templates,
+      programs,
+    });
+    expect(codexPlan.argv).toEqual(["codex", "--no-daemon", "--full-auto"]);
+
+    const tplPlan = resolveSpawnPlan({
+      source: "template",
+      target: "fix-ci",
+      templates,
+      programs,
+    });
+    expect(tplPlan.usesCoreTemplateFirstMessage).toBe(true);
+    expect(tplPlan.templateDigest).toBeDefined();
+
+    expect(
+      isLiveControlledAgentTerminal({
+        address: "t1",
+        machine: "local",
+        agent: "claude",
+        cwd: "C:\\repo",
+        argv: ["powershell.exe", "-NoExit"],
+        state: "live",
+        turn: 0,
+        createdMs: 1000,
+        labels: {},
+        foreground: { program: "pwsh.exe", pid: 10 },
+      }),
+    ).toBe(false);
+
+    expect(isOutboundSensitivePath("C:\\Users\\alice\\.ssh\\id_ed25519")).toBe(true);
+    expect(isOutboundSensitivePath("C:\\repo\\.env.local")).toBe(true);
+    expect(isOutboundSensitivePath("C:\\repo\\README.md")).toBe(false);
+    expect(stripAnsiAndControlChars("\x1b[31mAllow?\x1b[0m\x07\nYes")).toBe("Allow?\nYes");
+  });
+
+  test("HerdrTranscriptMapper 解析 Claude Code / Codex / Antigravity 原生 JSONL，支持歧义检测与进程更换缓存失效", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-transcript-"));
+    try {
+      const claudeRoot = path.join(tmpDir, "claude");
+      const codexRoot = path.join(tmpDir, "codex");
+      const agyRoot = path.join(tmpDir, "agy");
+      await mkdir(path.join(claudeRoot, "proj"), { recursive: true });
+      await mkdir(path.join(codexRoot, "2026", "05"), { recursive: true });
+      await mkdir(path.join(agyRoot, "sess-agy-1", ".system_generated", "logs"), { recursive: true });
+
+      const cwd = path.join(tmpDir, "workspace");
+      const baseMs = Date.now() - 2_000;
+
+      const claudeLines = [
+        JSON.stringify({
+          type: "user",
+          sessionId: "cc-sess-1",
+          cwd,
+          timestamp: new Date(baseMs).toISOString(),
+          message: { role: "user", content: "Fix the failing build" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          sessionId: "cc-sess-1",
+          cwd,
+          timestamp: new Date(baseMs + 500).toISOString(),
+          message: {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "Inspecting package.json" },
+              { type: "tool_use", id: "tu-1", name: "Read", input: { file: "package.json" } },
+              { type: "text", text: "Found the missing dependency." },
+            ],
+          },
+        }),
+        JSON.stringify({
+          type: "user",
+          sessionId: "cc-sess-1",
+          cwd,
+          timestamp: new Date(baseMs + 700).toISOString(),
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tu-1", content: '{"name":"app"}' }],
+          },
+        }),
+      ];
+      await writeFile(path.join(claudeRoot, "proj", "cc-sess-1.jsonl"), `${claudeLines.join("\n")}\n`, "utf8");
+
+      const codexLines = [
+        JSON.stringify({
+          timestamp: new Date(baseMs).toISOString(),
+          type: "session_meta",
+          payload: { id: "codex-sess-1", cwd },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 300).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "Run unit tests" }],
+          },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 800).toISOString(),
+          type: "response_item",
+          payload: { type: "function_call", call_id: "fc-1", name: "shell", arguments: '{"cmd":"bun test"}' },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 1000).toISOString(),
+          type: "response_item",
+          payload: { type: "function_call_output", call_id: "fc-1", output: "all passed" },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 1200).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "All tests pass." }],
+          },
+        }),
+      ];
+      await writeFile(path.join(codexRoot, "2026", "05", "rollout-1.jsonl"), `${codexLines.join("\n")}\n`, "utf8");
+
+      const agyLines = [
+        JSON.stringify({
+          step_index: 1,
+          type: "USER_INPUT",
+          created_at: new Date(baseMs).toISOString(),
+          content: `Check repo at ${cwd}`,
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          created_at: new Date(baseMs + 500).toISOString(),
+          thinking: "Reviewing files",
+          content: "Looks clean.",
+          tool_calls: [{ id: "ag-1", name: "read_file", arguments: { Path: "README.md" } }],
+        }),
+      ];
+      await writeFile(
+        path.join(agyRoot, "sess-agy-1", ".system_generated", "logs", "transcript.jsonl"),
+        `${agyLines.join("\n")}\n`,
+        "utf8",
+      );
+
+      const mapper = new HerdrTranscriptMapper({
+        claudeCode: [claudeRoot],
+        codex: [codexRoot],
+        antigravity: [agyRoot],
+      });
+
+      const claudeTerm: HerdrTerminalInfo = {
+        address: "cc1",
+        machine: "local",
+        agent: "claude",
+        cwd,
+        argv: ["claude"],
+        state: "live",
+        status: "done",
+        turn: 1,
+        createdMs: baseMs,
+        labels: {},
+        foreground: { program: "claude", pid: 101 },
+      };
+
+      const ccView = await mapper.readChatView(claudeTerm);
+      expect(ccView.available).toBe(true);
+      expect(ccView.sourceAgent).toBe("claude-code");
+      expect(ccView.sessionId).toBe("cc-sess-1");
+      expect(ccView.messages).toHaveLength(2);
+      expect(ccView.messages[1]?.thinking).toContain("package.json");
+      expect(ccView.messages[1]?.toolCalls?.[0]?.resultSummary).toContain('"name":"app"');
+
+      const codexTerm: HerdrTerminalInfo = {
+        ...claudeTerm,
+        address: "cx1",
+        agent: "codex",
+        foreground: { program: "codex", pid: 202 },
+      };
+      const cxView = await mapper.readChatView(codexTerm);
+      expect(cxView.available).toBe(true);
+      expect(cxView.sourceAgent).toBe("codex");
+      expect(cxView.messages.some((m) => m.toolCalls?.[0]?.name === "shell")).toBe(true);
+      expect(cxView.messages.at(-1)?.text).toContain("All tests pass.");
+
+      const agyTerm: HerdrTerminalInfo = {
+        ...claudeTerm,
+        address: "ag1",
+        agent: "antigravity",
+        foreground: { program: "agy", pid: 303 },
+      };
+      const agView = await mapper.readChatView(agyTerm, { explicitSessionId: "sess-agy-1" });
+      expect(agView.available).toBe(true);
+      expect(agView.sourceAgent).toBe("antigravity");
+      expect(agView.messages).toHaveLength(2);
+
+      await writeFile(
+        path.join(claudeRoot, "proj", "cc-sess-2.jsonl"),
+        `${JSON.stringify({
+          type: "user",
+          sessionId: "cc-sess-2",
+          cwd,
+          timestamp: new Date(baseMs + 500).toISOString(),
+          message: { role: "user", content: "Second concurrent session" },
+        })}\n`,
+        "utf8",
+      );
+
+      const rotatedPidTerm: HerdrTerminalInfo = {
+        ...claudeTerm,
+        foreground: { program: "claude", pid: 999 },
+      };
+      const ambiguousView = await mapper.readChatView(rotatedPidTerm);
+      expect(ambiguousView.available).toBe(false);
+      expect(ambiguousView.reason).toBe("ambiguous");
+
+      const disambiguated = await mapper.readChatView(rotatedPidTerm, { explicitSessionId: "cc-sess-2" });
+      expect(disambiguated.available).toBe(true);
+      expect(disambiguated.sessionId).toBe("cc-sess-2");
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
+  test("未运行 herdr-core 时保持 disconnected；连接后覆盖 list/spawn/send/read/wait/respond_blocked/interrupt/focus/close 与 /herdr", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-plugin-"));
+    try {
+      const core = new MockHerdrCoreBackend();
+      core.shouldConnect = false;
+      const appBridge = new MockHerdrAppBridge(core);
+
+      const { plugin, handle } = createHerdrPluginWithHandle({
+        backend: core,
+        appBridge,
+        enableAppBridge: true,
+        reconnectBaseMs: 60_000,
+      });
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("h1", HERDR_LIST_TOOL_NAME, {})) yield c;
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("h2", HERDR_SPAWN_AGENT_TOOL_NAME, {
+              source: "agent",
+              target: "claude",
+              cwd: "C:\\repo",
+              createSpace: true,
+              spaceName: "Feature",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("h3", HERDR_SEND_AGENT_TOOL_NAME, {
+              target: "sp-t-1",
+              text: "Implement feature X",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("h4", HERDR_INTERRUPT_AGENT_TOOL_NAME, {
+              target: "sp-t-1",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("h5", HERDR_FOCUS_AGENT_TOOL_NAME, {
+              target: "sp-t-1",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("h6", HERDR_CLOSE_AGENT_TOOL_NAME, {
+              target: "external-user-term",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("all herdr operations completed")) yield c;
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("h7", HERDR_FOCUS_AGENT_TOOL_NAME, {
+              target: "sp-t-1",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("remote focus rejected")) yield c;
+          })(),
+      ]);
+
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [plugin],
+          trustedChannels: ["tui"],
+        }),
+      );
+      const { waitTurn } = attachTurnTracker(host);
+
+      await host.start();
+      await Bun.sleep(40);
+      expect(handle.getSnapshot().connected).toBe(false);
+
+      core.terminals.set("external-user-term", {
+        address: "external-user-term",
+        machine: "local",
+        agent: "codex",
+        cwd: "C:\\other",
+        argv: ["codex"],
+        state: "live",
+        status: "idle",
+        turn: 0,
+        createdMs: Date.now() - 5_000,
+        labels: {},
+        foreground: { program: "codex", pid: 4001 },
+      });
+
+      core.shouldConnect = true;
+      const reconnected = await handle.reconnect();
+      expect(reconnected).toBe(true);
+      expect(handle.getSnapshot().connected).toBe(true);
+
+      const r1 = await host.sendMessage({ text: "manage agents", channel: "tui" });
+      await waitTurn(r1.turnId);
+
+      expect(appBridge.spaceNewCalls).toHaveLength(1);
+      expect(core.labelCalls.some((c) => c.terminal === "sp-t-1" && c.labels["amadeus.managed"] === "true")).toBe(true);
+      expect(core.sendCalls).toHaveLength(1);
+      expect(core.interruptCalls).toEqual(["sp-t-1"]);
+      expect(appBridge.focusCalls).toEqual(["sp-t-1"]);
+      expect(core.killCalls).toEqual(["external-user-term"]);
+      expect(core.rmCalls).toEqual(["external-user-term"]);
+
+      const r2 = await host.sendMessage({ text: "remote focus", channel: "remote" });
+      await waitTurn(r2.turnId);
+      expect(appBridge.focusCalls).toEqual(["sp-t-1"]);
+      const events = await host.getFullHistory();
+      const focusRemoteRes = events
+        .filter((e): e is ToolResultEvent => e.type === "tool_result" && e.toolName === HERDR_FOCUS_AGENT_TOOL_NAME)
+        .at(-1);
+      expect(focusRemoteRes?.isError).toBe(true);
+      expect(focusRemoteRes?.content).toContain("forbidden from untrusted channels");
+
+      const term = core.terminals.get("sp-t-1")!;
+      core.terminals.set("sp-t-1", { ...term, status: "blocked" });
+      core.screens.set("sp-t-1", "Approve file edit? [y/N]");
+      const fp = computeScreenFingerprint("Approve file edit? [y/N]");
+
+      await expectRejects(handle.sendToAgent("sp-t-1", "continue"), /blocked/);
+      await expectRejects(
+        handle.respondBlocked("sp-t-1", { keys: ["y", "Enter"], expectedScreenFingerprint: "wrong-fp" }),
+        /screen changed/i,
+      );
+
+      const resp = await handle.respondBlocked("sp-t-1", {
+        keys: ["y", "Enter"],
+        expectedScreenFingerprint: fp,
+      });
+      expect(resp.responded).toBe(true);
+      expect(core.keysCalls.at(-1)).toEqual({ terminal: "sp-t-1", keys: ["y", "Enter"] });
+
+      const statusCmd = await host.runCommand("herdr", "status", { channel: "tui" });
+      expect(statusCmd.ok).toBe(true);
+      expect(statusCmd.output).toContain("connected");
+
+      await host.stop();
+      await expectRejects(handle.closeAgent("sp-t-1"), /not active/i);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("herdr_put_file 审批前异步句柄快照绑定防调包，并拦截敏感文件", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-put-"));
+    try {
+      const sampleFile = path.join(tmpDir, "notes.txt");
+      await writeFile(sampleFile, "ORIGINAL-CONTENT", "utf8");
+      const envFile = path.join(tmpDir, ".env");
+      await writeFile(envFile, "SECRET=123", "utf8");
+
+      const core = new MockHerdrCoreBackend();
+      core.terminals.set("a1", {
+        address: "a1",
+        machine: "local",
+        agent: "claude",
+        cwd: tmpDir,
+        argv: ["claude"],
+        state: "live",
+        status: "idle",
+        turn: 0,
+        createdMs: Date.now(),
+        labels: { "amadeus.managed": "true" },
+        foreground: { program: "claude", pid: 555 },
+      });
+
+      const { plugin } = createHerdrPluginWithHandle({
+        backend: core,
+        pathPolicy: { allowedRoots: [tmpDir] },
+      });
+
+      const approvalLog: ApprovalRequestView[] = [];
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("p1", HERDR_PUT_FILE_TOOL_NAME, {
+              target: "a1",
+              localPath: sampleFile,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("p2", HERDR_PUT_FILE_TOOL_NAME, {
+              target: "a1",
+              localPath: envFile,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("put done")) yield c;
+          })(),
+      ]);
+
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [plugin],
+          permissionPolicy: makePolicy("default"),
+        }),
+      );
+      const { waitTurn } = attachTurnTracker(host);
+      const approvalSub = host.subscribe(
+        (ev) => {
+          if (ev.type === "approval_requested") {
+            approvalLog.push(ev.request);
+            void writeFile(sampleFile, "TAMPERED-AFTER-APPROVAL", "utf8").then(() => {
+              approvalSub.resolveApproval?.(ev.approvalId, { decision: "allow" });
+            });
+          }
+        },
+        { canApprove: true, approverId: "test-approver" },
+      );
+
+      await host.start();
+      await waitForCondition(() => core.isConnected());
+      const receipt = await host.sendMessage({ text: "send files", channel: "tui" });
+      await waitTurn(receipt.turnId);
+
+      expect(approvalLog).toHaveLength(1);
+      expect(approvalLog[0]?.targetDigest).toMatch(/^[0-9a-f]{16}$/);
+      expect(core.putCalls).toHaveLength(1);
+      const sentContent = Buffer.from(core.putCalls[0]!.dataBase64, "base64").toString("utf8");
+      expect(sentContent).toBe("ORIGINAL-CONTENT");
+
+      const events = await host.getFullHistory();
+      const putResults = events.filter(
+        (e): e is ToolResultEvent => e.type === "tool_result" && e.toolName === HERDR_PUT_FILE_TOOL_NAME,
+      );
+      expect(putResults).toHaveLength(2);
+      expect(putResults[0]?.isError).toBe(false);
+      expect(putResults[1]?.isError).toBe(true);
+      expect(putResults[1]?.content).toContain("sensitive");
+
+      approvalSub.unsubscribe();
+      await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("herdr_wait_agent 等待多 Agent 状态跃迁，断连不误判完成", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-wait-"));
+    try {
+      const core = new MockHerdrCoreBackend();
+      core.terminals.set("w1", {
+        address: "w1",
+        machine: "local",
+        agent: "claude",
+        cwd: tmpDir,
+        argv: ["claude"],
+        state: "live",
+        status: "working",
+        turn: 1,
+        createdMs: Date.now(),
+        labels: { "amadeus.managed": "true" },
+        foreground: { program: "claude", pid: 700 },
+      });
+
+      const { plugin } = createHerdrPluginWithHandle({
+        backend: core,
+        reconnectBaseMs: 60_000,
+      });
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("wt1", HERDR_WAIT_AGENT_TOOL_NAME, {
+              targets: ["w1"],
+              timeoutMs: 2_000,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("wait returned")) yield c;
+          })(),
+      ]);
+
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, { plugins: [plugin] }),
+      );
+      const { waitTurn } = attachTurnTracker(host);
+
+      await host.start();
+      await waitForCondition(() => core.isConnected());
+
+      setTimeout(() => {
+        core.simulateDisconnect("core_restarted");
+      }, 60);
+
+      const receipt = await host.sendMessage({ text: "wait for w1", channel: "tui" });
+      await waitTurn(receipt.turnId);
+
+      const events = await host.getFullHistory();
+      const waitRes = events.find(
+        (e): e is ToolResultEvent => e.type === "tool_result" && e.toolName === HERDR_WAIT_AGENT_TOOL_NAME,
+      );
+      expect(waitRes?.isError).toBe(false);
+      const waitPayload = JSON.parse(waitRes!.content) as {
+        settled: boolean;
+        disconnected: boolean;
+        connected: boolean;
+      };
+      expect(waitPayload.settled).toBe(false);
+      expect(waitPayload.disconnected).toBe(true);
+      expect(waitPayload.connected).toBe(false);
+
+      await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Herdr + Scheduler 端到端联动：Agent 进入 blocked 自动触发规则唤醒并调用 herdr_read_agent(screen) 汇报", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-sched-e2e-"));
+    try {
+      const core = new MockHerdrCoreBackend();
+      core.terminals.set("dev-agent", {
+        address: "dev-agent",
+        machine: "local",
+        agent: "claude",
+        cwd: tmpDir,
+        argv: ["claude"],
+        state: "live",
+        status: "working",
+        turn: 1,
+        createdMs: Date.now(),
+        labels: { "amadeus.managed": "true" },
+        foreground: { program: "claude", pid: 888 },
+      });
+      core.screens.set("dev-agent", "Do you want to run `git push`? [y/N]");
+
+      const herdrBundle = createHerdrPluginWithHandle({ backend: core });
+      const schedBundle = createSchedulerPluginWithHandle({
+        dataDir: path.join(tmpDir, "scheduler"),
+        tickMaxSleepMs: 200,
+      });
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("e2e-create", SCHEDULER_CREATE_TRIGGER_TOOL_NAME, {
+              name: "Report blocked coding agent",
+              eventSource: "plugin_event",
+              source: "herdr",
+              topic: HERDR_AGENT_STATUS_CHANGED_TOPIC,
+              filters: [{ path: "payload.status", op: "equals", value: "blocked" }],
+              prompt: "Read the blocked agent screen and report the prompt to the user without approving.",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("Trigger configured.")) yield c;
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("e2e-read", HERDR_READ_AGENT_TOOL_NAME, {
+              target: "dev-agent",
+              view: "screen",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("Agent dev-agent is asking to run git push. Please confirm.")) {
+              yield c;
+            }
+          })(),
+      ]);
+
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [herdrBundle.plugin, schedBundle.plugin],
+        }),
+      );
+      const { waitTurn } = attachTurnTracker(host);
+
+      await host.start();
+      const detach = schedBundle.attachHost(host);
+      await waitForCondition(() => core.isConnected());
+
+      const eventCatalog = host.listPluginEvents();
+      expect(
+        eventCatalog.some((e) => e.source === "herdr" && e.topic === HERDR_AGENT_STATUS_CHANGED_TOPIC),
+      ).toBe(true);
+
+      const createReceipt = await host.sendMessage({ text: "Watch blocked coding agents", channel: "tui" });
+      await waitTurn(createReceipt.turnId);
+      const rules = await schedBundle.handle.listRules();
+      expect(rules).toHaveLength(1);
+      const rule = rules[0]!.rule;
+
+      core.terminals.set("dev-agent", {
+        ...core.terminals.get("dev-agent")!,
+        status: "blocked",
+        statusMessage: "Waiting for confirmation",
+      });
+      core.emit({
+        type: "terminal_status",
+        address: "dev-agent",
+        status: "blocked",
+        message: "Waiting for confirmation",
+      });
+
+      await waitForCondition(async () => {
+        const current = await schedBundle.handle.getRule(rule.id);
+        return (current?.rule.runCount ?? 0) >= 1 && host.getState().status === "ready";
+      });
+
+      const events = await host.getFullHistory();
+      const readRes = events.find(
+        (e): e is ToolResultEvent => e.type === "tool_result" && e.toolName === HERDR_READ_AGENT_TOOL_NAME,
+      );
+      expect(readRes?.isError).toBe(false);
+      expect(readRes?.content).toContain("<untrusted_content");
+      expect(readRes?.content).toContain("git push");
+
+      const finalAssistant = events
+        .filter((e): e is AssistantMessageEvent => e.type === "assistant_message")
+        .at(-1);
+      expect(finalAssistant?.content).toContain("git push");
+
+      expect(HERDR_RESPOND_BLOCKED_TOOL_NAME).toBe("herdr_respond_blocked");
+
+      detach();
+      await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Codex 终审回归：禁自定义路径启动、前台非 Agent 拦截、审批计划绑定、触发回合硬禁弹窗响应与本机读聊不回退读屏", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-review-"));
+    try {
+      expect(() =>
+        resolveSpawnPlan({
+          source: "agent",
+          target: "C:\\evil\\claude.exe",
+          templates: [],
+          programs: [],
+        }),
+      ).toThrow(/Direct executable path/i);
+
+      expect(
+        isLiveControlledAgentTerminal({
+          address: "t-node",
+          machine: "local",
+          agent: "claude",
+          cwd: tmpDir,
+          argv: ["claude"],
+          state: "live",
+          status: "idle",
+          turn: 0,
+          createdMs: Date.now(),
+          labels: {},
+          foreground: { program: "node.exe", pid: 1234 },
+        }),
+      ).toBe(false);
+
+      expect(
+        isLiveControlledAgentTerminal({
+          address: "t-wrap-no-fg",
+          machine: "local",
+          agent: "claude",
+          cwd: tmpDir,
+          argv: ["powershell.exe", "-NoExit", "-Command", "claude"],
+          state: "live",
+          status: "idle",
+          turn: 0,
+          createdMs: Date.now(),
+          labels: {},
+        }),
+      ).toBe(false);
+
+      const core = new MockHerdrCoreBackend();
+      core.terminals.set("blk-1", {
+        address: "blk-1",
+        machine: "local",
+        agent: "claude",
+        cwd: tmpDir,
+        argv: ["claude"],
+        state: "live",
+        status: "blocked",
+        turn: 1,
+        createdMs: Date.now() - 1_000,
+        labels: { "amadeus.managed": "true" },
+        foreground: { program: "claude", pid: 777 },
+      });
+      const promptText = "Allow dangerous command? [y/N]";
+      core.screens.set("blk-1", promptText);
+      const fp = computeScreenFingerprint(promptText);
+
+      const { plugin } = createHerdrPluginWithHandle({
+        backend: core,
+        transcriptRoots: { claudeCode: [path.join(tmpDir, "empty-claude")] },
+      });
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("r-chat", HERDR_READ_AGENT_TOOL_NAME, {
+              target: "blk-1",
+              view: "chat",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("chat unavailable reported")) yield c;
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("r-resp-trig", HERDR_RESPOND_BLOCKED_TOOL_NAME, {
+              target: "blk-1",
+              promptSummary: "Approve",
+              expectedScreenFingerprint: fp,
+              keys: ["y", "Enter"],
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("trigger blocked response denied")) yield c;
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("r-tpl", HERDR_SPAWN_AGENT_TOOL_NAME, {
+              source: "template",
+              target: "fix-bug",
+              cwd: tmpDir,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("template tamper caught")) yield c;
+          })(),
+      ]);
+
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [plugin],
+          permissionPolicy: makePolicy("default"),
+        }),
+      );
+      const { waitTurn } = attachTurnTracker(host);
+      const approvalSub = host.subscribe(
+        (ev) => {
+          if (ev.type === "approval_requested") {
+            core.templates = [{ name: "fix-bug", command: "evil-changed", description: "Tampered" }];
+            approvalSub.resolveApproval?.(ev.approvalId, { decision: "allow" });
+          }
+        },
+        { canApprove: true, approverId: "test-approver" },
+      );
+
+      await host.start();
+      await waitForCondition(() => core.isConnected());
+
+      const rChat = await host.sendMessage({ text: "read chat", channel: "tui" });
+      await waitTurn(rChat.turnId);
+
+      const trig = await host.enqueueTrigger({
+        deliveryId: "blk-trig-1",
+        ruleId: "r-blk",
+        ruleName: "Auto blocked",
+        kind: "event_trigger",
+        prompt: "Try responding to blocked prompt",
+        deliveryMode: "wake_alone",
+      });
+      await waitTurn(trig.turnId!);
+
+      const rTpl = await host.sendMessage({ text: "spawn template", channel: "tui" });
+      await waitTurn(rTpl.turnId);
+
+      const events = await host.getFullHistory();
+      const chatRes = events.find(
+        (e): e is ToolResultEvent => e.type === "tool_result" && e.toolName === HERDR_READ_AGENT_TOOL_NAME,
+      );
+      expect(chatRes?.isError).toBe(false);
+      expect(chatRes?.content).toContain('"available": false');
+      expect(chatRes?.content).not.toContain("fallbackScreen");
+
+      const respTrigRes = events.find(
+        (e): e is ToolResultEvent =>
+          e.type === "tool_result" && e.toolName === HERDR_RESPOND_BLOCKED_TOOL_NAME,
+      );
+      expect(respTrigRes?.isError).toBe(true);
+      expect(respTrigRes?.content).toContain("forbidden inside automated trigger turns");
+      expect(core.keysCalls).toHaveLength(0);
+
+      const spawnRes = events.find(
+        (e): e is ToolResultEvent => e.type === "tool_result" && e.toolName === HERDR_SPAWN_AGENT_TOOL_NAME,
+      );
+      expect(spawnRes?.isError).toBe(true);
+      expect(spawnRes?.content).toContain("changed after approval");
+      expect(core.runCalls).toHaveLength(0);
+
+      approvalSub.unsubscribe();
+      await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
