@@ -23,7 +23,6 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@opentui/core": "^0.9.9",
-    "playwright-core": "^1.65.1"
+    "@opentui/core": "^0.9.9"
   }
 }

@@ -78,7 +78,7 @@ flowchart TB
 - **[Context Engine](../architecture/context-engine.md)**与**[Event Sourcing](../architecture/event-sourcing.md)**：遵守四抽屉缓存分工，超长读取输出经后置钩子落盘，动态状态随用户消息元信息落盘可重建。
 - **[Scheduler](./scheduler.md)**：零代码耦合，通过宿主事件目录声明结构化事件供定时与触发规则订阅跟进。
 - **[Mind](./mind.md)**：遵守插件间隔离边界各自独立解析本机日志——`Mind` 面向长期记忆冷检索清洗归档文本，`Herdr` 面向实时聊天视图保留结构化思考与工具卡片。
-- **[Mcp Client](./mcp-client.md)**与**[Browser Plugin](./browser-plugin.md)**：三者正交分工，规范 API 走 MCP、登录态网页走浏览器外设、重型编程与终端任务交由外部助手。
+- **[Mcp Client](./mcp-client.md)**：两者正交分工，规范接口与按需浏览器自动化（如 Playwright MCP）走受控 MCP，重型编程与终端任务交由外部助手。
 
 ## 曾经否决的方案
 

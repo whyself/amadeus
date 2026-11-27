@@ -757,6 +757,13 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     expect(
       evaluatePathAccess(path.join(defaults.dataDir, "plugins.yaml"), "read", policy).decision,
     ).toBe("deny");
+    expect(
+      evaluatePathAccess(
+        path.join(defaults.dataDir, "browser-profile", "Default", "Local Storage", "leveldb", "state.ldb"),
+        "read",
+        policy,
+      ).decision,
+    ).toBe("deny");
 
     const customTokenInRoot = resolveTuiDataPaths({
       argv: [],

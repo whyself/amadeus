@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import {
-  createBrowserPluginWithHandle,
   createDefaultSessionHost,
   createHerdrPluginWithHandle,
   createMcpPluginWithHandle,
@@ -16,7 +15,6 @@ import {
   getSoulPath,
   getTopicsDir,
   loadMcpConfigFile,
-  resolveDefaultDownloadDir,
   resolveDefaultMindDataDir,
   resolveDefaultSchedulerDataDir,
 } from "../src/index.ts";
@@ -172,8 +170,6 @@ export interface ResolvedTuiDataPaths {
   readonly sessionDir: string;
   readonly mindDataDir: string;
   readonly schedulerDataDir: string;
-  readonly browserProfileDir: string;
-  readonly browserDownloadDir: string;
   readonly mcpConfigPath: string;
   readonly pluginsConfigPath: string;
   readonly mcpTokenPath: string;
@@ -209,13 +205,6 @@ export function resolveTuiDataPaths(options: {
       : options.homeDir
         ? path.join(homeDir, ".amadeus", "scheduler")
         : resolveDefaultSchedulerDataDir());
-  const browserProfileDir =
-    env["AMADEUS_BROWSER_PROFILE_DIR"]?.trim() ||
-    (isCustomDataDir
-      ? path.join(dataDir, "browser-profile")
-      : path.join(homeDir, ".amadeus", "browser-profile"));
-  const browserDownloadDir =
-    env["AMADEUS_BROWSER_DOWNLOAD_DIR"]?.trim() || resolveDefaultDownloadDir();
   const mcpConfigPath = env["AMADEUS_MCP_CONFIG"]?.trim() || path.join(dataDir, "mcp.json");
   const pluginsConfigPath =
     env["AMADEUS_PLUGINS_CONFIG"]?.trim() || path.join(dataDir, "plugins.yaml");
@@ -233,8 +222,6 @@ export function resolveTuiDataPaths(options: {
     sessionDir,
     mindDataDir,
     schedulerDataDir,
-    browserProfileDir,
-    browserDownloadDir,
     mcpConfigPath,
     pluginsConfigPath,
     mcpTokenPath,
@@ -251,6 +238,7 @@ export function buildTuiPathPolicy(
   const extraDenyPaths = new Set<string>([
     path.join(paths.dataDir, "sessions"),
     paths.tuiDataDir,
+    path.join(paths.dataDir, "browser-profile"),
     ...(modelsConfigPath ? [modelsConfigPath] : []),
     paths.mcpConfigPath,
     path.join(paths.dataDir, "mcp.json"),
@@ -258,7 +246,6 @@ export function buildTuiPathPolicy(
     path.join(paths.dataDir, "plugins.yaml"),
     paths.mcpTokenPath,
     ...(isDedicatedSecretsDir ? [tokenDir] : []),
-    paths.browserProfileDir,
     getRuntimeDir(paths.mindDataDir),
     getSoulPath(paths.mindDataDir),
     getMemoryPath(paths.mindDataDir),
@@ -321,8 +308,6 @@ async function main(): Promise<void> {
     sessionDir,
     mindDataDir,
     schedulerDataDir,
-    browserProfileDir,
-    browserDownloadDir,
     mcpConfigPath,
     mcpTokenPath,
   } = dataPaths;
@@ -411,22 +396,6 @@ async function main(): Promise<void> {
   plugins.push(mcpHandle.plugin);
   if (!parseBool("AMADEUS_MCP_ENABLED", true)) {
     disabledPlugins.push("mcp");
-  }
-
-  const browserExecutable = process.env["AMADEUS_BROWSER_EXECUTABLE"]?.trim();
-  const browserBundle = createBrowserPluginWithHandle({
-    cdp: {
-      ...(browserExecutable ? { executablePath: browserExecutable } : {}),
-      profileDir: browserProfileDir,
-      defaultMode: parseBool("AMADEUS_BROWSER_HEADLESS", true) ? "headless" : "headed",
-      download: { downloadDir: browserDownloadDir },
-      pathPolicy,
-    },
-    pathPolicy,
-  });
-  plugins.push(browserBundle.plugin);
-  if (!parseBool("AMADEUS_BROWSER_ENABLED", true)) {
-    disabledPlugins.push("browser");
   }
 
   const herdrBundle = createHerdrPluginWithHandle({

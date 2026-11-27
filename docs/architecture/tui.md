@@ -99,7 +99,7 @@ flowchart LR
 - **[Tool Permission Hook Plugin](tool-permission-hook-plugin.md)**：权限裁决与路径策略由运行时执行，界面仅呈现审批请求、翻译用户决定，并在装配层注入数据目录保护路径。
 - **[Event Sourcing](event-sourcing.md)**与**[Context Engine](context-engine.md)**：消息流是对宿主历史与实时事件的只读投影，界面自身不持久化对话；减压结果随宿主事件原位展示。
 - **[Model Provider](model-provider.md)**：经装配层对接预设档案目录，底注展示当前活跃模型与可选思考档位并随热切换事件刷新。
-- **扩展插件**：[Mind](../plugins/mind.md)、[Mcp Client](../plugins/mcp-client.md)、[Browser Plugin](../plugins/browser-plugin.md)、[Herdr](../plugins/herdr.md)、[Scheduler](../plugins/scheduler.md) 与 [Ds Web Tools](../plugins/ds-web-tools.md) 定义各自句柄与事件契约，界面通过窄端口与事件流消费，浏览器操作直通斜杠指令不设独立面板。
+- **扩展插件**：[Mind](../plugins/mind.md)、[Mcp Client](../plugins/mcp-client.md)、[Herdr](../plugins/herdr.md)、[Scheduler](../plugins/scheduler.md) 与 [Ds Web Tools](../plugins/ds-web-tools.md) 定义各自句柄与事件契约，界面通过窄端口与事件流消费。
 - **CLI 入口**：[chat.ts](../../scripts/chat.ts) 保留为无渲染依赖的调试入口，与 TUI 共享可信通道与配置约定。
 
 ## 曾经否决的方案

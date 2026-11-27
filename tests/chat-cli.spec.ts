@@ -10,6 +10,7 @@ import {
   parseCliPluginsYaml,
   resolveCliDataDir,
   resolvePluginConfigPath,
+  sanitizeTerminalText,
   saveCliPluginsConfig,
   setCliPluginEnabledInConfig,
   updateCliPluginSetting,
@@ -132,8 +133,8 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
   test("补全 /plugins 子命令、插件名、配置键与枚举值", async () => {
     const root = await makeTempDir();
     const ctx = {
-      commands: ["/help", "/plugins", "/browser", "/mcp"],
-      plugins: ["mcp", "browser"],
+      commands: ["/help", "/plugins", "/dsweb", "/mcp"],
+      plugins: ["mcp", "ds-web-tools"],
       sessionsDir: path.join(root, "sessions"),
       workspaceDir: root,
       recentFiles: [],
@@ -144,31 +145,19 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
       "",
     ]);
     expect(completeCliInput("/plugins en", ctx)).toEqual([["enable"], "en"]);
-    expect(completeCliInput("/plugins enable ", ctx)).toEqual([["mcp", "browser"], ""]);
-    expect(completeCliInput("/plugins disable b", ctx)).toEqual([["browser"], "b"]);
-    expect(completeCliInput("/plugins set browser ", ctx)).toEqual([
-      [
-        "defaultMode",
-        "groupColor",
-        "profileDir",
-        "downloadDir",
-        "executablePath",
-        "allowedDomains",
-        "allowPrivateNetwork",
-      ],
+    expect(completeCliInput("/plugins enable ", ctx)).toEqual([["mcp", "ds-web-tools"], ""]);
+    expect(completeCliInput("/plugins disable d", ctx)).toEqual([["ds-web-tools"], "d"]);
+    expect(completeCliInput("/plugins set ds-web-tools ", ctx)).toEqual([
+      ["conflictPolicy", "allowedDomains", "denyDomains", "localization"],
       "",
     ]);
-    expect(completeCliInput("/plugins set browser defaultMode h", ctx)).toEqual([
-      ["headless", "headed"],
-      "h",
+    expect(completeCliInput("/plugins set ds-web-tools conflictPolicy y", ctx)).toEqual([
+      ["yield_to_native"],
+      "y",
     ]);
-    expect(completeCliInput("/plugins set browser groupColor p", ctx)).toEqual([
-      ["pink", "purple"],
-      "p",
-    ]);
-    expect(completeCliInput("/plugins set browser allowPrivateNetwork t", ctx)).toEqual([
-      ["true"],
-      "t",
+    expect(completeCliInput("/plugins set ds-web-tools allowedDomains c", ctx)).toEqual([
+      ["clear"],
+      "c",
     ]);
     expect(completeCliInput("/plugins set mcp c", ctx)).toEqual([["configFile"], "c"]);
     expect(completeCliInput("/plugins set mind ", ctx)).toEqual([
@@ -189,14 +178,10 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
       plugins: [
         { id: "mcp", enabled: true, config: { configFile: "./mcp.json" } },
         {
-          id: "browser",
+          id: "ds-web-tools",
           enabled: true,
           config: {
-            profileDir: path.join(root, "browser-profile"),
-            downloadDir: path.join(root, "browser-downloads"),
-            defaultMode: "headless",
-            groupColor: "purple",
-            allowPrivateNetwork: false,
+            conflictPolicy: "yield_to_native",
           },
         },
       ],
@@ -206,17 +191,22 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
     expect(missing.existsOnDisk).toBe(false);
     expect(missing.config).toEqual(defaults);
 
-    const toggled = setCliPluginEnabledInConfig(defaults, "browser", false);
-    const updatedMode = updateCliPluginSetting(toggled, "browser", "defaultMode", "headed");
-    const updatedDownloadDir = updateCliPluginSetting(
-      updatedMode.nextConfig,
-      "browser",
-      "downloadDir",
-      path.join(root, "custom-downloads"),
+    const toggled = setCliPluginEnabledInConfig(defaults, "ds-web-tools", false);
+    const updatedPolicy = updateCliPluginSetting(
+      toggled,
+      "ds-web-tools",
+      "conflictPolicy",
+      "force_plugin",
+    );
+    const updatedLocalization = updateCliPluginSetting(
+      updatedPolicy.nextConfig,
+      "ds-web-tools",
+      "localization",
+      "zh-CN",
     );
     const updatedDomains = updateCliPluginSetting(
-      updatedDownloadDir.nextConfig,
-      "browser",
+      updatedLocalization.nextConfig,
+      "ds-web-tools",
       "allowedDomains",
       "example.com, *.github.com",
     );
@@ -230,13 +220,13 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
     await saveCliPluginsConfig(pluginsYamlPath, updatedMcp.nextConfig);
     const loaded = await loadCliPluginsConfig(pluginsYamlPath, defaults);
     expect(loaded.existsOnDisk).toBe(true);
-    expect(loaded.config.plugins.map((entry) => entry.id)).toEqual(["mcp", "browser"]);
-    const browserEntry = loaded.config.plugins.find((entry) => entry.id === "browser");
-    expect(browserEntry?.enabled).toBe(false);
-    if (browserEntry?.id === "browser") {
-      expect(browserEntry.config.defaultMode).toBe("headed");
-      expect(browserEntry.config.downloadDir).toBe(path.join(root, "custom-downloads"));
-      expect(browserEntry.config.allowedDomains).toEqual(["example.com", "*.github.com"]);
+    expect(loaded.config.plugins.map((entry) => entry.id)).toEqual(["mcp", "ds-web-tools"]);
+    const dsEntry = loaded.config.plugins.find((entry) => entry.id === "ds-web-tools");
+    expect(dsEntry?.enabled).toBe(false);
+    if (dsEntry?.id === "ds-web-tools") {
+      expect(dsEntry.config.conflictPolicy).toBe("force_plugin");
+      expect(dsEntry.config.localization).toBe("zh-CN");
+      expect(dsEntry.config.allowedDomains).toEqual(["example.com", "*.github.com"]);
     }
     expect(resolvePluginConfigPath("./custom-mcp.json", pluginsYamlPath)).toBe(
       path.join(root, "custom-mcp.json"),
@@ -244,36 +234,58 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
 
     const clearedDomains = updateCliPluginSetting(
       loaded.config,
-      "browser",
+      "ds-web-tools",
       "allowedDomains",
       "clear",
     );
-    const clearedBrowser = clearedDomains.nextConfig.plugins.find((entry) => entry.id === "browser");
-    if (clearedBrowser?.id === "browser") {
-      expect(clearedBrowser.config.allowedDomains).toBeUndefined();
+    const clearedDs = clearedDomains.nextConfig.plugins.find(
+      (entry) => entry.id === "ds-web-tools",
+    );
+    if (clearedDs?.id === "ds-web-tools") {
+      expect(clearedDs.config.allowedDomains).toBeUndefined();
     }
 
     const customOrder = parseCliPluginsYaml(
       [
         "plugins:",
-        "  - id: browser",
+        "  - id: ds-web-tools",
         "    enabled: true",
         "    config:",
-        "      groupColor: cyan",
+        "      conflictPolicy: force_plugin",
       ].join("\n"),
       defaults,
     );
-    expect(customOrder.plugins.map((entry) => entry.id)).toEqual(["browser", "mcp"]);
+    expect(customOrder.plugins.map((entry) => entry.id)).toEqual(["ds-web-tools", "mcp"]);
+
+    const legacyBrowserSkipped = parseCliPluginsYaml(
+      [
+        "plugins:",
+        "  - id: browser",
+        "    enabled: false",
+        "    config:",
+        "      defaultMode: headed",
+        "  - id: mcp",
+        "    enabled: true",
+        "    config:",
+        "      configFile: ./legacy-mcp.json",
+      ].join("\n"),
+      defaults,
+    );
+    expect(legacyBrowserSkipped.plugins.map((entry) => entry.id)).toEqual(["mcp", "ds-web-tools"]);
+    const migratedMcp = legacyBrowserSkipped.plugins.find((entry) => entry.id === "mcp");
+    if (migratedMcp?.id === "mcp") {
+      expect(migratedMcp.config.configFile).toBe("./legacy-mcp.json");
+    }
 
     expect(() =>
       parseCliPluginsYaml("plugins:\n  - id: unknown_plugin\n    enabled: true\n", defaults),
     ).toThrow(/Invalid plugins\[0\]\.id/);
     expect(() =>
-      parseCliPluginsYaml("plugins:\n  - id: browser\n    config:\n      badKey: 1\n", defaults),
+      parseCliPluginsYaml("plugins:\n  - id: ds-web-tools\n    config:\n      badKey: 1\n", defaults),
     ).toThrow(/Unknown key "badKey"/);
     expect(() =>
-      updateCliPluginSetting(defaults, "browser", "defaultMode", "invalid"),
-    ).toThrow(/defaultMode/);
+      updateCliPluginSetting(defaults, "ds-web-tools", "conflictPolicy", "invalid"),
+    ).toThrow(/conflictPolicy/);
   });
 
   test("buildSharedPathPolicy 精确保护 mind 受管文件与根目录，同时放行同级 downloads 目录移动整理", async () => {
@@ -297,17 +309,6 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
           id: "mcp",
           enabled: true,
           config: { configFile: "./mcp.json" },
-        },
-        {
-          id: "browser",
-          enabled: true,
-          config: {
-            profileDir: path.join(amadeusHome, "browser-profile"),
-            downloadDir: path.join(amadeusHome, "downloads"),
-            defaultMode: "headless",
-            groupColor: "purple",
-            allowPrivateNetwork: false,
-          },
         },
       ],
     };
@@ -347,10 +348,6 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
     ).toBe("deny");
     expect(evaluatePathAccess(amadeusHome, "write", pathPolicy).decision).toBe("deny");
     expect(
-      evaluatePathAccess(path.join(amadeusHome, "browser-profile", "Cookies"), "read", pathPolicy)
-        .decision,
-    ).toBe("deny");
-    expect(
       evaluatePathAccess(path.join(amadeusHome, "downloads", "report.pdf"), "write", pathPolicy)
         .decision,
     ).toBe("allow");
@@ -367,6 +364,21 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
     expect(
       evaluatePathAccess(path.join(dataDir, "plugins.yaml"), "read", pathPolicy).decision,
     ).toBe("deny");
+    expect(
+      evaluatePathAccess(
+        path.join(dataDir, "browser-profile", "Default", "Local Storage", "leveldb", "state.ldb"),
+        "read",
+        pathPolicy,
+      ).decision,
+    ).toBe("deny");
+
+    expect(
+      sanitizeTerminalText(
+        "ok \x9d0;title\x9c\x90dcs-payload\x9c\u202eevil\u202c \x1b[31mred\x1b[0m",
+        64,
+      ),
+    ).toBe("ok evil red");
+    expect(sanitizeTerminalText("a😀b😀c", 3)).toBe("a😀…");
 
     const customOauthPath = path.join(amadeusHome, "downloads", "custom-oauth.json");
     const customTokenPolicy = buildSharedPathPolicy(

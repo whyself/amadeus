@@ -52,7 +52,7 @@ Amadeus 的能力扩展与安全裁决底座，由四个正交且零重框架依
 - **[Session Host](./session-host.md)**：基座复用工具注册、钩子管道、单调收紧权限门（叠加非可信通道降权与回合强制策略）与共享图片校验，对外桥接不可变审批视图。
 - **[Event Sourcing](./event-sourcing.md)**：权限与前置钩子拦截审计落盘为拦截事件，后置钩子截断路径写入工具结果事件，图片外置共用同一帧结构校验。
 - **[Context Engine](./context-engine.md)**：以标准插件挂载工具后置超长落盘截断，并依赖工具表稳定排序守住静态前缀。
-- **扩展插件**：[Mind](../plugins/mind.md)、[Mcp Client](../plugins/mcp-client.md)、[Browser Plugin](../plugins/browser-plugin.md)、[Herdr](../plugins/herdr.md)、[Scheduler](../plugins/scheduler.md) 与 [Ds Web Tools](../plugins/ds-web-tools.md) 均复用本底座的工具注册、路径隔离、钩子流水线与统一权限门。
+- **扩展插件**：[Mind](../plugins/mind.md)、[Mcp Client](../plugins/mcp-client.md)、[Herdr](../plugins/herdr.md)、[Scheduler](../plugins/scheduler.md) 与 [Ds Web Tools](../plugins/ds-web-tools.md) 均复用本底座的工具注册、路径隔离、钩子流水线与统一权限门。
 
 ## 曾经否决的方案
 
@@ -60,5 +60,5 @@ Amadeus 的能力扩展与安全裁决底座，由四个正交且零重框架依
 - **允许后注册插件或钩子放宽既有拒绝或确认决策**：会引入隐蔽提权后门，迫使人工逐个审查插件；当前在代码级强制单调收紧合并。
 - **在全自动模式下绕过硬拒绝规则**：全自动旨在减少高频确认摩擦，敏感凭证与物理禁命令行红线必须在任何模式下不可逾越。
 - **将权限询问弹窗写死在具体工具内**：会把工具与终端输入焊死，接入 Web、即时通讯或无人值守任务时直接卡死；审批交互必须经回调反转交由通道层承接。
-- **在主脑内置本地脚本执行器**：引入额外本地进程与参数校验攻击面；日常自动化交由受控连接器与浏览器外设，重度命令行交由外部专业编程助手。
+- **在主脑内置本地脚本执行器**：引入额外本地进程与参数校验攻击面；日常自动化交由受控连接器，重度命令行交由外部专业编程助手。
 - **暴露不可逆的永久删除文件工具**：模型错觉或路径误判会造成个人文档永久丢失；文件清理统一收口为可逆的原生回收站工具。

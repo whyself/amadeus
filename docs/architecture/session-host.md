@@ -138,7 +138,7 @@ stateDiagram-v2
 - **[Context Engine](./context-engine.md)**：基座负责维护工具与前缀版本门禁、触发两档换血及自动/手动减压入口，具体压缩与截断策略归属该文档。
 - **[Tool Permission Hook Plugin](./tool-permission-hook-plugin.md)**：基座复用工具注册、钩子管道、单调收紧权限门与共享图片校验，对外桥接深冻结审批视图。
 - **[Model Provider](./model-provider.md)**：基座通过外部注入的解析器在回合边界热切换模型与思考档位，并消费归一化用量驱动上下文水位。
-- **扩展插件**：[Mind](../plugins/mind.md)、[Mcp Client](../plugins/mcp-client.md)、[Browser Plugin](../plugins/browser-plugin.md)、[Herdr](../plugins/herdr.md)、[Scheduler](../plugins/scheduler.md) 与 [Ds Web Tools](../plugins/ds-web-tools.md) 均作为标准插件挂载于基座，遵守核心不反向导入插件、插件间不直接互导的单向边界。
+- **扩展插件**：[Mind](../plugins/mind.md)、[Mcp Client](../plugins/mcp-client.md)、[Herdr](../plugins/herdr.md)、[Scheduler](../plugins/scheduler.md) 与 [Ds Web Tools](../plugins/ds-web-tools.md) 均作为标准插件挂载于基座，遵守核心不反向导入插件、插件间不直接互导的单向边界。
 
 ## 曾经否决的方案
 

@@ -41,7 +41,7 @@ describe("verify-arch 代码门禁自证", () => {
     );
     const dynamicImport = checkSourceArchitecture(
       "src/runtime/bridge.ts",
-      `const mod = await import("../plugins/browser/plugin.ts");`,
+      `const mod = await import("../plugins/mind/plugin.ts");`,
     );
     const reExport = checkSourceArchitecture(
       "src/core/agent-loop.ts",
@@ -49,7 +49,7 @@ describe("verify-arch 代码门禁自证", () => {
     );
     const viaBarrel = checkSourceArchitecture(
       "src/host/commands.ts",
-      `import { createBrowserPlugin } from "../index.ts";`,
+      `import { createMindPlugin } from "../index.ts";`,
     );
     const rootBarrel = checkSourceArchitecture(
       "src/index.ts",
@@ -65,15 +65,15 @@ describe("verify-arch 代码门禁自证", () => {
 
   test("拦截插件之间直接互引或经顶层出口绕过，放行同插件内部与依赖内核", () => {
     const crossStatic = checkSourceArchitecture(
-      "src/plugins/browser/plugin.ts",
+      "src/plugins/mind/plugin.ts",
       `import { McpClientManager } from "../mcp/manager.ts";`,
     );
     const crossRequire = checkSourceArchitecture(
       "src/plugins/mcp/plugin.ts",
-      `const b = require("../browser");`,
+      `const b = require("../mind");`,
     );
     const crossViaBarrel = checkSourceArchitecture(
-      "src/plugins/browser/plugin.ts",
+      "src/plugins/mind/plugin.ts",
       `import { createMcpPlugin } from "../../index.ts";`,
     );
     const samePlugin = checkSourceArchitecture(
@@ -81,7 +81,7 @@ describe("verify-arch 代码门禁自证", () => {
       `import { McpClientManager } from "./manager.ts";`,
     );
     const importCore = checkSourceArchitecture(
-      "src/plugins/browser/plugin.ts",
+      "src/plugins/mind/plugin.ts",
       `import type { HostPlugin } from "../../host/types.ts";`,
     );
 

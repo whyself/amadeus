@@ -6,7 +6,6 @@ import path from "node:path";
 import process from "node:process";
 import { createInterface } from "node:readline/promises";
 import {
-  createBrowserPlugin,
   createDefaultSessionHost,
   createDsWebToolsPluginWithHandle,
   createHerdrPlugin,
@@ -27,10 +26,8 @@ import {
   MCP_CALL_TOOL_NAME,
   parseLeadingCommand,
   ProviderError,
-  resolveDefaultDownloadDir,
   resolveDefaultMindDataDir,
   resolveDefaultModelsConfigPath,
-  sanitizeTerminalAndMetaText,
   totalInputTokens,
   validateDsWebBaseUrl,
   validateDsWebPolicyConfig,
@@ -38,7 +35,6 @@ import {
 import type {
   AnthropicNativeWebToolsDialect,
   ApprovalRequestView,
-  BrowserTabGroupColor,
   DsWebToolsConflictPolicy,
   DsWebToolsPluginHandle,
   HostEvent,
@@ -78,14 +74,6 @@ const MCP_SUBCOMMANDS: readonly string[] = [
   "disable",
   "tools",
 ];
-const BROWSER_SUBCOMMANDS: readonly string[] = [
-  "status",
-  "open",
-  "headed",
-  "headless",
-  "tabs",
-  "close",
-];
 const MIND_SUBCOMMANDS: readonly string[] = ["status", "sync", "toggle"];
 const MIND_TOGGLE_TARGETS: readonly string[] = ["soul", "memory", "daydream", "external"];
 const DSWEB_SUBCOMMANDS: readonly string[] = ["status"];
@@ -93,32 +81,10 @@ const DS_WEB_CONFLICT_POLICIES: readonly DsWebToolsConflictPolicy[] = [
   "yield_to_native",
   "force_plugin",
 ];
-const BROWSER_GROUP_COLORS: readonly BrowserTabGroupColor[] = [
-  "grey",
-  "blue",
-  "red",
-  "yellow",
-  "green",
-  "pink",
-  "purple",
-  "cyan",
-  "orange",
-];
-const BROWSER_GROUP_COLOR_SET = new Set<BrowserTabGroupColor>(BROWSER_GROUP_COLORS);
-const BROWSER_MODES: readonly ("headless" | "headed")[] = ["headless", "headed"];
 const BOOLEAN_LITERAL_VALUES: readonly string[] = ["true", "false"];
 const PLUGIN_CONFIG_KEYS: Readonly<Record<CliPluginId, readonly string[]>> = {
   mind: ["dataDir", "injectSoul", "injectMemory", "autoDaydream", "indexExternalSessions"],
   mcp: ["configFile"],
-  browser: [
-    "defaultMode",
-    "groupColor",
-    "profileDir",
-    "downloadDir",
-    "executablePath",
-    "allowedDomains",
-    "allowPrivateNetwork",
-  ],
   "ds-web-tools": [
     "conflictPolicy",
     "allowedDomains",
@@ -144,9 +110,9 @@ const CORE_SYSTEM_PROMPT = [
   "你每轮回复结束即进入休眠，不会后台自检或自动醒来；严禁在未成功建立有效触发器或定时任务前向用户承诺“我会继续盯着 / 好了马上通知你 / 一有结果转给你”等空头承诺；若未建立订阅，必须诚实说明不会自动醒来。",
 ].join("\n");
 
-export type CliPluginId = "mind" | "mcp" | "browser" | "ds-web-tools";
+export type CliPluginId = "mind" | "mcp" | "ds-web-tools";
 
-const KNOWN_PLUGIN_IDS: readonly CliPluginId[] = ["mind", "mcp", "browser", "ds-web-tools"];
+const KNOWN_PLUGIN_IDS: readonly CliPluginId[] = ["mind", "mcp", "ds-web-tools"];
 
 export interface CliMindPluginConfig {
   readonly dataDir: string;
@@ -158,16 +124,6 @@ export interface CliMindPluginConfig {
 
 export interface CliMcpPluginConfig {
   readonly configFile: string;
-}
-
-export interface CliBrowserPluginConfig {
-  readonly executablePath?: string;
-  readonly profileDir: string;
-  readonly downloadDir: string;
-  readonly defaultMode: "headless" | "headed";
-  readonly groupColor: BrowserTabGroupColor;
-  readonly allowedDomains?: readonly string[];
-  readonly allowPrivateNetwork: boolean;
 }
 
 export interface CliDsWebToolsPluginConfig {
@@ -187,11 +143,6 @@ export type CliPluginEntry =
       readonly id: "mcp";
       readonly enabled: boolean;
       readonly config: CliMcpPluginConfig;
-    }
-  | {
-      readonly id: "browser";
-      readonly enabled: boolean;
-      readonly config: CliBrowserPluginConfig;
     }
   | {
       readonly id: "ds-web-tools";
@@ -241,10 +192,6 @@ interface EnvConfig {
     readonly enabled: boolean;
     readonly config: CliMindPluginConfig;
   };
-  readonly browserDefaults: {
-    readonly enabled: boolean;
-    readonly config: CliBrowserPluginConfig;
-  };
   readonly mcpDefaults: {
     readonly enabled: boolean;
     readonly config: CliMcpPluginConfig;
@@ -256,7 +203,7 @@ interface EnvConfig {
 }
 
 function isCliPluginId(raw: string): raw is CliPluginId {
-  return raw === "mind" || raw === "mcp" || raw === "browser" || raw === "ds-web-tools";
+  return raw === "mind" || raw === "mcp" || raw === "ds-web-tools";
 }
 
 function parseCliPluginId(raw: string, flagName: string): CliPluginId {
@@ -384,17 +331,77 @@ function parsePermissionMode(raw: string | undefined): PermissionMode {
   throw new Error(`Invalid AMADEUS_PERMISSION_MODE "${value}": expected default | full_access.`);
 }
 
-function parseBrowserGroupColor(
-  raw: string | undefined,
-  label = "AMADEUS_BROWSER_GROUP_COLOR",
-): BrowserTabGroupColor {
-  const value = raw?.trim().toLowerCase() || "purple";
-  if (BROWSER_GROUP_COLOR_SET.has(value as BrowserTabGroupColor)) {
-    return value as BrowserTabGroupColor;
+const BIDI_CONTROL_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+function skipStTerminated(raw: string, start: number, allowBel: boolean): number {
+  let i = start;
+  while (i < raw.length) {
+    const c = raw.charCodeAt(i);
+    if (allowBel && c === 0x07) return i + 1;
+    if (c === 0x9c) return i + 1;
+    if (c === 0x1b && raw.charCodeAt(i + 1) === 0x5c) return i + 2;
+    i += 1;
   }
-  throw new Error(
-    `Invalid ${label} "${value}": expected one of ${BROWSER_GROUP_COLORS.join(" | ")}.`,
-  );
+  return i;
+}
+
+export function sanitizeTerminalText(raw: string, maxLength: number): string {
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x1b) {
+      const next = raw.charCodeAt(i + 1);
+      if (next === 0x5b) {
+        i += 2;
+        while (i < raw.length) {
+          const c = raw.charCodeAt(i);
+          i += 1;
+          if (c >= 0x40 && c <= 0x7e) break;
+        }
+        continue;
+      }
+      if (next === 0x5d) {
+        i = skipStTerminated(raw, i + 2, true);
+        continue;
+      }
+      if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+        i = skipStTerminated(raw, i + 2, false);
+        continue;
+      }
+      i += next >= 0x40 && next <= 0x5f ? 2 : 1;
+      continue;
+    }
+    if (code === 0x9b) {
+      i += 1;
+      while (i < raw.length) {
+        const c = raw.charCodeAt(i);
+        i += 1;
+        if (c >= 0x40 && c <= 0x7e) break;
+      }
+      continue;
+    }
+    if (code === 0x9d) {
+      i = skipStTerminated(raw, i + 1, true);
+      continue;
+    }
+    if (code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f) {
+      i = skipStTerminated(raw, i + 1, false);
+      continue;
+    }
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      out += " ";
+      i += 1;
+      continue;
+    }
+    out += raw[i];
+    i += 1;
+  }
+  const normalized = out.replace(BIDI_CONTROL_RE, "").replace(/\s+/g, " ").trim();
+  const chars = Array.from(normalized);
+  if (chars.length <= maxLength) return normalized;
+  if (maxLength <= 0) return "";
+  return `${chars.slice(0, maxLength - 1).join("")}…`;
 }
 
 function parseCsvList(raw: string | undefined): readonly string[] | undefined {
@@ -700,19 +707,6 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
   const mindAutoDaydream = parseBooleanEnv("AMADEUS_MIND_AUTO_DAYDREAM", true);
   const mindIndexExternalSessions = parseBooleanEnv("AMADEUS_MIND_INDEX_EXTERNAL_SESSIONS", true);
   const mcpEnabled = parseBooleanEnv("AMADEUS_MCP_ENABLED", true);
-  const browserEnabled = parseBooleanEnv("AMADEUS_BROWSER_ENABLED", true);
-  const browserExecutable = process.env["AMADEUS_BROWSER_EXECUTABLE"]?.trim();
-  const browserProfileDir =
-    process.env["AMADEUS_BROWSER_PROFILE_DIR"]?.trim() ||
-    (isCustomDataDir
-      ? path.join(dataDir, "browser-profile")
-      : path.join(os.homedir(), ".amadeus", "browser-profile"));
-  const browserDownloadDir =
-    process.env["AMADEUS_BROWSER_DOWNLOAD_DIR"]?.trim() || resolveDefaultDownloadDir();
-  const browserHeadless = parseBooleanEnv("AMADEUS_BROWSER_HEADLESS", true);
-  const browserGroupColor = parseBrowserGroupColor(process.env["AMADEUS_BROWSER_GROUP_COLOR"]);
-  const browserAllowedDomains = parseCsvList(process.env["AMADEUS_BROWSER_ALLOWED_DOMAINS"]);
-  const browserAllowPrivate = parseBooleanEnv("AMADEUS_BROWSER_ALLOW_PRIVATE_NETWORK", false);
 
   return {
     protocol,
@@ -754,18 +748,6 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
         configFile: mcpConfigPath,
       },
     },
-    browserDefaults: {
-      enabled: browserEnabled,
-      config: {
-        ...(browserExecutable ? { executablePath: browserExecutable } : {}),
-        profileDir: browserProfileDir,
-        downloadDir: browserDownloadDir,
-        defaultMode: browserHeadless ? "headless" : "headed",
-        groupColor: browserGroupColor,
-        ...(browserAllowedDomains ? { allowedDomains: browserAllowedDomains } : {}),
-        allowPrivateNetwork: browserAllowPrivate,
-      },
-    },
     dsWebDefaults: {
       enabled: dsWebEnabled,
       config: {
@@ -798,11 +780,6 @@ function createDefaultPluginsConfig(env: EnvConfig): CliPluginsConfig {
         config: {
           configFile: defaultMcpRef,
         },
-      },
-      {
-        id: "browser",
-        enabled: env.browserDefaults.enabled,
-        config: env.browserDefaults.config,
       },
       {
         id: "ds-web-tools",
@@ -904,98 +881,6 @@ function parseMcpPluginConfigObject(
     throw new Error(`Expected non-empty string at ${fieldPath}.configFile.`);
   }
   return { configFile: rawFile.trim() };
-}
-
-function parseBrowserPluginConfigObject(
-  raw: unknown,
-  fallback: CliBrowserPluginConfig,
-  fieldPath: string,
-): CliBrowserPluginConfig {
-  if (raw === undefined) return fallback;
-  if (!isPlainRecord(raw)) {
-    throw new Error(`Expected object at ${fieldPath}.`);
-  }
-  assertAllowedKeys(raw, PLUGIN_CONFIG_KEYS.browser, fieldPath);
-
-  let defaultMode = fallback.defaultMode;
-  if (raw["defaultMode"] !== undefined) {
-    if (raw["defaultMode"] === "headless" || raw["defaultMode"] === "headed") {
-      defaultMode = raw["defaultMode"];
-    } else {
-      throw new Error(
-        `Invalid ${fieldPath}.defaultMode: expected "headless" | "headed".`,
-      );
-    }
-  }
-
-  let groupColor = fallback.groupColor;
-  if (raw["groupColor"] !== undefined) {
-    if (typeof raw["groupColor"] !== "string") {
-      throw new Error(`Expected string at ${fieldPath}.groupColor.`);
-    }
-    groupColor = parseBrowserGroupColor(raw["groupColor"], `${fieldPath}.groupColor`);
-  }
-
-  let profileDir = fallback.profileDir;
-  if (raw["profileDir"] !== undefined) {
-    if (typeof raw["profileDir"] !== "string" || raw["profileDir"].trim().length === 0) {
-      throw new Error(`Expected non-empty string at ${fieldPath}.profileDir.`);
-    }
-    profileDir = raw["profileDir"].trim();
-  }
-
-  let downloadDir = fallback.downloadDir;
-  if (raw["downloadDir"] !== undefined) {
-    if (typeof raw["downloadDir"] !== "string" || raw["downloadDir"].trim().length === 0) {
-      throw new Error(`Expected non-empty string at ${fieldPath}.downloadDir.`);
-    }
-    downloadDir = raw["downloadDir"].trim();
-  }
-
-  let executablePath = fallback.executablePath;
-  if ("executablePath" in raw) {
-    if (raw["executablePath"] === undefined || raw["executablePath"] === null || raw["executablePath"] === "") {
-      executablePath = undefined;
-    } else if (typeof raw["executablePath"] === "string" && raw["executablePath"].trim().length > 0) {
-      executablePath = raw["executablePath"].trim();
-    } else {
-      throw new Error(`Expected non-empty string or null at ${fieldPath}.executablePath.`);
-    }
-  }
-
-  let allowedDomains = fallback.allowedDomains;
-  if ("allowedDomains" in raw) {
-    const rawDomains = raw["allowedDomains"];
-    if (rawDomains === undefined || rawDomains === null) {
-      allowedDomains = undefined;
-    } else if (
-      Array.isArray(rawDomains) &&
-      rawDomains.every((item) => typeof item === "string" && item.trim().length > 0)
-    ) {
-      const cleaned = rawDomains.map((item) => item.trim());
-      allowedDomains = cleaned.length > 0 ? cleaned : undefined;
-    } else {
-      throw new Error(`Expected array of non-empty strings at ${fieldPath}.allowedDomains.`);
-    }
-  }
-
-  let allowPrivateNetwork = fallback.allowPrivateNetwork;
-  if (raw["allowPrivateNetwork"] !== undefined) {
-    if (typeof raw["allowPrivateNetwork"] !== "boolean") {
-      throw new Error(`Expected boolean at ${fieldPath}.allowPrivateNetwork.`);
-    }
-    allowPrivateNetwork = raw["allowPrivateNetwork"];
-  }
-
-  return {
-    ...(executablePath ? { executablePath } : {}),
-    profileDir,
-    downloadDir,
-    defaultMode,
-    groupColor,
-    ...(allowedDomains ? { allowedDomains } : {}),
-    allowPrivateNetwork,
-  };
 }
 
 function parseDsWebToolsPluginConfigObject(
@@ -1110,12 +995,16 @@ export function parseCliPluginsYaml(
     }
     assertAllowedKeys(item, ["id", "enabled", "config"], itemPath);
     const rawId = item["id"];
-    if (typeof rawId !== "string" || !isCliPluginId(rawId.trim().toLowerCase())) {
+    const normalizedId = typeof rawId === "string" ? rawId.trim().toLowerCase() : "";
+    if (normalizedId === "browser") {
+      continue;
+    }
+    if (typeof rawId !== "string" || !isCliPluginId(normalizedId)) {
       throw new Error(
         `Invalid ${itemPath}.id "${String(rawId)}": expected one of ${KNOWN_PLUGIN_IDS.join(" | ")}.`,
       );
     }
-    const id = rawId.trim().toLowerCase() as CliPluginId;
+    const id = normalizedId;
     if (seen.has(id)) {
       throw new Error(`Duplicate plugin entry "${id}" in plugins.yaml.`);
     }
@@ -1145,16 +1034,6 @@ export function parseCliPluginsYaml(
         id: "mcp",
         enabled,
         config: parseMcpPluginConfigObject(item["config"], fallbackEntry.config, `${itemPath}.config`),
-      });
-    } else if (id === "browser" && fallbackEntry.id === "browser") {
-      resolved.push({
-        id: "browser",
-        enabled,
-        config: parseBrowserPluginConfigObject(
-          item["config"],
-          fallbackEntry.config,
-          `${itemPath}.config`,
-        ),
       });
     } else if (id === "ds-web-tools" && fallbackEntry.id === "ds-web-tools") {
       resolved.push({
@@ -1203,36 +1082,16 @@ export function serializeCliPluginsYaml(config: CliPluginsConfig): string {
           },
         };
       }
-      if (entry.id === "ds-web-tools") {
-        const dsCfg: Record<string, unknown> = {
-          conflictPolicy: entry.config.conflictPolicy,
-          allowedDomains: entry.config.allowedDomains ? [...entry.config.allowedDomains] : [],
-          denyDomains: entry.config.denyDomains ? [...entry.config.denyDomains] : [],
-          localization: entry.config.localization ?? null,
-        };
-        return {
-          id: entry.id,
-          enabled: entry.enabled,
-          config: dsCfg,
-        };
-      }
-      const cfg: Record<string, unknown> = {
-        defaultMode: entry.config.defaultMode,
-        groupColor: entry.config.groupColor,
-        profileDir: entry.config.profileDir,
-        downloadDir: entry.config.downloadDir,
-        allowPrivateNetwork: entry.config.allowPrivateNetwork,
+      const dsCfg: Record<string, unknown> = {
+        conflictPolicy: entry.config.conflictPolicy,
+        allowedDomains: entry.config.allowedDomains ? [...entry.config.allowedDomains] : [],
+        denyDomains: entry.config.denyDomains ? [...entry.config.denyDomains] : [],
+        localization: entry.config.localization ?? null,
       };
-      if (entry.config.executablePath) {
-        cfg["executablePath"] = entry.config.executablePath;
-      }
-      if (entry.config.allowedDomains && entry.config.allowedDomains.length > 0) {
-        cfg["allowedDomains"] = [...entry.config.allowedDomains];
-      }
       return {
         id: entry.id,
         enabled: entry.enabled,
-        config: cfg,
+        config: dsCfg,
       };
     }),
   };
@@ -1351,7 +1210,7 @@ export function updateCliPluginSetting(
       config: { configFile: value },
     };
     summary = `mcp.configFile = ${value}`;
-  } else if (entry.id === "ds-web-tools") {
+  } else {
     switch (key) {
       case "conflictPolicy": {
         const policy = parseDsWebConflictPolicy(value, "ds-web-tools.conflictPolicy");
@@ -1414,98 +1273,6 @@ export function updateCliPluginSetting(
       default:
         throw new Error(
           `Unknown setting "${key}" for plugin "ds-web-tools". Supported keys: ${PLUGIN_CONFIG_KEYS["ds-web-tools"].join(", ")}.`,
-        );
-    }
-  } else {
-    switch (key) {
-      case "defaultMode": {
-        const mode = value.toLowerCase();
-        if (mode !== "headless" && mode !== "headed") {
-          throw new Error('Setting "browser.defaultMode" must be "headless" or "headed".');
-        }
-        nextEntry = {
-          ...entry,
-          config: { ...entry.config, defaultMode: mode },
-        };
-        summary = `browser.defaultMode = ${mode}`;
-        break;
-      }
-      case "groupColor": {
-        const color = parseBrowserGroupColor(value, "browser.groupColor");
-        nextEntry = {
-          ...entry,
-          config: { ...entry.config, groupColor: color },
-        };
-        summary = `browser.groupColor = ${color}`;
-        break;
-      }
-      case "profileDir": {
-        if (value.length === 0) {
-          throw new Error('Setting "browser.profileDir" requires a non-empty directory path.');
-        }
-        nextEntry = {
-          ...entry,
-          config: { ...entry.config, profileDir: value },
-        };
-        summary = `browser.profileDir = ${value}`;
-        break;
-      }
-      case "downloadDir": {
-        if (value.length === 0) {
-          throw new Error('Setting "browser.downloadDir" requires a non-empty directory path.');
-        }
-        nextEntry = {
-          ...entry,
-          config: { ...entry.config, downloadDir: value },
-        };
-        summary = `browser.downloadDir = ${value}`;
-        break;
-      }
-      case "executablePath": {
-        const nextCfg: CliBrowserPluginConfig = {
-          profileDir: entry.config.profileDir,
-          downloadDir: entry.config.downloadDir,
-          defaultMode: entry.config.defaultMode,
-          groupColor: entry.config.groupColor,
-          allowPrivateNetwork: entry.config.allowPrivateNetwork,
-          ...(entry.config.allowedDomains ? { allowedDomains: entry.config.allowedDomains } : {}),
-          ...(!clearRequested ? { executablePath: value } : {}),
-        };
-        nextEntry = { ...entry, config: nextCfg };
-        summary = clearRequested
-          ? "browser.executablePath = (auto-detect)"
-          : `browser.executablePath = ${value}`;
-        break;
-      }
-      case "allowedDomains": {
-        const domains = clearRequested ? undefined : parseCsvList(value);
-        const nextCfg: CliBrowserPluginConfig = {
-          ...(entry.config.executablePath ? { executablePath: entry.config.executablePath } : {}),
-          profileDir: entry.config.profileDir,
-          downloadDir: entry.config.downloadDir,
-          defaultMode: entry.config.defaultMode,
-          groupColor: entry.config.groupColor,
-          allowPrivateNetwork: entry.config.allowPrivateNetwork,
-          ...(domains ? { allowedDomains: domains } : {}),
-        };
-        nextEntry = { ...entry, config: nextCfg };
-        summary = domains
-          ? `browser.allowedDomains = [${domains.join(", ")}]`
-          : "browser.allowedDomains = []";
-        break;
-      }
-      case "allowPrivateNetwork": {
-        const parsedBool = parseStrictBoolean(value, "browser.allowPrivateNetwork");
-        nextEntry = {
-          ...entry,
-          config: { ...entry.config, allowPrivateNetwork: parsedBool },
-        };
-        summary = `browser.allowPrivateNetwork = ${parsedBool}`;
-        break;
-      }
-      default:
-        throw new Error(
-          `Unknown setting "${key}" for plugin "browser". Supported keys: ${PLUGIN_CONFIG_KEYS.browser.join(", ")}.`,
         );
     }
   }
@@ -1658,7 +1425,6 @@ async function buildConfiguredPlugin(
   entry: CliPluginEntry,
   env: EnvConfig,
   provider: ModelProvider,
-  pathPolicy: PathPolicyConfig,
 ): Promise<BuiltPluginResult> {
   if (entry.id === "mind") {
     return {
@@ -1770,32 +1536,7 @@ async function buildConfiguredPlugin(
     };
   }
 
-  return {
-    plugin: createBrowserPlugin({
-      cdp: {
-        ...(entry.config.executablePath ? { executablePath: entry.config.executablePath } : {}),
-        profileDir: entry.config.profileDir,
-        defaultMode: entry.config.defaultMode,
-        tabGroup: {
-          enabled: true,
-          title: "Amadeus",
-          color: entry.config.groupColor,
-        },
-      },
-      policy: {
-        ...(entry.config.allowedDomains ? { allowedDomains: entry.config.allowedDomains } : {}),
-        allowPrivateNetwork: entry.config.allowPrivateNetwork,
-      },
-      download: {
-        downloadDir: entry.config.downloadDir,
-      },
-      pathPolicy,
-      onError: (source, error) => {
-        const detail = error instanceof Error ? error.message : String(error);
-        process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
-      },
-    }),
-  };
+  throw new Error(`Unsupported plugin entry: ${String(entry)}`);
 }
 
 export function buildSharedPathPolicy(
@@ -1815,6 +1556,7 @@ export function buildSharedPathPolicy(
     path.join(env.dataDir, "mcp-auth.json"),
     path.join(env.dataDir, "sessions"),
     path.join(env.dataDir, "tui"),
+    path.join(env.dataDir, "browser-profile"),
     path.join(env.dataDir, "mcp.json"),
     path.join(env.dataDir, "plugins.yaml"),
     resolveDefaultModelsConfigPath(process.env),
@@ -1834,8 +1576,6 @@ export function buildSharedPathPolicy(
   for (const entry of pluginsConfig.plugins) {
     if (entry.id === "mcp") {
       extraDenyPaths.add(resolvePluginConfigPath(entry.config.configFile, env.pluginsConfigPath));
-    } else if (entry.id === "browser") {
-      extraDenyPaths.add(path.resolve(entry.config.profileDir));
     }
   }
   return {
@@ -1881,7 +1621,7 @@ async function buildSessionHost(
       pluginNotes.set("mind", 'bound to "main" session only');
       continue;
     }
-    const built = await buildConfiguredPlugin(entry, env, provider, sharedPathPolicy);
+    const built = await buildConfiguredPlugin(entry, env, provider);
     if (built.plugin) {
       extraPlugins.push(built.plugin);
       if (built.dsWebHandle) {
@@ -2122,18 +1862,6 @@ export function completeCliInput(
             ) {
               return [BOOLEAN_LITERAL_VALUES.filter((val) => val.startsWith(lower)), partial];
             }
-            if (pluginArg === "browser" && keyArg === "defaultMode") {
-              return [BROWSER_MODES.filter((mode) => mode.startsWith(lower)), partial];
-            }
-            if (pluginArg === "browser" && keyArg === "groupColor") {
-              return [BROWSER_GROUP_COLORS.filter((color) => color.startsWith(lower)), partial];
-            }
-            if (pluginArg === "browser" && keyArg === "allowPrivateNetwork") {
-              return [BOOLEAN_LITERAL_VALUES.filter((val) => val.startsWith(lower)), partial];
-            }
-            if (pluginArg === "browser" && (keyArg === "executablePath" || keyArg === "allowedDomains")) {
-              return [["clear"].filter((val) => val.startsWith(lower)), partial];
-            }
             if (pluginArg === "ds-web-tools" && keyArg === "conflictPolicy") {
               return [
                 DS_WEB_CONFLICT_POLICIES.filter((policy) => policy.startsWith(lower)),
@@ -2162,11 +1890,6 @@ export function completeCliInput(
     if (cmd === "/mcp" && !/\s/.test(rest)) {
       const lower = rest.toLowerCase();
       const hits = MCP_SUBCOMMANDS.filter((sub) => sub.startsWith(lower));
-      return [hits, rest];
-    }
-    if (cmd === "/browser" && !/\s/.test(rest)) {
-      const lower = rest.toLowerCase();
-      const hits = BROWSER_SUBCOMMANDS.filter((sub) => sub.startsWith(lower));
       return [hits, rest];
     }
     if (cmd === "/mind") {
@@ -2440,13 +2163,11 @@ function formatPluginEntrySummary(
   const active = meta ? meta.active : false;
   const stateTag = active ? "on" : "off";
   const detail =
-    entry.id === "browser"
-      ? `mode=${entry.config.defaultMode} color=${entry.config.groupColor} privateNet=${entry.config.allowPrivateNetwork}`
-      : entry.id === "mind"
-        ? `dataDir=${entry.config.dataDir} soul=${entry.config.injectSoul} memory=${entry.config.injectMemory} daydream=${entry.config.autoDaydream} external=${entry.config.indexExternalSessions}`
-        : entry.id === "ds-web-tools"
-          ? `conflictPolicy=${entry.config.conflictPolicy}`
-          : `config=${entry.config.configFile}`;
+    entry.id === "mind"
+      ? `dataDir=${entry.config.dataDir} soul=${entry.config.injectSoul} memory=${entry.config.injectMemory} daydream=${entry.config.autoDaydream} external=${entry.config.indexExternalSessions}`
+      : entry.id === "ds-web-tools"
+        ? `conflictPolicy=${entry.config.conflictPolicy}`
+        : `config=${entry.config.configFile}`;
   const runtimePart = meta
     ? `tools=${meta.toolNames.length} cmds=${meta.commandNames.length}`
     : "not mounted";
@@ -2863,8 +2584,8 @@ async function main(): Promise<void> {
                 : event.notification.level === "warning"
                   ? ANSI_RED
                   : ANSI_CYAN;
-            const safeTitle = sanitizeTerminalAndMetaText(event.notification.title, 120);
-            const safeBody = sanitizeTerminalAndMetaText(event.notification.body, 320);
+            const safeTitle = sanitizeTerminalText(event.notification.title, 120);
+            const safeBody = sanitizeTerminalText(event.notification.body, 320);
             process.stdout.write(
               `${color}[${event.notification.source}] ${safeTitle}: ${safeBody}${ANSI_RESET}\n`,
             );
@@ -3030,7 +2751,6 @@ async function main(): Promise<void> {
   const applyPluginConfigToHost = async (
     session: AttachedSession,
     entry: CliPluginEntry,
-    effectivePluginsConfig: CliPluginsConfig = pluginsConfig,
   ): Promise<{ readonly mounted: boolean; readonly active: boolean; readonly note?: string }> => {
     const currentMeta = session.host.listPlugins().find((item) => item.name === entry.id);
     if (entry.id === "mind") {
@@ -3049,12 +2769,7 @@ async function main(): Promise<void> {
         };
       }
     }
-    const built = await buildConfiguredPlugin(
-      entry,
-      env,
-      provider,
-      buildSharedPathPolicy(env, effectivePluginsConfig).pathPolicy,
-    );
+    const built = await buildConfiguredPlugin(entry, env, provider);
     if (!built.plugin) {
       if (currentMeta) {
         await session.host.unloadPlugin(entry.id, { channel: "cli" });
@@ -3197,12 +2912,7 @@ async function main(): Promise<void> {
           );
           return;
         }
-        const built = await buildConfiguredPlugin(
-      entry,
-      env,
-      provider,
-      buildSharedPathPolicy(env, pluginsConfig).pathPolicy,
-    );
+        const built = await buildConfiguredPlugin(entry, env, provider);
         if (!built.plugin) {
           process.stdout.write(
             `${ANSI_YELLOW}[plugins] Cannot enable "${normalizedId}": ${built.reason ?? "not configured"}. Update config via /plugins set or edit file, then retry.${ANSI_RESET}\n`,
@@ -3247,7 +2957,7 @@ async function main(): Promise<void> {
       const settingValue = parts.slice(3).join(" ").trim();
       if (!isCliPluginId(targetIdRaw) || settingKey.length === 0 || settingValue.length === 0) {
         process.stdout.write(
-          `${ANSI_YELLOW}Usage: /plugins set <${KNOWN_PLUGIN_IDS.join("|")}> <key> <value>\n  mind keys        : ${PLUGIN_CONFIG_KEYS.mind.join(", ")}\n  mcp keys         : ${PLUGIN_CONFIG_KEYS.mcp.join(", ")}\n  browser keys     : ${PLUGIN_CONFIG_KEYS.browser.join(", ")}\n  ds-web-tools keys: ${PLUGIN_CONFIG_KEYS["ds-web-tools"].join(", ")}${ANSI_RESET}\n`,
+          `${ANSI_YELLOW}Usage: /plugins set <${KNOWN_PLUGIN_IDS.join("|")}> <key> <value>\n  mind keys        : ${PLUGIN_CONFIG_KEYS.mind.join(", ")}\n  mcp keys         : ${PLUGIN_CONFIG_KEYS.mcp.join(", ")}\n  ds-web-tools keys: ${PLUGIN_CONFIG_KEYS["ds-web-tools"].join(", ")}${ANSI_RESET}\n`,
         );
         return;
       }
@@ -3260,14 +2970,7 @@ async function main(): Promise<void> {
       const nextEntry = nextConfig.plugins.find((item) => item.id === targetIdRaw);
       if (!nextEntry) return;
 
-      const outcome = await applyPluginConfigToHost(session, nextEntry, nextConfig);
-      if (targetIdRaw === "mcp" && settingKey === "configFile") {
-        const browserEntry = nextConfig.plugins.find((item) => item.id === "browser");
-        const browserMeta = session.host.listPlugins().find((item) => item.name === "browser");
-        if (browserEntry && browserMeta?.active) {
-          await applyPluginConfigToHost(session, browserEntry, nextConfig);
-        }
-      }
+      const outcome = await applyPluginConfigToHost(session, nextEntry);
       await persistPluginsConfig(nextConfig);
       const runtimeNote = outcome.active
         ? "reloaded"
@@ -3305,20 +3008,13 @@ async function main(): Promise<void> {
 
       const results: string[] = [];
       for (const entry of targets) {
-        const outcome = await applyPluginConfigToHost(session, entry, nextPluginsConfig);
+        const outcome = await applyPluginConfigToHost(session, entry);
         const stateText = outcome.active
           ? "on (reloaded)"
           : outcome.note
             ? `off (${outcome.note})`
             : "off";
         results.push(`${entry.id}: ${stateText}`);
-      }
-      if (targetRaw === "mcp") {
-        const browserEntry = nextPluginsConfig.plugins.find((item) => item.id === "browser");
-        const browserMeta = session.host.listPlugins().find((item) => item.name === "browser");
-        if (browserEntry && browserMeta?.active) {
-          await applyPluginConfigToHost(session, browserEntry, nextPluginsConfig);
-        }
       }
       pluginsConfig = nextPluginsConfig;
       process.stdout.write(
@@ -3358,7 +3054,7 @@ async function main(): Promise<void> {
         `session: ${initialState.sessionId} #${initialState.activeSegment} (${attached.restoredCount > 1 ? `restored ${attached.restoredCount} events` : "new"})`,
         `file: ${path.join(attached.sessionDir, initialState.activeSegmentFile)}`,
         `plugins: ${pluginBanner} (${pluginsConfigOnDisk ? env.pluginsConfigPath : "defaults; /plugins init to save"})`,
-        `mode: ${initialState.permissionMode} | commands: /help /stats /mode /compact /plugins /mcp /browser /stop /new /exit`,
+        `mode: ${initialState.permissionMode} | commands: /help /stats /mode /compact /plugins /mcp /stop /new /exit`,
         "",
       ].join("\n"),
     );

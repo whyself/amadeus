@@ -160,17 +160,6 @@ const STATIC_SLASH_SUBCOMMANDS = new Map<string, readonly SlashArgOption[]>([
     ],
   ],
   [
-    "browser",
-    [
-      { value: "status", detail: "查看本地浏览器状态" },
-      { value: "open", detail: "打开可见浏览器窗口（可选附网址）", hasMoreArgs: true },
-      { value: "headed", detail: "切换到有头可见模式（可选附网址）", hasMoreArgs: true },
-      { value: "headless", detail: "切换到无头后台模式" },
-      { value: "tabs", detail: "列出已打开标签页" },
-      { value: "close", detail: "关闭本地浏览器" },
-    ],
-  ],
-  [
     "mcp",
     [
       { value: "status", detail: "查看 MCP 服务连接状态" },

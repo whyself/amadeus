@@ -401,10 +401,6 @@ function extractAllHostsFromDisplayText(displayText: string): readonly string[] 
   return hosts;
 }
 
-export function extractHostFromDisplayText(displayText: string): string | null {
-  return extractAllHostsFromDisplayText(displayText)[0] ?? null;
-}
-
 export function hasLinkHostMismatch(displayText: string, targetUrl: string): {
   readonly mismatch: boolean;
   readonly displayHost?: string;

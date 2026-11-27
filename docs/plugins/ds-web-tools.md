@@ -55,7 +55,7 @@ flowchart TB
 - **[Model Provider](../architecture/model-provider.md)**：在装配层读取主力模型原生云端联网能力标志作为避让输入，确保同一能力只在云端原生与独立插件间二选一。
 - **[Context Engine](../architecture/context-engine.md)**：激活后保持工具与规程冻结守护前缀缓存，超长网页正文经后置钩子自动落盘截断。
 - **[Tool Permission Hook Plugin](../architecture/tool-permission-hook-plugin.md)**：工具声明只读并发并纳入统一权限门，可随时经静态规则收紧，不触碰本地文件系统。
-- **[Browser Plugin](./browser-plugin.md)**：正交互补——公开网页查询与轻量正文提取优先使用本插件，需本地登录态、动态交互或视觉检查时交由浏览器外设。
+- **[Mcp Client](./mcp-client.md)**：正交互补——公开网页查询与轻量正文提取优先使用本插件，需登录态网页、动态交互或视觉检查时按需经 MCP 接入 Playwright MCP 等外部服务。
 
 ## 曾经否决的方案
 
