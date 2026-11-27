@@ -1,7 +1,7 @@
 # AGENTS.md
 
-Amadeus 是集长期记忆、连接器（MCP / 浏览器外设等）与外部 harness 共生的单 session Windows 原生 Personal Agent，使用 TypeScript + Bun 编写。
-
+Amadeus 是集长期记忆、连接器（MCP / 浏览器外设等）与外部 harness 共生的插件化的单 session Windows 原生 Personal Agent，使用 TypeScript + Bun 编写。
+ 
 ## 工作纪律
 - 讨论与文档使用简体中文；代码、类型标识符与 Git 提交信息使用英文。
 - 向用户解释架构与原理时，非必要不加入代码名词。
@@ -19,7 +19,7 @@ Amadeus 是集长期记忆、连接器（MCP / 浏览器外设等）与外部 ha
 - `bun run lint` — 静态代码检查（`oxlint`）
 - `bun run check:arch` — 校验代码类型底线、安全红线与内核/插件单向依赖边界
 - `bun run check:arch-docs` — 校验 `docs/architecture/` 与 `docs/plugins/` 文档格式与相关代码路径
-- `bun run chat` — 启动终端交互对话脚本
+- `bun run tui` — 启动终端交互界面
 - `bun test` — 运行测试
 
 ## 目录
