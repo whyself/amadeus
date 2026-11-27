@@ -208,6 +208,9 @@ export interface TuiPlatform {
   listPathCompletions(rawPrefix: string, limit: number): Promise<readonly string[]>;
   extractDroppedPaths(rawText: string): Promise<readonly string[]>;
   readClipboard(): Promise<ClipboardReadResult>;
+  writeClipboardText(text: string): Promise<boolean>;
+  syncTerminalThemeColors?(fgHex: string, bgHex: string): void;
+  resetTerminalThemeColors?(): void;
 }
 
 export interface TuiPreferences {

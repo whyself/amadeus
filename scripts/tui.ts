@@ -1,5 +1,5 @@
 import { createCliRenderer } from "@opentui/core";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -107,13 +107,16 @@ function parseCsvList(raw: string | undefined): readonly string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
-function resolveDefaultMcpTokenPath(): string {
-  if (process.platform === "win32") {
-    const base =
-      process.env["LOCALAPPDATA"]?.trim() || path.join(os.homedir(), "AppData", "Local");
+function resolveDefaultMcpTokenPath(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "win32") {
+    const base = env["LOCALAPPDATA"]?.trim() || path.join(homeDir, "AppData", "Local");
     return path.join(base, "Amadeus", "secrets", "mcp-auth.json");
   }
-  return path.join(os.homedir(), ".config", "amadeus", "secrets", "mcp-auth.json");
+  return path.join(homeDir, ".config", "amadeus", "secrets", "mcp-auth.json");
 }
 
 async function persistMcpServerEnabledToFile(
@@ -155,8 +158,13 @@ async function persistMcpServerEnabledToFile(
 
   const nextDoc = { ...doc, servers: nextServers };
   const tmpPath = `${mcpConfigPath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmpPath, `${JSON.stringify(nextDoc, null, 2)}\n`, "utf8");
-  await rename(tmpPath, mcpConfigPath);
+  try {
+    await writeFile(tmpPath, `${JSON.stringify(nextDoc, null, 2)}\n`, "utf8");
+    await rename(tmpPath, mcpConfigPath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
 }
 
 function buildProviderConfig(): {
@@ -248,8 +256,7 @@ function createSwitchableNativeSearchProvider(
   };
 }
 
-function parseDataDirArg(): string | undefined {
-  const argv = process.argv.slice(2);
+function parseDataDirArg(argv: readonly string[] = process.argv.slice(2)): string | undefined {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--data-dir" && argv[i + 1]) {
@@ -261,6 +268,128 @@ function parseDataDirArg(): string | undefined {
   }
   return undefined;
 }
+
+export interface ResolvedTuiDataPaths {
+  readonly dataDir: string;
+  readonly isCustomDataDir: boolean;
+  readonly tuiDataDir: string;
+  readonly sessionId: string;
+  readonly sessionDir: string;
+  readonly mindDataDir: string;
+  readonly schedulerDataDir: string;
+  readonly browserProfileDir: string;
+  readonly browserDownloadDir: string;
+  readonly mcpConfigPath: string;
+  readonly pluginsConfigPath: string;
+  readonly mcpTokenPath: string;
+}
+
+export function resolveTuiDataPaths(options: {
+  readonly argv?: readonly string[];
+  readonly env?: NodeJS.ProcessEnv;
+  readonly homeDir?: string;
+  readonly platform?: NodeJS.Platform;
+}): ResolvedTuiDataPaths {
+  const argv = options.argv ?? process.argv.slice(2);
+  const env = options.env ?? process.env;
+  const homeDir = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  const rawDataDir = parseDataDirArg(argv)?.trim() || env["AMADEUS_DATA_DIR"]?.trim();
+  const isCustomDataDir = Boolean(rawDataDir);
+  const dataDir = rawDataDir ? path.resolve(rawDataDir) : path.join(homeDir, ".amadeus");
+  const tuiDataDir = path.join(dataDir, "tui");
+  const sessionId = "main";
+  const sessionDir = path.join(dataDir, "sessions", sessionId);
+  const mindDataDir =
+    env["AMADEUS_MIND_DIR"]?.trim() ||
+    (isCustomDataDir
+      ? path.join(dataDir, "mind")
+      : options.homeDir
+        ? path.join(homeDir, ".amadeus")
+        : resolveDefaultMindDataDir(env));
+  const schedulerDataDir =
+    env["AMADEUS_SCHEDULER_DIR"]?.trim() ||
+    (isCustomDataDir
+      ? path.join(dataDir, "scheduler")
+      : options.homeDir
+        ? path.join(homeDir, ".amadeus", "scheduler")
+        : resolveDefaultSchedulerDataDir());
+  const browserProfileDir =
+    env["AMADEUS_BROWSER_PROFILE_DIR"]?.trim() ||
+    (isCustomDataDir
+      ? path.join(dataDir, "browser-profile")
+      : path.join(homeDir, ".amadeus", "browser-profile"));
+  const browserDownloadDir =
+    env["AMADEUS_BROWSER_DOWNLOAD_DIR"]?.trim() || resolveDefaultDownloadDir();
+  const mcpConfigPath = env["AMADEUS_MCP_CONFIG"]?.trim() || path.join(dataDir, "mcp.json");
+  const pluginsConfigPath =
+    env["AMADEUS_PLUGINS_CONFIG"]?.trim() || path.join(dataDir, "plugins.yaml");
+  const mcpTokenPath =
+    env["AMADEUS_MCP_TOKEN_STORE"]?.trim() ||
+    (isCustomDataDir
+      ? path.join(dataDir, "secrets", "mcp-auth.json")
+      : resolveDefaultMcpTokenPath(env, homeDir, platform));
+
+  return {
+    dataDir,
+    isCustomDataDir,
+    tuiDataDir,
+    sessionId,
+    sessionDir,
+    mindDataDir,
+    schedulerDataDir,
+    browserProfileDir,
+    browserDownloadDir,
+    mcpConfigPath,
+    pluginsConfigPath,
+    mcpTokenPath,
+  };
+}
+
+export function buildTuiPathPolicy(
+  workspaceDir: string,
+  paths: ResolvedTuiDataPaths,
+): PathPolicyConfig {
+  const tokenDir = path.dirname(paths.mcpTokenPath);
+  const isDedicatedSecretsDir = path.basename(tokenDir).toLowerCase() === "secrets";
+  const extraDenyPaths = new Set<string>([
+    path.join(paths.dataDir, "sessions"),
+    paths.tuiDataDir,
+    paths.mcpConfigPath,
+    path.join(paths.dataDir, "mcp.json"),
+    paths.pluginsConfigPath,
+    path.join(paths.dataDir, "plugins.yaml"),
+    paths.mcpTokenPath,
+    ...(isDedicatedSecretsDir ? [tokenDir] : []),
+    paths.browserProfileDir,
+    getRuntimeDir(paths.mindDataDir),
+    getSoulPath(paths.mindDataDir),
+    getMemoryPath(paths.mindDataDir),
+    getTopicsDir(paths.mindDataDir),
+    paths.schedulerDataDir,
+  ]);
+  return {
+    allowedRoots: [workspaceDir],
+    extraDenyPaths: [...extraDenyPaths],
+    extraDenyFilePrefixes: [paths.mcpTokenPath],
+  };
+}
+
+function withBoundedTimeout(task: Promise<unknown>, timeoutMs: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    task.then(finish, finish);
+  });
+}
+
+const EXIT_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"];
 
 async function main(): Promise<void> {
   const dsWebEnabled = parseBool("AMADEUS_DS_WEB_TOOLS_ENABLED", true);
@@ -275,8 +404,6 @@ async function main(): Promise<void> {
   const dsWebTimeoutMs = process.env["AMADEUS_DS_WEB_TOOLS_TIMEOUT_MS"]?.trim()
     ? parsePositiveInt("AMADEUS_DS_WEB_TOOLS_TIMEOUT_MS", 20_000)
     : undefined;
-  const initialSuppressNative =
-    dsWebEnabled && dsWebApiKey.length > 0 && dsWebConflictPolicy === "force_plugin";
 
   const {
     baseConfig: providerConfig,
@@ -300,53 +427,24 @@ async function main(): Promise<void> {
     providerWithNative,
     isNativeWebSearchEffective,
   );
-  const nativeWebSearch = requestedNativeWebSearch && !initialSuppressNative;
 
   const workspaceDir = process.cwd();
-  const rawDataDir = parseDataDirArg()?.trim() || process.env["AMADEUS_DATA_DIR"]?.trim();
-  const dataDir = rawDataDir ? path.resolve(rawDataDir) : path.join(workspaceDir, ".agent-data");
-  const tuiDataDir = path.join(dataDir, "tui");
-  const sessionId = "main";
-  const sessionDir = path.join(dataDir, "sessions", sessionId);
+  const dataPaths = resolveTuiDataPaths({});
+  const {
+    tuiDataDir,
+    sessionId,
+    sessionDir,
+    mindDataDir,
+    schedulerDataDir,
+    browserProfileDir,
+    browserDownloadDir,
+    mcpConfigPath,
+    mcpTokenPath,
+  } = dataPaths;
   await mkdir(sessionDir, { recursive: true });
   await mkdir(tuiDataDir, { recursive: true });
 
-  const isCustomDataDir = Boolean(rawDataDir);
-  const mindDataDir =
-    process.env["AMADEUS_MIND_DIR"]?.trim() ||
-    (isCustomDataDir ? path.join(dataDir, "mind") : resolveDefaultMindDataDir(process.env));
-  const schedulerDataDir =
-    process.env["AMADEUS_SCHEDULER_DIR"]?.trim() ||
-    (isCustomDataDir ? path.join(dataDir, "scheduler") : resolveDefaultSchedulerDataDir());
-  const browserProfileDir =
-    process.env["AMADEUS_BROWSER_PROFILE_DIR"]?.trim() ||
-    (isCustomDataDir
-      ? path.join(dataDir, "browser-profile")
-      : path.join(os.homedir(), ".amadeus", "browser-profile"));
-  const browserDownloadDir =
-    process.env["AMADEUS_BROWSER_DOWNLOAD_DIR"]?.trim() || resolveDefaultDownloadDir();
-  const mcpConfigPath =
-    process.env["AMADEUS_MCP_CONFIG"]?.trim() || path.join(dataDir, "mcp.json");
-  const mcpTokenPath =
-    process.env["AMADEUS_MCP_TOKEN_STORE"]?.trim() ||
-    (isCustomDataDir
-      ? path.join(dataDir, "secrets", "mcp-auth.json")
-      : resolveDefaultMcpTokenPath());
-
-  const pathPolicy: PathPolicyConfig = {
-    allowedRoots: [workspaceDir],
-    extraDenyPaths: [
-      tuiDataDir,
-      mcpTokenPath,
-      path.dirname(mcpTokenPath),
-      browserProfileDir,
-      getRuntimeDir(mindDataDir),
-      getSoulPath(mindDataDir),
-      getMemoryPath(mindDataDir),
-      getTopicsDir(mindDataDir),
-      schedulerDataDir,
-    ],
-  };
+  const pathPolicy = buildTuiPathPolicy(workspaceDir, dataPaths);
 
   let controllerRef: TuiController | null = null;
   const plugins: HostPlugin[] = [];
@@ -504,63 +602,120 @@ async function main(): Promise<void> {
     },
   });
 
+  const isInteractiveTerminal = Boolean(process.stdout.isTTY || process.stdin.isTTY);
   const reducedMotion =
-    process.env["AMADEUS_TUI_REDUCED_MOTION"] === "1" || !process.stdout.isTTY;
+    process.env["AMADEUS_TUI_REDUCED_MOTION"] === "1" || !isInteractiveTerminal;
 
   const renderer = await createCliRenderer({
     exitOnCtrlC: false,
+    exitSignals: [],
     useMouse: true,
     screenMode: "alternate-screen",
     targetFps: 30,
   });
 
-  let exiting = false;
-  const cleanup = async (): Promise<void> => {
-    if (exiting) return;
-    exiting = true;
-    detachScheduler?.();
-    detachScheduler = null;
-    await controllerRef?.dispose().catch(() => undefined);
-    await host.stop().catch(() => undefined);
-    renderer.destroy();
-    await renderer.closed.catch(() => undefined);
+  let cleanupPromise: Promise<void> | null = null;
+  const cleanup = (): Promise<void> => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = (async () => {
+      detachScheduler?.();
+      detachScheduler = null;
+      try {
+        host.abort();
+      } catch {
+        void 0;
+      }
+      if (controllerRef) {
+        await withBoundedTimeout(controllerRef.dispose().catch(() => undefined), 1_000);
+      }
+      await withBoundedTimeout(host.stop().catch(() => undefined), 5_000);
+      try {
+        renderer.destroy();
+      } catch {
+        void 0;
+      }
+      await withBoundedTimeout(renderer.closed.catch(() => undefined), 1_000);
+    })();
+    return cleanupPromise;
   };
 
-  const shutdown = async (): Promise<void> => {
+  let shutdownStarted = false;
+  let exitCodeToUse = 0;
+  const registeredSignals: NodeJS.Signals[] = [];
+
+  const detachProcessListeners = (): void => {
+    for (const sig of registeredSignals) {
+      try {
+        process.off(sig, onSignal);
+      } catch {
+        void 0;
+      }
+    }
+    registeredSignals.length = 0;
+    process.off("uncaughtException", onFatalError);
+    process.off("unhandledRejection", onFatalError);
+  };
+
+  const shutdown = async (exitCode = 0): Promise<void> => {
+    if (exitCode !== 0) {
+      exitCodeToUse = exitCode;
+    }
+    if (shutdownStarted) {
+      await cleanup();
+      return;
+    }
+    shutdownStarted = true;
     await cleanup();
-    process.exit(0);
+    detachProcessListeners();
+    process.exit(exitCodeToUse);
   };
 
   const onSignal = (): void => {
-    void shutdown();
+    void shutdown(0);
   };
-  process.once("SIGTERM", onSignal);
 
-  controllerRef = createTuiApp({
-    renderer,
-    host,
-    ports,
-    tuiDataDir,
-    nativeWebSearch,
-    getNativeWebSearch: isNativeWebSearchEffective,
-    reducedMotion,
-    onBeforeStartHost: () => {
-      detachScheduler = schedulerBundle.attachHost(host);
-    },
-    onExit: shutdown,
-  });
+  const onFatalError = (error: unknown): void => {
+    const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
+    process.stderr.write(`[amadeus-tui] 异常退出: ${message}\n`);
+    void shutdown(1);
+  };
+
+  for (const sig of EXIT_SIGNALS) {
+    try {
+      process.on(sig, onSignal);
+      registeredSignals.push(sig);
+    } catch {
+      void 0;
+    }
+  }
+  process.on("uncaughtException", onFatalError);
+  process.on("unhandledRejection", onFatalError);
 
   try {
+    controllerRef = createTuiApp({
+      renderer,
+      host,
+      ports,
+      tuiDataDir,
+      terminalStdout: process.stdout,
+      reducedMotion,
+      onBeforeStartHost: () => {
+        detachScheduler = schedulerBundle.attachHost(host);
+      },
+      onExit: () => shutdown(0),
+    });
     await controllerRef.start();
   } catch (error) {
-    process.off("SIGTERM", onSignal);
     await cleanup();
+    detachProcessListeners();
     throw error;
   }
 }
 
-main().catch((error) => {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`[amadeus-tui] 启动失败: ${message}\n`);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`[amadeus-tui] 启动失败: ${message}\n`);
+    process.exit(1);
+  });
+}

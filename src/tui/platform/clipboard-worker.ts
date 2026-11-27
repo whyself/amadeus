@@ -2,19 +2,35 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import { encodeDibToPng } from "./dib-png.ts";
 
 const CF_DIB = 8;
+const CF_UNICODETEXT = 13;
 const CF_HDROP = 15;
+const GMEM_MOVEABLE = 0x0002;
 const MAX_CLIPBOARD_BYTES = 24 * 1024 * 1024;
+const MAX_CLIPBOARD_TEXT_CHARS = 2 * 1024 * 1024;
 const MAX_PNG_BYTES = 10 * 1024 * 1024;
 
 export interface ClipboardWorkerRequest {
   readonly id: number;
+  readonly action?: "read" | "write";
+  readonly text?: string;
 }
 
 export interface ClipboardWorkerResponse {
   readonly id: number;
   readonly imageBase64?: string;
   readonly filePaths?: readonly string[];
+  readonly written?: boolean;
   readonly error?: string;
+}
+
+export function encodeUtf16LeNullTerminated(text: string): Uint8Array {
+  const bytes = new Uint8Array((text.length + 1) * 2);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < text.length; i++) {
+    view.setUint16(i * 2, text.charCodeAt(i), true);
+  }
+  view.setUint16(text.length * 2, 0, true);
+  return bytes;
 }
 
 export function parseHdropBytes(bytes: Uint8Array): readonly string[] {
@@ -58,42 +74,46 @@ export function parseHdropBytes(bytes: Uint8Array): readonly string[] {
 
 function readClipboardSync(): Omit<ClipboardWorkerResponse, "id"> {
   if (process.platform !== "win32") return {};
+  let user32: ReturnType<typeof dlopen> | null = null;
+  let kernel32: ReturnType<typeof dlopen> | null = null;
   try {
-    const user32 = dlopen("user32.dll", {
+    const u32 = dlopen("user32.dll", {
       OpenClipboard: { args: [FFIType.ptr], returns: FFIType.i32 },
       CloseClipboard: { args: [], returns: FFIType.i32 },
       IsClipboardFormatAvailable: { args: [FFIType.u32], returns: FFIType.i32 },
       GetClipboardData: { args: [FFIType.u32], returns: FFIType.ptr },
     });
-    const kernel32 = dlopen("kernel32.dll", {
+    user32 = u32;
+    const k32 = dlopen("kernel32.dll", {
       GlobalLock: { args: [FFIType.ptr], returns: FFIType.ptr },
       GlobalUnlock: { args: [FFIType.ptr], returns: FFIType.i32 },
       GlobalSize: { args: [FFIType.ptr], returns: FFIType.u64 },
       RtlMoveMemory: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.void },
     });
+    kernel32 = k32;
 
-    const hasHdrop = Number(user32.symbols.IsClipboardFormatAvailable(CF_HDROP)) !== 0;
-    const hasDib = Number(user32.symbols.IsClipboardFormatAvailable(CF_DIB)) !== 0;
+    const hasHdrop = Number(u32.symbols.IsClipboardFormatAvailable(CF_HDROP)) !== 0;
+    const hasDib = Number(u32.symbols.IsClipboardFormatAvailable(CF_DIB)) !== 0;
     if (!hasHdrop && !hasDib) return {};
-    if (Number(user32.symbols.OpenClipboard(null)) === 0) return {};
+    if (Number(u32.symbols.OpenClipboard(null)) === 0) return {};
 
     try {
       if (hasHdrop) {
-        const handle = user32.symbols.GetClipboardData(CF_HDROP);
+        const handle = u32.symbols.GetClipboardData(CF_HDROP);
         if (handle !== null && typeof handle !== "bigint") {
-          const size = Number(kernel32.symbols.GlobalSize(handle));
+          const size = Number(k32.symbols.GlobalSize(handle));
           if (size >= 20 && size <= 1024 * 1024) {
-            const locked = kernel32.symbols.GlobalLock(handle);
+            const locked = k32.symbols.GlobalLock(handle);
             if (locked !== null && typeof locked !== "bigint") {
               try {
                 const raw = new Uint8Array(size);
-                kernel32.symbols.RtlMoveMemory(ptr(raw), locked, size);
+                k32.symbols.RtlMoveMemory(ptr(raw), locked, size);
                 const paths = parseHdropBytes(raw);
                 if (paths.length > 0) {
                   return { filePaths: paths };
                 }
               } finally {
-                kernel32.symbols.GlobalUnlock(handle);
+                k32.symbols.GlobalUnlock(handle);
               }
             }
           }
@@ -101,18 +121,18 @@ function readClipboardSync(): Omit<ClipboardWorkerResponse, "id"> {
       }
 
       if (hasDib) {
-        const handle = user32.symbols.GetClipboardData(CF_DIB);
+        const handle = u32.symbols.GetClipboardData(CF_DIB);
         if (handle !== null && typeof handle !== "bigint") {
-          const size = Number(kernel32.symbols.GlobalSize(handle));
+          const size = Number(k32.symbols.GlobalSize(handle));
           if (size > MAX_CLIPBOARD_BYTES) {
             return { error: "剪贴板图片体积超过上限，请保存为文件后附加" };
           }
           if (size >= 40) {
-            const locked = kernel32.symbols.GlobalLock(handle);
+            const locked = k32.symbols.GlobalLock(handle);
             if (locked !== null && typeof locked !== "bigint") {
               try {
                 const raw = new Uint8Array(size);
-                kernel32.symbols.RtlMoveMemory(ptr(raw), locked, size);
+                k32.symbols.RtlMoveMemory(ptr(raw), locked, size);
                 const png = encodeDibToPng(raw);
                 if (!png) return {};
                 if (png.length > MAX_PNG_BYTES) {
@@ -120,7 +140,7 @@ function readClipboardSync(): Omit<ClipboardWorkerResponse, "id"> {
                 }
                 return { imageBase64: Buffer.from(png).toString("base64") };
               } finally {
-                kernel32.symbols.GlobalUnlock(handle);
+                k32.symbols.GlobalUnlock(handle);
               }
             }
           }
@@ -128,12 +148,178 @@ function readClipboardSync(): Omit<ClipboardWorkerResponse, "id"> {
       }
       return {};
     } finally {
-      user32.symbols.CloseClipboard();
+      u32.symbols.CloseClipboard();
     }
   } catch (error) {
     return {
       error: error instanceof Error ? error.message : String(error),
     };
+  } finally {
+    try {
+      kernel32?.close();
+    } catch {
+      void 0;
+    }
+    try {
+      user32?.close();
+    } catch {
+      void 0;
+    }
+  }
+}
+
+function writeClipboardTextSync(text: string): Omit<ClipboardWorkerResponse, "id"> {
+  if (process.platform !== "win32") return { written: false };
+  if (text.length === 0) return { written: false };
+  if (text.length > MAX_CLIPBOARD_TEXT_CHARS) {
+    return { written: false, error: "剪贴板文本超出写入上限" };
+  }
+
+  let closeUser32: (() => void) | null = null;
+  let closeKernel32: (() => void) | null = null;
+  let closeClipboardFn: (() => void) | null = null;
+  let freeGlobalFn: (() => void) | null = null;
+  let destroyWindowFn: (() => void) | null = null;
+  let clipboardOpened = false;
+  let transferred = false;
+
+  try {
+    const u32 = dlopen("user32.dll", {
+      CreateWindowExW: {
+        args: [
+          FFIType.u32,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.u32,
+          FFIType.i32,
+          FFIType.i32,
+          FFIType.i32,
+          FFIType.i32,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.ptr,
+        ],
+        returns: FFIType.ptr,
+      },
+      DestroyWindow: { args: [FFIType.ptr], returns: FFIType.i32 },
+      OpenClipboard: { args: [FFIType.ptr], returns: FFIType.i32 },
+      EmptyClipboard: { args: [], returns: FFIType.i32 },
+      SetClipboardData: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.ptr },
+      CloseClipboard: { args: [], returns: FFIType.i32 },
+    });
+    closeUser32 = () => u32.close();
+    closeClipboardFn = () => {
+      u32.symbols.CloseClipboard();
+    };
+    const k32 = dlopen("kernel32.dll", {
+      GlobalAlloc: { args: [FFIType.u32, FFIType.u64], returns: FFIType.ptr },
+      GlobalLock: { args: [FFIType.ptr], returns: FFIType.ptr },
+      GlobalUnlock: { args: [FFIType.ptr], returns: FFIType.i32 },
+      GlobalFree: { args: [FFIType.ptr], returns: FFIType.ptr },
+      RtlMoveMemory: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.void },
+    });
+    closeKernel32 = () => k32.close();
+
+    const className = encodeUtf16LeNullTerminated("STATIC");
+    const windowName = encodeUtf16LeNullTerminated("");
+    const createdHwnd = u32.symbols.CreateWindowExW(
+      0,
+      ptr(className),
+      ptr(windowName),
+      0,
+      0,
+      0,
+      0,
+      0,
+      null,
+      null,
+      null,
+      null,
+    );
+    if (createdHwnd === null || typeof createdHwnd === "bigint") {
+      return { written: false };
+    }
+    const hwnd = createdHwnd;
+    destroyWindowFn = () => {
+      u32.symbols.DestroyWindow(hwnd);
+    };
+
+    const encoded = encodeUtf16LeNullTerminated(text);
+    const allocated = k32.symbols.GlobalAlloc(GMEM_MOVEABLE, encoded.byteLength);
+    if (allocated === null || typeof allocated === "bigint") {
+      return { written: false };
+    }
+    const hGlobal = allocated;
+    freeGlobalFn = () => {
+      k32.symbols.GlobalFree(hGlobal);
+    };
+
+    const locked = k32.symbols.GlobalLock(hGlobal);
+    if (locked === null || typeof locked === "bigint") {
+      return { written: false };
+    }
+    try {
+      k32.symbols.RtlMoveMemory(locked, ptr(encoded), encoded.byteLength);
+    } finally {
+      k32.symbols.GlobalUnlock(hGlobal);
+    }
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (Number(u32.symbols.OpenClipboard(hwnd)) !== 0) {
+        clipboardOpened = true;
+        break;
+      }
+      Bun.sleepSync(10);
+    }
+    if (!clipboardOpened) {
+      return { written: false };
+    }
+
+    if (Number(u32.symbols.EmptyClipboard()) === 0) {
+      return { written: false };
+    }
+    const setRes = u32.symbols.SetClipboardData(CF_UNICODETEXT, hGlobal);
+    if (setRes === null || typeof setRes === "bigint") {
+      return { written: false };
+    }
+    transferred = true;
+    return { written: true };
+  } catch (error) {
+    return {
+      written: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    if (clipboardOpened) {
+      try {
+        closeClipboardFn?.();
+      } catch {
+        void 0;
+      }
+    }
+    if (!transferred) {
+      try {
+        freeGlobalFn?.();
+      } catch {
+        void 0;
+      }
+    }
+    try {
+      destroyWindowFn?.();
+    } catch {
+      void 0;
+    }
+    try {
+      closeKernel32?.();
+    } catch {
+      void 0;
+    }
+    try {
+      closeUser32?.();
+    } catch {
+      void 0;
+    }
   }
 }
 
@@ -142,7 +328,11 @@ declare const self: Worker;
 if (typeof self !== "undefined" && typeof self.postMessage === "function") {
   self.onmessage = (event: MessageEvent<ClipboardWorkerRequest>) => {
     const id = event.data?.id ?? 0;
-    const result = readClipboardSync();
+    const action = event.data?.action ?? "read";
+    const result =
+      action === "write"
+        ? writeClipboardTextSync(event.data?.text ?? "")
+        : readClipboardSync();
     const response: ClipboardWorkerResponse = { id, ...result };
     self.postMessage(response);
   };

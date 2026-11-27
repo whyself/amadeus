@@ -163,19 +163,104 @@ function readClipboardViaWorker(timeoutMs = 2000): Promise<ClipboardReadResult> 
       worker.onerror = () => {
         finish({});
       };
-      worker.postMessage({ id: 1 });
+      worker.postMessage({ id: 1, action: "read" });
     } catch {
       finish({});
     }
   });
 }
 
-export function createWindowsTuiPlatform(): TuiPlatform {
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export const TERMINAL_THEME_OSC_RESET = "\x1b]110\x07\x1b]111\x07";
+
+export function buildTerminalThemeOscSequence(fgHex: string, bgHex: string): string | null {
+  if (!HEX_COLOR_RE.test(fgHex) || !HEX_COLOR_RE.test(bgHex)) {
+    return null;
+  }
+  return `\x1b]10;${fgHex}\x07\x1b]11;${bgHex}\x07`;
+}
+
+export function writeTerminalThemeOscColors(
+  stdout: Pick<NodeJS.WriteStream, "isTTY" | "write"> | undefined,
+  fgHex: string,
+  bgHex: string,
+): boolean {
+  if (!stdout || stdout.isTTY !== true) return false;
+  const seq = buildTerminalThemeOscSequence(fgHex, bgHex);
+  if (!seq) return false;
+  try {
+    stdout.write(seq);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resetTerminalThemeOscColors(
+  stdout: Pick<NodeJS.WriteStream, "isTTY" | "write"> | undefined,
+): boolean {
+  if (!stdout || stdout.isTTY !== true) return false;
+  try {
+    stdout.write(TERMINAL_THEME_OSC_RESET);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeClipboardTextViaWorker(text: string, timeoutMs = 2000): Promise<boolean> {
+  if (process.platform !== "win32" || text.length === 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    const workerUrl = new URL("./clipboard-worker.ts", import.meta.url);
+    let worker: Worker | null = null;
+    let settled = false;
+
+    const finish = (written: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker?.terminate();
+      worker = null;
+      resolve(written);
+    };
+
+    const timer = setTimeout(() => {
+      finish(false);
+    }, timeoutMs);
+
+    try {
+      worker = new Worker(workerUrl.href);
+      worker.onmessage = (event: MessageEvent<ClipboardWorkerResponse>) => {
+        finish(event.data?.written === true);
+      };
+      worker.onerror = () => {
+        finish(false);
+      };
+      worker.postMessage({ id: 1, action: "write", text });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+export function createWindowsTuiPlatform(
+  stdout?: Pick<NodeJS.WriteStream, "isTTY" | "write">,
+): TuiPlatform {
   return {
     openUrl: openSafeExternalUrl,
     listWindowsRecentFiles: (query, limit) => listWindowsRecentTargets(query, limit),
     listPathCompletions: listPathCompletionsSafe,
     extractDroppedPaths: extractDroppedFilePaths,
     readClipboard: () => readClipboardViaWorker(),
+    writeClipboardText: (text) => writeClipboardTextViaWorker(text),
+    syncTerminalThemeColors: (fgHex, bgHex) => {
+      writeTerminalThemeOscColors(stdout, fgHex, bgHex);
+    },
+    resetTerminalThemeColors: () => {
+      resetTerminalThemeOscColors(stdout);
+    },
   };
 }

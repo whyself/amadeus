@@ -19,11 +19,15 @@ export interface ArbiterContext {
   readonly cursorAtFirstLine: boolean;
   readonly cursorAtLastLine: boolean;
   readonly nowMs: number;
+  readonly hasSelection?: boolean;
+  readonly hasFoldedPasteBeforeCursor?: boolean;
 }
 
 export type TuiKeyIntent =
   | { readonly kind: "pass_to_editor" }
   | { readonly kind: "noop" }
+  | { readonly kind: "copy_selection" }
+  | { readonly kind: "clear_selection" }
   | { readonly kind: "clear_composer" }
   | { readonly kind: "abort_turn" }
   | { readonly kind: "arm_exit"; readonly untilMs: number }
@@ -35,6 +39,7 @@ export type TuiKeyIntent =
   | { readonly kind: "history_prev" }
   | { readonly kind: "history_next" }
   | { readonly kind: "remove_last_attachment" }
+  | { readonly kind: "remove_folded_paste" }
   | { readonly kind: "read_clipboard_image" }
   | { readonly kind: "scroll_page"; readonly direction: "up" | "down" }
   | { readonly kind: "scroll_edge"; readonly edge: "top" | "bottom" }
@@ -86,8 +91,12 @@ export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): Tu
       ? isHerdrSessionWorking(state.herdrSession)
       : isHostBusy(state);
   const composerEmpty = ctx.composerText.length === 0;
+  const hasSelection = ctx.hasSelection === true;
 
   if (key.ctrl && name === "c") {
+    if (hasSelection) {
+      return { kind: "copy_selection" };
+    }
     if (
       state.focusLayer === "herdr_blocked_reply" &&
       (state.herdrSession?.blockedReplyDraft.length ?? 0) > 0
@@ -104,6 +113,10 @@ export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): Tu
       return { kind: "exit" };
     }
     return { kind: "arm_exit", untilMs: ctx.nowMs + TUI_LAYOUT.exitConfirmWindowMs };
+  }
+
+  if (hasSelection && name === "escape") {
+    return { kind: "clear_selection" };
   }
 
   if (key.ctrl && name === "d" && !busy && composerEmpty && state.overlay === null) {
@@ -200,6 +213,10 @@ export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): Tu
 
   if ((name === "return" || name === "enter") && !key.shift && !key.ctrl && !key.meta) {
     return { kind: "submit_or_queue" };
+  }
+
+  if (name === "backspace" && !key.ctrl && !key.meta && !key.shift && ctx.hasFoldedPasteBeforeCursor) {
+    return { kind: "remove_folded_paste" };
   }
 
   if (name === "backspace" && ctx.cursorAtStart && state.attachments.length > 0) {

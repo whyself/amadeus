@@ -201,6 +201,7 @@ export interface CliPluginsConfig {
 
 interface CliArgs {
   readonly sessionName: string;
+  readonly dataDir?: string;
   readonly permissionMode?: PermissionMode;
   readonly mcpConfigPath?: string;
   readonly pluginsConfigPath?: string;
@@ -282,6 +283,7 @@ function resolveDefaultMcpTokenPath(): string {
 
 function parseCliArgs(argv: readonly string[]): CliArgs {
   let sessionName = "";
+  let dataDir: string | undefined;
   let permissionMode: PermissionMode | undefined;
   let mcpConfigPath: string | undefined;
   let pluginsConfigPath: string | undefined;
@@ -292,6 +294,10 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     const token = argv[i];
     if (token === "--session" && argv[i + 1]) {
       sessionName = argv[++i] ?? "";
+    } else if (token === "--data-dir" && argv[i + 1]) {
+      dataDir = argv[++i];
+    } else if (token?.startsWith("--data-dir=")) {
+      dataDir = token.slice("--data-dir=".length);
     } else if (token === "--mode" && argv[i + 1]) {
       const raw = argv[++i];
       if (raw === "default" || raw === "full_access") {
@@ -313,12 +319,25 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   const sanitized = sessionName.replace(/[^a-zA-Z0-9_-]/g, "_");
   return {
     sessionName: sanitized.length > 0 ? sanitized : "main",
+    ...(dataDir ? { dataDir } : {}),
     ...(permissionMode ? { permissionMode } : {}),
     ...(mcpConfigPath ? { mcpConfigPath } : {}),
     ...(pluginsConfigPath ? { pluginsConfigPath } : {}),
     enablePlugins,
     disablePlugins,
   };
+}
+
+export function resolveCliDataDir(
+  cliDataDir: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+): { readonly dataDir: string; readonly isCustomDataDir: boolean } {
+  const raw = cliDataDir?.trim() || env["AMADEUS_DATA_DIR"]?.trim();
+  if (raw) {
+    return { dataDir: path.resolve(raw), isCustomDataDir: true };
+  }
+  return { dataDir: path.join(homeDir, ".amadeus"), isCustomDataDir: false };
 }
 
 function parsePositiveIntEnv(key: string, fallback: number): number {
@@ -543,7 +562,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
   const permissionMode =
     cli.permissionMode ?? parsePermissionMode(process.env["AMADEUS_PERMISSION_MODE"]);
   const workspaceDir = process.cwd();
-  const dataDir = path.join(workspaceDir, ".agent-data");
+  const { dataDir, isCustomDataDir } = resolveCliDataDir(cli.dataDir, process.env);
   const pluginsConfigPath = path.resolve(
     cli.pluginsConfigPath ??
       process.env["AMADEUS_PLUGINS_CONFIG"]?.trim() ??
@@ -554,7 +573,10 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     process.env["AMADEUS_MCP_CONFIG"]?.trim() ??
     path.join(dataDir, "mcp.json");
   const mcpTokenPath =
-    process.env["AMADEUS_MCP_TOKEN_STORE"]?.trim() || resolveDefaultMcpTokenPath();
+    process.env["AMADEUS_MCP_TOKEN_STORE"]?.trim() ||
+    (isCustomDataDir
+      ? path.join(dataDir, "secrets", "mcp-auth.json")
+      : resolveDefaultMcpTokenPath());
 
   const requestedNativeWebSearch = parseBooleanEnv("AMADEUS_NATIVE_WEB_SEARCH", false);
   const sendReasoningContent = parseBooleanEnv("AMADEUS_SEND_REASONING", false);
@@ -594,7 +616,9 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
   });
 
   const mindEnabled = parseBooleanEnv("AMADEUS_MIND_ENABLED", true);
-  const mindDataDir = resolveDefaultMindDataDir(process.env);
+  const mindDataDir =
+    process.env["AMADEUS_MIND_DIR"]?.trim() ||
+    (isCustomDataDir ? path.join(dataDir, "mind") : resolveDefaultMindDataDir(process.env));
   const mindInjectSoul = parseBooleanEnv("AMADEUS_MIND_INJECT_SOUL", true);
   const mindInjectMemory = parseBooleanEnv("AMADEUS_MIND_INJECT_MEMORY", true);
   const mindAutoDaydream = parseBooleanEnv("AMADEUS_MIND_AUTO_DAYDREAM", true);
@@ -604,7 +628,9 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
   const browserExecutable = process.env["AMADEUS_BROWSER_EXECUTABLE"]?.trim();
   const browserProfileDir =
     process.env["AMADEUS_BROWSER_PROFILE_DIR"]?.trim() ||
-    path.join(os.homedir(), ".amadeus", "browser-profile");
+    (isCustomDataDir
+      ? path.join(dataDir, "browser-profile")
+      : path.join(os.homedir(), ".amadeus", "browser-profile"));
   const browserDownloadDir =
     process.env["AMADEUS_BROWSER_DOWNLOAD_DIR"]?.trim() || resolveDefaultDownloadDir();
   const browserHeadless = parseBooleanEnv("AMADEUS_BROWSER_HEADLESS", true);
@@ -1697,12 +1723,18 @@ export function buildSharedPathPolicy(
   readonly pathPolicy: PathPolicyConfig;
   readonly protectedMindDataDir: string;
 } {
+  const tokenDir = path.dirname(env.mcpTokenPath);
+  const isDedicatedSecretsDir = path.basename(tokenDir).toLowerCase() === "secrets";
   const extraDenyPaths = new Set<string>([
     env.pluginsConfigPath,
     env.mcpConfigPath,
     env.mcpTokenPath,
-    path.dirname(env.mcpTokenPath),
+    ...(isDedicatedSecretsDir ? [tokenDir] : []),
     path.join(env.dataDir, "mcp-auth.json"),
+    path.join(env.dataDir, "sessions"),
+    path.join(env.dataDir, "tui"),
+    path.join(env.dataDir, "mcp.json"),
+    path.join(env.dataDir, "plugins.yaml"),
   ]);
   const mindEntry = pluginsConfig.plugins.find((entry) => entry.id === "mind");
   const protectedMindDataDir = path.resolve(
@@ -1728,6 +1760,7 @@ export function buildSharedPathPolicy(
     pathPolicy: {
       protectedWritePaths: [...protectedWritePaths],
       extraDenyPaths: [...extraDenyPaths],
+      extraDenyFilePrefixes: [env.mcpTokenPath],
     },
   };
 }

@@ -241,6 +241,7 @@ function makePlatform(): TuiPlatform {
     listPathCompletions: async () => [],
     extractDroppedPaths: async () => [],
     readClipboard: async () => ({}),
+    writeClipboardText: async () => true,
   };
 }
 

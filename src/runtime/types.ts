@@ -85,6 +85,7 @@ export interface PathPolicyConfig {
   readonly allowedRoots?: readonly string[];
   readonly protectedWritePaths?: readonly string[];
   readonly extraDenyPaths?: readonly string[];
+  readonly extraDenyFilePrefixes?: readonly string[];
 }
 
 export interface ApprovalRequest {

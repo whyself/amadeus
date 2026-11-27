@@ -8,6 +8,7 @@ import {
   extractAtAttachments,
   loadCliPluginsConfig,
   parseCliPluginsYaml,
+  resolveCliDataDir,
   resolvePluginConfigPath,
   saveCliPluginsConfig,
   setCliPluginEnabledInConfig,
@@ -353,5 +354,68 @@ describe("CLI Tab 补全与 @ 文件引入", () => {
       evaluatePathAccess(path.join(amadeusHome, "downloads", "report.pdf"), "write", pathPolicy)
         .decision,
     ).toBe("allow");
+    expect(
+      evaluatePathAccess(path.join(dataDir, "sessions", "main", "seg-0001.jsonl"), "read", pathPolicy)
+        .decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(path.join(dataDir, "tui", "history.json"), "read", pathPolicy).decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(path.join(dataDir, "mcp.json"), "read", pathPolicy).decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(path.join(dataDir, "plugins.yaml"), "read", pathPolicy).decision,
+    ).toBe("deny");
+
+    const customOauthPath = path.join(amadeusHome, "downloads", "custom-oauth.json");
+    const customTokenPolicy = buildSharedPathPolicy(
+      {
+        pluginsConfigPath: path.join(dataDir, "plugins.yaml"),
+        mcpConfigPath: path.join(dataDir, "mcp.json"),
+        mcpTokenPath: customOauthPath,
+        dataDir,
+        mindDefaults: {
+          enabled: true,
+          config: {
+            dataDir: amadeusHome,
+            injectSoul: true,
+            injectMemory: true,
+            autoDaydream: true,
+            indexExternalSessions: false,
+          },
+        },
+      },
+      pluginsConfig,
+    ).pathPolicy;
+    expect(evaluatePathAccess(customOauthPath, "read", customTokenPolicy).decision).toBe("deny");
+    expect(evaluatePathAccess(`${customOauthPath}.lock`, "read", customTokenPolicy).decision).toBe(
+      "deny",
+    );
+    expect(
+      evaluatePathAccess(`${customOauthPath}.999.deadbeef.tmp`, "read", customTokenPolicy).decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(path.join(amadeusHome, "downloads", "report.pdf"), "write", customTokenPolicy)
+        .decision,
+    ).toBe("allow");
+  });
+
+  test("resolveCliDataDir 未显式指定时默认收口到 ~/.amadeus，显式传参或环境变量走指定目录", () => {
+    const fakeHome = path.resolve("C:\\Users\\demo");
+    expect(resolveCliDataDir(undefined, {}, fakeHome)).toEqual({
+      dataDir: path.join(fakeHome, ".amadeus"),
+      isCustomDataDir: false,
+    });
+    const envDir = path.resolve("C:\\tmp\\env-data");
+    expect(resolveCliDataDir(undefined, { AMADEUS_DATA_DIR: envDir }, fakeHome)).toEqual({
+      dataDir: envDir,
+      isCustomDataDir: true,
+    });
+    const cliDir = path.resolve("C:\\tmp\\cli-data");
+    expect(resolveCliDataDir(cliDir, { AMADEUS_DATA_DIR: envDir }, fakeHome)).toEqual({
+      dataDir: cliDir,
+      isCustomDataDir: true,
+    });
   });
 });

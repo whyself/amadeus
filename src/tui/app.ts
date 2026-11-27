@@ -279,8 +279,7 @@ export interface CreateTuiAppOptions {
   readonly host: SessionHost;
   readonly ports: TuiPortRegistry;
   readonly tuiDataDir: string;
-  readonly nativeWebSearch?: boolean;
-  readonly getNativeWebSearch?: () => boolean;
+  readonly terminalStdout?: Pick<NodeJS.WriteStream, "isTTY" | "write">;
   readonly reducedMotion?: boolean;
   readonly initialThemeId?: TuiThemeId;
   readonly platform?: TuiPlatform;
@@ -312,12 +311,11 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiController {
     renderer: options.renderer,
     host: options.host,
     ports: options.ports,
-    platform: options.platform ?? createWindowsTuiPlatform(),
+    platform: options.platform ?? createWindowsTuiPlatform(options.terminalStdout),
     clock: options.clock ?? createSystemTuiClock(),
+    useNativeAnimationTick: options.clock === undefined,
     preferencesStore: options.preferencesStore ?? createFilePreferencesStore(options.tuiDataDir),
     historyStore: options.historyStore ?? createFileHistoryStore(options.tuiDataDir),
-    ...(options.nativeWebSearch !== undefined ? { nativeWebSearch: options.nativeWebSearch } : {}),
-    ...(options.getNativeWebSearch ? { getNativeWebSearch: options.getNativeWebSearch } : {}),
     ...(options.reducedMotion !== undefined ? { reducedMotion: options.reducedMotion } : {}),
     ...(options.initialThemeId ? { initialThemeId: options.initialThemeId } : {}),
     ...(options.onBeforeStartHost ? { onBeforeStartHost: options.onBeforeStartHost } : {}),

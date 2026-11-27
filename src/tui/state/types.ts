@@ -159,7 +159,6 @@ export interface TuiState {
   readonly themeId: TuiThemeId;
   readonly reducedMotion: boolean;
   readonly modelId: string;
-  readonly nativeWebSearch: boolean;
   readonly hostStatus: HostLifecycleStatus;
   readonly hostQueuedTurns: number;
   readonly permissionMode: PermissionMode;
@@ -191,7 +190,6 @@ export interface TuiState {
   readonly plugins: readonly PluginMeta[];
   readonly mcpAuthPrompt: McpAuthPromptView | null;
   readonly mcpAlertCount: number;
-  readonly browserAuthUrl: string | null;
   readonly herdrBlockedCount: number;
   readonly schedulerBrokenCount: number;
   readonly scrollPinnedBottom: boolean;
@@ -207,7 +205,6 @@ export interface TuiState {
 export interface TuiFooterViewModel {
   readonly brandTone: BrandRunTone;
   readonly modelLabel: string;
-  readonly showWebSearch: boolean;
   readonly statusSuffix: string | null;
   readonly herdrSessionLabel: string | null;
   readonly alertItems: readonly { readonly text: string; readonly tone: "warning" | "danger" }[];
@@ -247,10 +244,10 @@ export type TuiLocalAction =
   | { readonly type: "patch_overlay"; readonly patch: Partial<TuiOverlayState> }
   | { readonly type: "close_overlay" }
   | { readonly type: "set_mcp_auth_prompt"; readonly prompt: McpAuthPromptView | null }
-  | { readonly type: "set_alerts"; readonly mcpAlertCount?: number; readonly browserAuthUrl?: string | null; readonly herdrBlockedCount?: number; readonly schedulerBrokenCount?: number }
+  | { readonly type: "set_alerts"; readonly mcpAlertCount?: number; readonly herdrBlockedCount?: number; readonly schedulerBrokenCount?: number }
   | { readonly type: "set_scroll_pinned"; readonly pinned: boolean }
   | { readonly type: "arm_exit"; readonly untilMs: number | null }
   | { readonly type: "set_link_confirm"; readonly confirm: TuiPendingLinkConfirm | null }
   | { readonly type: "set_transient_note"; readonly text: string | null; readonly untilMs: number | null }
-  | { readonly type: "set_native_web_search"; readonly enabled: boolean }
-  | { readonly type: "herdr_session"; readonly action: HerdrSessionAction; readonly composerEmpty?: boolean };
+  | { readonly type: "herdr_session"; readonly action: HerdrSessionAction; readonly composerEmpty?: boolean }
+  | { readonly type: "toggle_message_expand"; readonly id: string };

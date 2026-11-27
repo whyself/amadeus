@@ -94,6 +94,28 @@ function overlapsPath(candidates: readonly string[], rootRaw: string): boolean {
   return false;
 }
 
+function matchesProtectedFilePrefix(
+  candidates: readonly string[],
+  prefixRaw: string,
+  operation: "read" | "write",
+): boolean {
+  const prefixCandidates = getCandidatePaths(prefixRaw);
+  for (const candidate of candidates) {
+    for (const prefixNormalized of prefixCandidates) {
+      if (candidate === prefixNormalized || candidate.startsWith(`${prefixNormalized}.`)) {
+        return true;
+      }
+      if (operation === "write") {
+        const rel = path.relative(candidate, prefixNormalized);
+        if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function isBrowserCredentialPath(normalizedPath: string): boolean {
   const forward = normalizedPath.replaceAll("\\", "/").toLowerCase();
   return (
@@ -183,6 +205,17 @@ export function evaluatePathAccess(
         return {
           decision: "deny",
           reason: `Access to denied path "${denied}" is forbidden.`,
+        };
+      }
+    }
+  }
+
+  if (config.extraDenyFilePrefixes) {
+    for (const prefix of config.extraDenyFilePrefixes) {
+      if (matchesProtectedFilePrefix(candidates, prefix, operation)) {
+        return {
+          decision: "deny",
+          reason: `Access to denied file family "${prefix}" is forbidden.`,
         };
       }
     }

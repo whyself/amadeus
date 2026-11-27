@@ -46,7 +46,6 @@ export function createOverlayState(kind: TuiOverlayKind, state: TuiState): TuiOv
 
 export function createInitialTuiState(params: {
   readonly hostState: HostState;
-  readonly nativeWebSearch?: boolean;
   readonly themeId?: TuiThemeId;
   readonly reducedMotion?: boolean;
 }): TuiState {
@@ -54,7 +53,6 @@ export function createInitialTuiState(params: {
     themeId: params.themeId ?? DEFAULT_TUI_THEME_ID,
     reducedMotion: params.reducedMotion === true,
     modelId: params.hostState.modelId,
-    nativeWebSearch: params.nativeWebSearch === true,
     hostStatus: params.hostState.status,
     hostQueuedTurns: params.hostState.queuedTurns,
     permissionMode: params.hostState.permissionMode,
@@ -86,7 +84,6 @@ export function createInitialTuiState(params: {
     plugins: params.hostState.plugins,
     mcpAuthPrompt: null,
     mcpAlertCount: 0,
-    browserAuthUrl: null,
     herdrBlockedCount: 0,
     schedulerBrokenCount: 0,
     scrollPinnedBottom: true,
@@ -215,6 +212,16 @@ function finalizeStreamingMessages(
     return item;
   });
   return changed ? next : messages;
+}
+
+function extractFirstLineSummary(raw: string, maxChars = 120): string {
+  const clean = sanitizeUntrustedText(raw);
+  const firstNonEmpty =
+    clean
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? clean;
+  return sanitizeSingleLine(firstNonEmpty, maxChars);
 }
 
 function markUnreadIfScrolled(state: TuiState): boolean {
@@ -394,7 +401,7 @@ export function reduceHostEvent(
           {
             id: makeId("err"),
             kind: "error",
-            summary: sanitizeSingleLine(event.error, 120),
+            summary: extractFirstLineSummary(event.error, 120),
             detail: sanitizeUntrustedText(event.error),
             expanded: false,
           },
@@ -637,10 +644,6 @@ export function reduceHostEvent(
       return {
         ...base,
         messages: [...base.messages, item],
-        browserAuthUrl:
-          note.source === "browser" && note.level === "action_required"
-            ? (url ?? base.browserAuthUrl ?? "active")
-            : base.browserAuthUrl,
         hasUnreadBelow: markUnreadIfScrolled(base),
         splashDismissed: true,
         splashDismissedAtMs: base.splashDismissedAtMs ?? nowMs,
@@ -651,7 +654,7 @@ export function reduceHostEvent(
       const item: TuiMessageItem = {
         id: makeId("err"),
         kind: "error",
-        summary: sanitizeSingleLine(event.message, 120),
+        summary: extractFirstLineSummary(event.message, 120),
         detail: sanitizeUntrustedText(event.message),
         expanded: false,
       };
@@ -982,7 +985,6 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
       return {
         ...state,
         ...(action.mcpAlertCount !== undefined ? { mcpAlertCount: action.mcpAlertCount } : {}),
-        ...(action.browserAuthUrl !== undefined ? { browserAuthUrl: action.browserAuthUrl } : {}),
         ...(action.herdrBlockedCount !== undefined
           ? { herdrBlockedCount: action.herdrBlockedCount }
           : {}),
@@ -1010,11 +1012,6 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
         transientFooterNote: action.text,
         transientFooterUntilMs: action.untilMs,
       };
-
-    case "set_native_web_search":
-      return state.nativeWebSearch === action.enabled
-        ? state
-        : { ...state, nativeWebSearch: action.enabled };
 
     case "herdr_session": {
       const reduced = reduceHerdrSessionSlice(
@@ -1102,6 +1099,19 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
         focusLayer: nextFocus,
       };
     }
+
+    case "toggle_message_expand": {
+      let changed = false;
+      const nextMessages = state.messages.map((item) => {
+        if (item.id !== action.id) return item;
+        if (item.kind === "trigger" || item.kind === "notice" || item.kind === "error") {
+          changed = true;
+          return { ...item, expanded: !item.expanded };
+        }
+        return item;
+      });
+      return changed ? { ...state, messages: nextMessages } : state;
+    }
   }
 }
 
@@ -1130,9 +1140,6 @@ export function selectFooterViewModel(state: TuiState, nowMs: number): TuiFooter
   }
   if (state.mcpAlertCount > 0 || state.mcpAuthPrompt !== null) {
     alertItems.push({ text: "MCP 待授权", tone: "warning" });
-  }
-  if (state.browserAuthUrl !== null) {
-    alertItems.push({ text: "浏览器待接管", tone: "warning" });
   }
   if (state.herdrBlockedCount > 0) {
     alertItems.push({ text: `Herdr ${state.herdrBlockedCount} 卡住`, tone: "warning" });
@@ -1167,11 +1174,10 @@ export function selectFooterViewModel(state: TuiState, nowMs: number): TuiFooter
   return {
     brandTone: herdrMeta ? herdrMeta.brandTone : selectBrandRunTone(state),
     modelLabel: state.modelId,
-    showWebSearch: state.nativeWebSearch,
     statusSuffix,
     herdrSessionLabel,
     alertItems,
-    permissionLabel: state.permissionMode === "full_access" ? "全自动" : "确认模式",
+    permissionLabel: state.permissionMode === "full_access" ? "full access" : "ask",
     permissionTone: state.permissionMode === "full_access" ? "warning" : "muted",
     transientText,
   };

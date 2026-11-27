@@ -21,6 +21,8 @@ export interface TuiThemeTokens {
   readonly danger: string;
   readonly hairline: string;
   readonly hairlineSoft: string;
+  readonly selectionBg: string;
+  readonly selectionFg: string;
   readonly syntaxKeyword: string;
   readonly syntaxString: string;
   readonly syntaxNumber: string;
@@ -51,6 +53,8 @@ export const TUI_THEMES: Readonly<Record<TuiThemeId, TuiThemeTokens>> = {
     danger: "#C93B3B",
     hairline: "#D5D2C8",
     hairlineSoft: "#E2DFD6",
+    selectionBg: "#C9DBFF",
+    selectionFg: "#11161F",
     syntaxKeyword: "#3B59B5",
     syntaxString: "#2F7A57",
     syntaxNumber: "#9E661F",
@@ -75,6 +79,8 @@ export const TUI_THEMES: Readonly<Record<TuiThemeId, TuiThemeTokens>> = {
     danger: "#F06A6A",
     hairline: "#232B3B",
     hairlineSoft: "#1C2433",
+    selectionBg: "#2E4C8C",
+    selectionFg: "#F4F7FF",
     syntaxKeyword: "#7D9CE6",
     syntaxString: "#63B08E",
     syntaxNumber: "#CFA463",
@@ -99,6 +105,8 @@ export const TUI_THEMES: Readonly<Record<TuiThemeId, TuiThemeTokens>> = {
     danger: "#E06464",
     hairline: "#34322D",
     hairlineSoft: "#2B2925",
+    selectionBg: "#334A78",
+    selectionFg: "#F6F3EC",
     syntaxKeyword: "#87A0DB",
     syntaxString: "#6DB08D",
     syntaxNumber: "#CC9C59",

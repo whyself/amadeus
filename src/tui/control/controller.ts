@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { CliRenderer, KeyEvent, PasteEvent } from "@opentui/core";
+import type { CliRenderer, KeyEvent, PasteEvent, Selection } from "@opentui/core";
 import type {
   CommandMeta,
   HostEvent,
@@ -29,14 +29,18 @@ import {
 } from "../state/reducer.ts";
 import {
   buildApprovalMemoryKey,
+  expandFoldedPastesLiteral,
   extractApprovalMemoryDirectory,
   extractTriggerAtQuery,
+  findFoldedPasteAtBackspace,
   hasLinkHostMismatch,
   isImageExtension,
+  looksLikeDroppedFilePathList,
   shouldFoldPaste,
   validateOpenableUrl,
 } from "../state/sanitize.ts";
 import type {
+  TuiFoldedPaste,
   TuiOverlayKind,
   TuiPendingAttachment,
   TuiQueuedMessage,
@@ -55,31 +59,51 @@ export interface TuiControllerConfig {
   readonly clock: TuiClock;
   readonly preferencesStore: TuiPreferencesStore;
   readonly historyStore: TuiHistoryStore;
-  readonly nativeWebSearch?: boolean;
-  readonly getNativeWebSearch?: () => boolean;
   readonly reducedMotion?: boolean;
   readonly initialThemeId?: TuiThemeId;
   readonly approverId?: string;
+  readonly useNativeAnimationTick?: boolean;
   readonly onBeforeStartHost?: () => Promise<void> | void;
   readonly onExit?: () => Promise<void> | void;
 }
 
-const TUI_SLASH_COMMANDS: readonly {
+interface TuiSlashCommandSpec {
   readonly name: string;
   readonly description: string;
+  readonly usage?: string;
   readonly overlay?: TuiOverlayKind;
-}[] = [
-  { name: "help", description: "查看全部指令与快捷键速查" },
-  { name: "mode", description: "切换权限模式 (default | full_access)" },
-  { name: "compact", description: "手动压缩当前上下文" },
-  { name: "theme", description: "切换界面主题 (paper | cobalt | obsidian)" },
-  { name: "plugins", description: "打开插件管理面板", overlay: "plugins" },
-  { name: "mind", description: "打开长期记忆面板", overlay: "mind" },
-  { name: "mcp", description: "打开外部工具连接器面板", overlay: "mcp" },
-  { name: "herdr", description: "打开外部编程助手选择器", overlay: "herdr" },
-  { name: "back", description: "从外部助手全屏会话返回 Amadeus 主会话" },
-  { name: "schedule", description: "打开定时任务面板", overlay: "scheduler" },
-  { name: "exit", description: "退出 Amadeus TUI" },
+  readonly group: "core" | "panel";
+}
+
+interface SlashArgOption {
+  readonly value: string;
+  readonly detail: string;
+  readonly hasMoreArgs?: boolean;
+}
+
+const TUI_SLASH_COMMANDS: readonly TuiSlashCommandSpec[] = [
+  { name: "help", description: "查看全部指令、子命令用法与快捷键速查", group: "core" },
+  { name: "copy", description: "一键复制最近一条助手回复文本", group: "core" },
+  {
+    name: "theme",
+    usage: "[paper|cobalt|obsidian]",
+    description: "切换界面主题（无参轮换）",
+    group: "core",
+  },
+  {
+    name: "mode",
+    usage: "[default|full_access]",
+    description: "切换权限模式（无参轮换）",
+    group: "core",
+  },
+  { name: "compact", description: "手动压缩当前上下文", group: "core" },
+  { name: "back", description: "从外部助手全屏会话返回 Amadeus 主会话", group: "core" },
+  { name: "plugins", description: "打开插件管理面板", overlay: "plugins", group: "panel" },
+  { name: "mind", description: "打开长期记忆面板", overlay: "mind", group: "panel" },
+  { name: "mcp", description: "打开外部工具连接器面板", overlay: "mcp", group: "panel" },
+  { name: "herdr", description: "打开外部编程助手选择器", overlay: "herdr", group: "panel" },
+  { name: "schedule", description: "打开定时任务面板", overlay: "scheduler", group: "panel" },
+  { name: "exit", description: "退出 Amadeus TUI", group: "core" },
 ];
 
 const HERDR_SESSION_SLASH_COMMANDS: readonly {
@@ -93,6 +117,126 @@ const HERDR_SESSION_SLASH_COMMANDS: readonly {
   { name: "exit", description: "退出 Amadeus TUI" },
 ];
 
+const STATIC_SLASH_SUBCOMMANDS = new Map<string, readonly SlashArgOption[]>([
+  [
+    "theme",
+    [
+      { value: "paper", detail: "浅墨晨纸（浅色默认）" },
+      { value: "cobalt", detail: "钴蓝夜幕（深色）" },
+      { value: "obsidian", detail: "暖墨炭纸（深色）" },
+    ],
+  ],
+  [
+    "mode",
+    [
+      { value: "default", detail: "确认模式 (ask)" },
+      { value: "full_access", detail: "全自动模式 (full access)" },
+    ],
+  ],
+  [
+    "mind",
+    [
+      { value: "status", detail: "查看人格与长期记忆概况" },
+      { value: "sync", detail: "立即整理记忆并同步外部历史" },
+      { value: "toggle", detail: "切换记忆开关 (soul|memory|daydream|external)", hasMoreArgs: true },
+    ],
+  ],
+  [
+    "browser",
+    [
+      { value: "status", detail: "查看本地浏览器状态" },
+      { value: "open", detail: "打开可见浏览器窗口（可选附网址）", hasMoreArgs: true },
+      { value: "headed", detail: "切换到有头可见模式（可选附网址）", hasMoreArgs: true },
+      { value: "headless", detail: "切换到无头后台模式" },
+      { value: "tabs", detail: "列出已打开标签页" },
+      { value: "close", detail: "关闭本地浏览器" },
+    ],
+  ],
+  [
+    "mcp",
+    [
+      { value: "status", detail: "查看 MCP 服务连接状态" },
+      { value: "login", detail: "发起指定服务登录授权", hasMoreArgs: true },
+      { value: "logout", detail: "登出指定服务", hasMoreArgs: true },
+      { value: "reconnect", detail: "重连指定服务", hasMoreArgs: true },
+      { value: "enable", detail: "启用指定服务", hasMoreArgs: true },
+      { value: "disable", detail: "停用指定服务", hasMoreArgs: true },
+      { value: "tools", detail: "查看指定服务工具目录", hasMoreArgs: true },
+    ],
+  ],
+  [
+    "herdr",
+    [
+      { value: "status", detail: "查看 Herdr 调度核心状态" },
+      { value: "list", detail: "列出外部编程助手终端" },
+      { value: "focus", detail: "切换桌面焦点到指定助手", hasMoreArgs: true },
+      { value: "close", detail: "关闭指定外部助手", hasMoreArgs: true },
+      { value: "reconnect", detail: "重新连接调度核心" },
+    ],
+  ],
+  [
+    "schedule",
+    [
+      { value: "list", detail: "列出全部定时规则与触发器" },
+      { value: "events", detail: "列出可订阅插件事件主题" },
+      { value: "inspect", detail: "查看单条规则详情", hasMoreArgs: true },
+      { value: "pause", detail: "暂停指定规则", hasMoreArgs: true },
+      { value: "resume", detail: "恢复指定规则", hasMoreArgs: true },
+      { value: "delete", detail: "删除指定规则", hasMoreArgs: true },
+      { value: "run", detail: "立即手动执行指定规则", hasMoreArgs: true },
+      { value: "reload", detail: "从磁盘重新加载规则" },
+    ],
+  ],
+  [
+    "plugins",
+    [
+      { value: "list", detail: "列出全部插件状态" },
+      { value: "enable", detail: "热启用指定插件", hasMoreArgs: true },
+      { value: "disable", detail: "热停用指定插件", hasMoreArgs: true },
+    ],
+  ],
+  ["dsweb", [{ value: "status", detail: "查看 DeepSeek Web Tools 状态" }]],
+]);
+
+const TUI_CORE_COMMAND_NAMES = new Set(
+  TUI_SLASH_COMMANDS.filter((c) => c.group === "core").map((c) => c.name),
+);
+
+const MIND_TOGGLE_OPTIONS: readonly SlashArgOption[] = [
+  { value: "soul", detail: "切换人格设定注入" },
+  { value: "memory", detail: "切换长期记忆注入" },
+  { value: "daydream", detail: "切换后台自动整理" },
+  { value: "external", detail: "切换外部历史同步" },
+];
+
+function formatNormalizedUsage(commandName: string, usage?: string): string {
+  const trimmed = usage?.trim() ?? "";
+  if (trimmed.length === 0) return `/${commandName}`;
+  if (trimmed.startsWith(`/${commandName}`)) return trimmed;
+  if (trimmed.startsWith("/")) return trimmed;
+  return `/${commandName} ${trimmed}`;
+}
+
+function extractUsageSubcommands(usage?: string): readonly SlashArgOption[] {
+  if (!usage) return [];
+  const match = /[<[]([^>\]]+)[>\]]/.exec(usage);
+  const inner = match?.[1];
+  if (!inner || !inner.includes("|")) return [];
+  const out: SlashArgOption[] = [];
+  const seen = new Set<string>();
+  for (const part of inner.split("|")) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    const first = tokens[0]?.toLowerCase() ?? "";
+    if (!first || !/^[a-z0-9_-]+$/.test(first) || seen.has(first)) continue;
+    seen.add(first);
+    out.push({
+      value: first,
+      detail: part.trim(),
+      ...(tokens.length > 1 ? { hasMoreArgs: true } : {}),
+    });
+  }
+  return out;
+}
 export class TuiController {
   private readonly renderer: CliRenderer;
   private readonly host: SessionHost;
@@ -102,7 +246,7 @@ export class TuiController {
   private readonly preferencesStore: TuiPreferencesStore;
   private readonly historyStore: TuiHistoryStore;
   private readonly approverId: string;
-  private readonly getNativeWebSearch?: () => boolean;
+  private readonly useNativeAnimationTick: boolean;
   private readonly onBeforeStartHost?: () => Promise<void> | void;
   private readonly onExit?: () => Promise<void> | void;
 
@@ -120,6 +264,8 @@ export class TuiController {
   private drainingQueue = false;
   private mindSyncEventCount = 0;
   private readonly keyHandler: (key: KeyEvent) => void;
+  private readonly selectionHandler: (selection: Selection) => void;
+  private readonly resizeHandler: () => void;
 
   constructor(config: TuiControllerConfig) {
     this.renderer = config.renderer;
@@ -130,9 +276,7 @@ export class TuiController {
     this.preferencesStore = config.preferencesStore;
     this.historyStore = config.historyStore;
     this.approverId = config.approverId ?? "tui";
-    if (config.getNativeWebSearch) {
-      this.getNativeWebSearch = config.getNativeWebSearch;
-    }
+    this.useNativeAnimationTick = config.useNativeAnimationTick === true;
     if (config.onBeforeStartHost) {
       this.onBeforeStartHost = config.onBeforeStartHost;
     }
@@ -143,7 +287,6 @@ export class TuiController {
 
     this.state = createInitialTuiState({
       hostState: this.host.getState(),
-      ...(config.nativeWebSearch !== undefined ? { nativeWebSearch: config.nativeWebSearch } : {}),
       ...(config.initialThemeId ? { themeId: config.initialThemeId } : {}),
       ...(config.reducedMotion !== undefined ? { reducedMotion: config.reducedMotion } : {}),
     });
@@ -152,8 +295,13 @@ export class TuiController {
       onEditorContentChange: () => {
         void this.handleEditorContentChange();
       },
+      onEditorCursorChange: () => {
+        if (this.state.suggestMode !== null) {
+          void this.handleEditorContentChange();
+        }
+      },
       onEditorPaste: (event) => {
-        void this.handleEditorPaste(event);
+        this.handleEditorPaste(event);
       },
       onCtrlClickLink: (displayText, url) => {
         void this.handleCtrlClickLink(displayText, url);
@@ -170,6 +318,12 @@ export class TuiController {
       },
       onClickFooterAlert: () => {
         this.handleClickFooterAlert();
+      },
+      onClickUnreadHint: () => {
+        this.view.scrollToEdge("bottom");
+      },
+      onToggleMessageExpand: (id) => {
+        this.dispatchLocal({ type: "toggle_message_expand", id });
       },
       onScrollPinnedChange: (pinned) => {
         if (this.state.scrollPinnedBottom !== pinned) {
@@ -189,6 +343,12 @@ export class TuiController {
       },
       onHerdrRequestFocusWindow: () => {
         void this.herdrController.focusCurrentWindow();
+      },
+      onSyncTerminalThemeColors: (fgHex, bgHex) => {
+        this.platform.syncTerminalThemeColors?.(fgHex, bgHex);
+      },
+      onResetTerminalThemeColors: () => {
+        this.platform.resetTerminalThemeColors?.();
       },
     });
 
@@ -216,6 +376,12 @@ export class TuiController {
 
     this.keyHandler = (key: KeyEvent) => {
       this.handleGlobalKeyPress(key);
+    };
+    this.selectionHandler = (selection: Selection) => {
+      void this.handleMouseSelectionFinished(selection);
+    };
+    this.resizeHandler = () => {
+      this.renderNow();
     };
   }
 
@@ -256,7 +422,6 @@ export class TuiController {
     this.state = hydrateHistoryIntoState(
       {
         ...this.state,
-        ...(this.getNativeWebSearch ? { nativeWebSearch: this.getNativeWebSearch() } : {}),
         modelId: this.host.getState().modelId,
         hostStatus: this.host.getState().status,
         hostQueuedTurns: this.host.getState().queuedTurns,
@@ -269,7 +434,10 @@ export class TuiController {
     );
 
     this.refreshBackgroundAlerts();
+    this.startEpochMs = this.clock.now();
     this.renderer.keyInput.on("keypress", this.keyHandler);
+    this.renderer.on("selection", this.selectionHandler);
+    this.renderer.on("resize", this.resizeHandler);
     this.restartAnimationLoop();
     this.renderNow();
   }
@@ -278,6 +446,8 @@ export class TuiController {
     if (this.disposed) return;
     this.disposed = true;
     this.renderer.keyInput.off("keypress", this.keyHandler);
+    this.renderer.off("selection", this.selectionHandler);
+    this.renderer.off("resize", this.resizeHandler);
     this.stopRenderTimer?.();
     this.stopRenderTimer = null;
     this.stopAnimTimer?.();
@@ -323,29 +493,52 @@ export class TuiController {
     }, delay);
   }
 
+  private getAnimationMode(state: TuiState): "none" | "splash" | "footer" {
+    if (state.reducedMotion) return "none";
+    const showSplash =
+      state.herdrSession === null &&
+      !state.splashDismissed &&
+      state.messages.length === 0 &&
+      state.pendingApprovals.length === 0;
+    if (showSplash) return "splash";
+    const hasAuthTimer = Boolean(
+      state.overlay && state.overlay.kind === "mcp" && state.overlay.mcpAuthPrompt,
+    );
+    const hasRunningTool = state.messages.some(
+      (item) => item.kind === "tool" && item.status === "running",
+    );
+    if (
+      isHostBusy(state) ||
+      hasRunningTool ||
+      hasRunningMindSync(state) ||
+      isHerdrSessionWorking(state.herdrSession) ||
+      hasAuthTimer
+    ) {
+      return "footer";
+    }
+    return "none";
+  }
+
   private restartAnimationLoop(): void {
     this.stopAnimTimer?.();
     this.stopAnimTimer = null;
-    if (this.disposed || this.state.reducedMotion) return;
+    if (this.disposed) return;
 
-    const showSplash =
-      this.state.herdrSession === null &&
-      !this.state.splashDismissed &&
-      this.state.messages.length === 0 &&
-      this.state.pendingApprovals.length === 0;
-    const hasAuthTimer = Boolean(
-      this.state.overlay && this.state.overlay.kind === "mcp" && this.state.overlay.mcpAuthPrompt,
-    );
-    const needsBreath =
-      isHostBusy(this.state) ||
-      hasRunningMindSync(this.state) ||
-      isHerdrSessionWorking(this.state.herdrSession);
-
-    if (!showSplash && !needsBreath && !hasAuthTimer) {
+    const mode = this.getAnimationMode(this.state);
+    if (mode === "none") {
       return;
     }
 
-    const fps = showSplash ? TUI_MOTION.splashMaxFps : TUI_MOTION.footerMaxFps;
+    const fps = mode === "splash" ? TUI_MOTION.splashMaxFps : TUI_MOTION.footerMaxFps;
+    if (this.useNativeAnimationTick) {
+      this.stopAnimTimer = this.renderer.onAnimationTick(fps, () => {
+        if (this.disposed) return;
+        const now = this.clock.now();
+        this.view.renderAnimationTick(this.state, now, now - this.startEpochMs);
+      });
+      return;
+    }
+
     const intervalMs = Math.max(50, Math.floor(1000 / fps));
     this.stopAnimTimer = this.clock.setInterval(() => {
       if (this.disposed) return;
@@ -356,17 +549,9 @@ export class TuiController {
   }
 
   private dispatchLocal(action: Parameters<typeof reduceLocalAction>[1]): void {
-    const prevSplash = this.state.splashDismissed;
-    const prevOverlayKind = this.state.overlay?.kind ?? null;
-    const prevHerdrBusy = isHerdrSessionWorking(this.state.herdrSession);
-    const prevInHerdr = this.state.herdrSession !== null;
+    const prevAnimMode = this.getAnimationMode(this.state);
     this.state = reduceLocalAction(this.state, action);
-    if (
-      prevSplash !== this.state.splashDismissed ||
-      prevOverlayKind !== (this.state.overlay?.kind ?? null) ||
-      prevHerdrBusy !== isHerdrSessionWorking(this.state.herdrSession) ||
-      prevInHerdr !== (this.state.herdrSession !== null)
-    ) {
+    if (prevAnimMode !== this.getAnimationMode(this.state)) {
       this.restartAnimationLoop();
     }
     this.renderNow();
@@ -375,8 +560,7 @@ export class TuiController {
   private handleHostEvent(event: HostEvent): void {
     if (this.disposed) return;
     const now = this.clock.now();
-    const prevBusy = isHostBusy(this.state);
-    const prevMindRunning = hasRunningMindSync(this.state);
+    const prevAnimMode = this.getAnimationMode(this.state);
 
     if (event.type === "approval_requested") {
       if (shouldAutoAllowApproval(this.state, event.request)) {
@@ -394,20 +578,11 @@ export class TuiController {
       composerEmpty: this.view.editor.plainText.length === 0,
     });
 
-    if (event.type === "plugin_changed" && this.getNativeWebSearch) {
-      this.state = reduceLocalAction(this.state, {
-        type: "set_native_web_search",
-        enabled: this.getNativeWebSearch(),
-      });
-    }
-
     if (event.type === "plugin_event") {
       this.handlePluginSignal(event.source, event.topic);
     }
 
-    const nextBusy = isHostBusy(this.state);
-    const nextMindRunning = hasRunningMindSync(this.state);
-    if (prevBusy !== nextBusy || prevMindRunning !== nextMindRunning) {
+    if (prevAnimMode !== this.getAnimationMode(this.state)) {
       this.restartAnimationLoop();
     }
 
@@ -498,11 +673,77 @@ export class TuiController {
     }
   }
 
+  private getActiveSelectionText(): string {
+    const rendererText = this.renderer.getSelection()?.getSelectedText() ?? "";
+    if (rendererText.length > 0) return rendererText;
+    if (this.view.editor.hasSelection()) {
+      return this.view.editor.getSelectedText();
+    }
+    return "";
+  }
+
+  private clearAllSelections(): void {
+    if (this.renderer.hasSelection) {
+      this.renderer.clearSelection();
+    }
+    if (this.view.editor.hasSelection()) {
+      this.view.editor.clearSelection();
+    }
+  }
+
+  private async copyTextToClipboard(text: string): Promise<boolean> {
+    if (text.length === 0) return false;
+    let oscOk = false;
+    try {
+      oscOk = this.renderer.copyToClipboardOSC52(text);
+    } catch {
+      oscOk = false;
+    }
+    const nativeOk = await this.platform.writeClipboardText(text).catch(() => false);
+    return oscOk || nativeOk;
+  }
+
+  private async handleMouseSelectionFinished(selection: Selection): Promise<void> {
+    if (this.disposed) return;
+    const text = selection?.getSelectedText() ?? "";
+    if (text.length === 0) return;
+    const copied = await this.copyTextToClipboard(text);
+    if (copied && !this.disposed) {
+      this.setTransientNote("已复制", 1800);
+    }
+  }
+
+  private getEditorCursorStringIndex(): number {
+    const editor = this.view.editor;
+    return editor.editBuffer.cellOffsetToStringIndex(editor.cursorOffset);
+  }
+
+  private removeFoldedPasteAtCursor(): void {
+    const editor = this.view.editor;
+    const text = editor.plainText;
+    const cursorIndex = this.getEditorCursorStringIndex();
+    const hit = findFoldedPasteAtBackspace(text, cursorIndex, this.state.foldedPastes);
+    if (!hit) return;
+    const nextText = `${text.slice(0, hit.start)}${text.slice(hit.end)}`;
+    editor.setText(nextText);
+    editor.cursorOffset = editor.editBuffer.stringIndexToCellOffset(hit.start);
+    this.dispatchLocal({ type: "remove_folded_paste", id: hit.id });
+  }
+
   private handleGlobalKeyPress(key: KeyEvent): void {
     if (this.disposed) return;
     const editor = this.view.editor;
     const cursor = editor.logicalCursor;
     const lineCount = Math.max(1, editor.lineCount);
+    const plainText = editor.plainText;
+    const hasSelection = this.getActiveSelectionText().length > 0;
+    const hasFoldedPasteBeforeCursor =
+      this.state.foldedPastes.length > 0 &&
+      findFoldedPasteAtBackspace(
+        plainText,
+        this.getEditorCursorStringIndex(),
+        this.state.foldedPastes,
+      ) !== null;
 
     const intent = arbitrateKeyPress(
       {
@@ -514,11 +755,13 @@ export class TuiController {
       },
       {
         state: this.state,
-        composerText: editor.plainText,
+        composerText: plainText,
         cursorAtStart: cursor.row === 0 && cursor.col === 0,
         cursorAtFirstLine: cursor.row === 0,
         cursorAtLastLine: cursor.row >= lineCount - 1,
         nowMs: this.clock.now(),
+        hasSelection,
+        hasFoldedPasteBeforeCursor,
       },
     );
 
@@ -535,6 +778,25 @@ export class TuiController {
 
     switch (intent.kind) {
       case "noop":
+        return;
+
+      case "copy_selection": {
+        const text = this.getActiveSelectionText();
+        this.clearAllSelections();
+        this.renderNow();
+        if (text.length > 0) {
+          void this.copyTextToClipboard(text).then((copied) => {
+            if (copied && !this.disposed) {
+              this.setTransientNote("已复制", 1800);
+            }
+          });
+        }
+        return;
+      }
+
+      case "clear_selection":
+        this.clearAllSelections();
+        this.renderNow();
         return;
 
       case "clear_composer":
@@ -596,6 +858,10 @@ export class TuiController {
         this.dispatchLocal({ type: "remove_last_attachment" });
         return;
 
+      case "remove_folded_paste":
+        this.removeFoldedPasteAtCursor();
+        return;
+
       case "read_clipboard_image":
         void this.probeClipboardAttachments();
         return;
@@ -613,7 +879,7 @@ export class TuiController {
         return;
 
       case "suggest_accept":
-        this.acceptCurrentSuggestion();
+        this.acceptCurrentSuggestion(key.name.toLowerCase() === "return" || key.name.toLowerCase() === "enter");
         return;
 
       case "suggest_close":
@@ -793,17 +1059,53 @@ export class TuiController {
     }
   }
 
+  private mergeFoldedPastesUnique(
+    basePastes: readonly TuiFoldedPaste[],
+    incomingText: string,
+    incomingPastes: readonly TuiFoldedPaste[],
+    existingEditorText: string,
+  ): { readonly text: string; readonly pastes: readonly TuiFoldedPaste[] } {
+    const usedTokens = new Set<string>(basePastes.map((p) => p.token));
+    const merged: TuiFoldedPaste[] = [...basePastes];
+    let text = incomingText;
+    for (const paste of incomingPastes) {
+      let token = paste.token;
+      if (usedTokens.has(token) || existingEditorText.includes(token)) {
+        let suffix = 2;
+        const baseLabel = `[粘贴 ${paste.lineCount} 行`;
+        let candidate = `${baseLabel} #${suffix}]`;
+        while (usedTokens.has(candidate) || text.includes(candidate) || existingEditorText.includes(candidate)) {
+          suffix += 1;
+          candidate = `${baseLabel} #${suffix}]`;
+        }
+        text = text.replace(token, () => candidate);
+        token = candidate;
+      }
+      usedTokens.add(token);
+      merged.push({ ...paste, token });
+    }
+    return { text, pastes: merged };
+  }
+
   private abortAndReturnQueue(): void {
     this.host.abort();
     if (this.state.localQueue.length > 0) {
-      const mergedText = this.state.localQueue.map((item) => item.text).join("\n");
+      const currentText = this.view.editor.plainText;
       const mergedAttachments: TuiPendingAttachment[] = [...this.state.attachments];
-      const mergedPastes = [...this.state.foldedPastes];
+      let mergedPastes: readonly TuiFoldedPaste[] = [...this.state.foldedPastes];
+      const textParts: string[] = [];
       for (const q of this.state.localQueue) {
         mergedAttachments.push(...q.attachments);
-        mergedPastes.push(...q.foldedPastes);
+        const rebased = this.mergeFoldedPastesUnique(
+          mergedPastes,
+          q.text,
+          q.foldedPastes,
+          `${textParts.join("\n")}\n${currentText}`,
+        );
+        textParts.push(rebased.text);
+        mergedPastes = rebased.pastes;
       }
-      const currentText = this.view.editor.plainText;
+      const mergedText = textParts.join("\n");
       const combined = currentText.length > 0 ? `${mergedText}\n${currentText}` : mergedText;
       this.view.editor.setText(combined);
       this.state = {
@@ -823,26 +1125,29 @@ export class TuiController {
     }
     const last = this.state.localQueue[this.state.localQueue.length - 1];
     if (!last) return;
+    const rebased = this.mergeFoldedPastesUnique(
+      this.state.foldedPastes,
+      last.text,
+      last.foldedPastes,
+      this.view.editor.plainText,
+    );
     this.state = {
       ...reduceLocalAction(this.state, { type: "pop_last_queued" }),
       attachments: [...this.state.attachments, ...last.attachments],
-      foldedPastes: [...this.state.foldedPastes, ...last.foldedPastes],
+      foldedPastes: rebased.pastes,
     };
-    this.view.editor.setText(last.text);
+    this.view.editor.setText(rebased.text);
     this.view.editor.gotoBufferEnd();
     this.renderNow();
   }
 
-  private expandFoldedPastes(text: string): string {
-    let result = text;
-    for (const paste of this.state.foldedPastes) {
-      result = result.replace(paste.token, paste.fullText);
-    }
-    return result;
+  private expandFoldedPastes(text: string, pastes: readonly TuiFoldedPaste[] = this.state.foldedPastes): string {
+    return expandFoldedPastesLiteral(text, pastes);
   }
 
   private async handleSubmit(interrupt: boolean): Promise<void> {
     const rawText = this.view.editor.plainText;
+    const foldedPastes = [...this.state.foldedPastes];
     const expandedText = this.expandFoldedPastes(rawText).trim();
 
     if (this.state.herdrSession) {
@@ -884,7 +1189,6 @@ export class TuiController {
       return;
     }
 
-    const savedPastes = [...this.state.foldedPastes];
     this.view.editor.clear();
     this.dispatchLocal({ type: "close_suggest" });
     this.dispatchLocal({ type: "clear_folded_pastes" });
@@ -902,7 +1206,7 @@ export class TuiController {
         id: this.nextSeq("q"),
         text: rawText.trim(),
         attachments,
-        foldedPastes: savedPastes,
+        foldedPastes,
       };
       this.dispatchLocal({ type: "clear_attachments" });
       this.dispatchLocal({ type: "enqueue_local", message: queued });
@@ -959,10 +1263,7 @@ export class TuiController {
       const next = this.state.localQueue[0];
       if (!next) return;
       this.dispatchLocal({ type: "shift_first_queued" });
-      let expanded = next.text;
-      for (const paste of next.foldedPastes) {
-        expanded = expanded.replace(paste.token, paste.fullText);
-      }
+      const expanded = this.expandFoldedPastes(next.text, next.foldedPastes);
       await this.deliverMessageToHost(expanded, next.attachments, "queue");
     } finally {
       this.drainingQueue = false;
@@ -1074,22 +1375,79 @@ export class TuiController {
       return;
     }
 
-    if (rawName === "help") {
-      const seen = new Set<string>();
-      const lines: string[] = [];
-      for (const cmd of TUI_SLASH_COMMANDS) {
-        seen.add(cmd.name);
-        lines.push(`/${cmd.name}  ${cmd.description}`);
+    if (rawName === "copy") {
+      let latestReply = "";
+      for (let i = this.state.messages.length - 1; i >= 0; i--) {
+        const msg = this.state.messages[i];
+        if (msg && msg.kind === "assistant" && msg.content.trim().length > 0) {
+          latestReply = msg.content;
+          break;
+        }
       }
-      for (const cmd of this.host.listCommands() as readonly CommandMeta[]) {
-        if (seen.has(cmd.name)) continue;
-        seen.add(cmd.name);
-        lines.push(`/${cmd.name}  ${cmd.description}`);
+      if (latestReply.length === 0) {
+        this.setTransientNote("暂无可复制的助手回复", 2000);
+        return;
+      }
+      const copied = await this.copyTextToClipboard(latestReply);
+      this.setTransientNote(copied ? "已复制最近一条回复" : "剪贴板写入失败", 2000);
+      return;
+    }
+
+    if (rawName === "help") {
+      const hostCommands = this.host.listCommands() as readonly CommandMeta[];
+      const hostByName = new Map<string, CommandMeta>();
+      for (const cmd of hostCommands) {
+        hostByName.set(cmd.name.toLowerCase(), cmd);
+      }
+
+      const coreLines: string[] = [];
+      const panelLines: string[] = [];
+      const pluginLines: string[] = [];
+      const shown = new Set<string>();
+
+      for (const cmd of TUI_SLASH_COMMANDS) {
+        shown.add(cmd.name);
+        const hostMeta = hostByName.get(cmd.name);
+        if (cmd.group === "core") {
+          const usageText = formatNormalizedUsage(cmd.name, cmd.usage ?? hostMeta?.usage);
+          coreLines.push(`  ${usageText}  ${cmd.description}`);
+        } else {
+          const hostUsage = hostMeta?.usage
+            ? formatNormalizedUsage(cmd.name, hostMeta.usage)
+            : null;
+          const subHint = hostUsage ? `；带参直达：${hostUsage}` : "";
+          const descHint = hostMeta?.description ? ` — ${hostMeta.description}` : "";
+          panelLines.push(`  /${cmd.name}  无参${cmd.description}${subHint}${descHint}`);
+        }
+      }
+
+      for (const cmd of hostCommands) {
+        const lower = cmd.name.toLowerCase();
+        if (shown.has(lower)) continue;
+        shown.add(lower);
+        const usageText = formatNormalizedUsage(cmd.name, cmd.usage);
+        if (cmd.source === "host" || cmd.source === "builtin") {
+          coreLines.push(`  ${usageText}  ${cmd.description}`);
+        } else {
+          pluginLines.push(`  ${usageText}  ${cmd.description}`);
+        }
+      }
+
+      const lines: string[] = ["界面与对话控制：", ...coreLines];
+      if (panelLines.length > 0) {
+        lines.push("", "面板与插件指令（无参打开面板，带参直达子命令）：", ...panelLines);
+      }
+      if (pluginLines.length > 0) {
+        lines.push("", "其他插件与扩展指令：", ...pluginLines);
       }
       lines.push(
         "",
-        "常用快捷键：Enter 发送 · Ctrl+J / Alt+Enter / Shift+Enter 换行 · PageUp/PageDown 翻页 · Esc 关闭浮层或中止 · Ctrl+C 清空/中止/两段退出",
+        "常用快捷键：",
+        "  Enter 发送/排队 · Ctrl+Enter / Ctrl+G 插话打断 · Ctrl+J / Shift+Enter / Alt+Enter 换行",
+        "  拖选松手自动复制 · 有选区时 Ctrl+C 复制并清除选区 · Esc 清除选区/关浮层/中止 · PageUp/PageDown 翻页",
+        "  Ctrl+C（无选区）清空输入 / 中止 / 空闲两段退出 · 点击底注提醒或展开折叠卡片",
       );
+
       this.dispatchLocal({
         type: "append_note",
         source: "help",
@@ -1122,9 +1480,18 @@ export class TuiController {
     }
 
     if (rawName === "mode") {
+      const target = rawArgs.toLowerCase();
+      if (target.length > 0 && target !== "default" && target !== "full_access") {
+        this.dispatchLocal({
+          type: "append_error",
+          summary: `未知权限模式 "${rawArgs}"，用法：/mode [default|full_access]`,
+          nowMs: this.clock.now(),
+        });
+        return;
+      }
       const nextMode =
-        rawArgs === "default" || rawArgs === "full_access"
-          ? rawArgs
+        target === "default" || target === "full_access"
+          ? target
           : this.state.permissionMode === "default"
             ? "full_access"
             : "default";
@@ -1259,8 +1626,8 @@ export class TuiController {
 
   private async handleEditorContentChange(): Promise<void> {
     const text = this.view.editor.plainText;
-    const cursorOffset = this.view.editor.cursorOffset;
-    const trigger = extractTriggerAtQuery(text, cursorOffset);
+    const cursorIndex = this.getEditorCursorStringIndex();
+    const trigger = extractTriggerAtQuery(text, cursorIndex);
 
     if (!trigger.mode) {
       if (this.state.suggestMode !== null) {
@@ -1273,6 +1640,12 @@ export class TuiController {
     if (trigger.mode === "slash") {
       const items = this.buildSlashSuggestions(trigger.query);
       if (version !== this.suggestVersion) return;
+      if (items.length === 0) {
+        if (this.state.suggestMode !== null) {
+          this.dispatchLocal({ type: "close_suggest" });
+        }
+        return;
+      }
       if (this.state.suggestMode === "slash") {
         this.dispatchLocal({ type: "update_suggest", query: trigger.query, items });
       } else {
@@ -1297,7 +1670,90 @@ export class TuiController {
     }
   }
 
+  private getSlashSubcommandOptions(
+    cmdName: string,
+    priorArgs: readonly string[],
+  ): readonly SlashArgOption[] {
+    const isCoreCommand = TUI_CORE_COMMAND_NAMES.has(cmdName);
+    const hostCmd = this.host.listCommands().find((c) => c.name.toLowerCase() === cmdName);
+    if (!isCoreCommand && !hostCmd) {
+      return [];
+    }
+
+    if (priorArgs.length === 0) {
+      const staticList = STATIC_SLASH_SUBCOMMANDS.get(cmdName);
+      if (staticList) return staticList;
+      return extractUsageSubcommands(hostCmd?.usage);
+    }
+
+    if (priorArgs.length === 1) {
+      const sub = (priorArgs[0] ?? "").toLowerCase();
+      if (cmdName === "mind" && sub === "toggle") {
+        return MIND_TOGGLE_OPTIONS;
+      }
+      if (
+        cmdName === "mcp" &&
+        (sub === "login" ||
+          sub === "logout" ||
+          sub === "reconnect" ||
+          sub === "enable" ||
+          sub === "disable" ||
+          sub === "tools")
+      ) {
+        const mcp = this.ports.getMcp();
+        if (!mcp) return [];
+        return mcp.listServers().map((s) => ({
+          value: s.id,
+          detail: `${s.transport} · ${s.status}`,
+        }));
+      }
+      if (cmdName === "plugins" && (sub === "enable" || sub === "disable")) {
+        return this.state.plugins.map((p) => ({
+          value: p.name,
+          detail: p.enabled ? "当前已启用" : "当前已停用",
+        }));
+      }
+      if (cmdName === "herdr" && (sub === "focus" || sub === "close")) {
+        const herdr = this.ports.getHerdr();
+        if (!herdr) return [];
+        return herdr.getOverview().terminals.map((t) => ({
+          value: t.address,
+          detail: `${t.name} · ${t.status}`,
+        }));
+      }
+    }
+
+    return [];
+  }
+
   private buildSlashSuggestions(query: string): readonly TuiSuggestItem[] {
+    const firstSpace = query.indexOf(" ");
+    if (firstSpace !== -1) {
+      const cmdName = query.slice(0, firstSpace).toLowerCase();
+      const rest = query.slice(firstSpace + 1);
+      const endsWithSpace = /\s$/.test(rest);
+      const tokens = rest.trim().length > 0 ? rest.trim().split(/\s+/) : [];
+      const priorArgs = endsWithSpace ? tokens : tokens.slice(0, -1);
+      const currentFragment = endsWithSpace ? "" : (tokens[tokens.length - 1] ?? "").toLowerCase();
+      const options = this.getSlashSubcommandOptions(cmdName, priorArgs);
+      if (options.length === 0) return [];
+      const prefixLine =
+        priorArgs.length > 0 ? `/${cmdName} ${priorArgs.join(" ")}` : `/${cmdName}`;
+      const matched = options.filter(
+        (opt) =>
+          currentFragment.length === 0 ||
+          opt.value.toLowerCase().includes(currentFragment) ||
+          opt.detail.toLowerCase().includes(currentFragment),
+      );
+      return matched.slice(0, 12).map((opt) => ({
+        id: `slash-arg-${cmdName}-${priorArgs.join("-")}-${opt.value}`,
+        label: opt.value,
+        detail: opt.detail,
+        kind: "slash",
+        insertText: `${prefixLine} ${opt.value}${opt.hasMoreArgs ? " " : ""}`,
+      }));
+    }
+
     const q = query.trim().toLowerCase();
     if (this.state.herdrSession !== null) {
       return HERDR_SESSION_SLASH_COMMANDS.filter(
@@ -1313,29 +1769,47 @@ export class TuiController {
     }
     const seen = new Set<string>();
     const out: TuiSuggestItem[] = [];
+    const hostByName = new Map<string, CommandMeta>();
+    for (const cmd of this.host.listCommands() as readonly CommandMeta[]) {
+      hostByName.set(cmd.name.toLowerCase(), cmd);
+    }
 
     for (const item of TUI_SLASH_COMMANDS) {
       seen.add(item.name);
-      if (q.length === 0 || item.name.includes(q) || item.description.toLowerCase().includes(q)) {
+      const hostMeta = hostByName.get(item.name);
+      const usageSummary = hostMeta?.usage ?? item.usage;
+      const detail = usageSummary
+        ? `${item.description} · ${usageSummary}`
+        : item.description;
+      if (
+        q.length === 0 ||
+        item.name.includes(q) ||
+        detail.toLowerCase().includes(q)
+      ) {
+        const hasArgs = this.getSlashSubcommandOptions(item.name, []).length > 0;
         out.push({
           id: `tui-cmd-${item.name}`,
           label: `/${item.name}`,
-          detail: item.description,
+          detail,
           kind: "slash",
-          insertText: `/${item.name}`,
+          insertText: `/${item.name}${hasArgs ? " " : ""}`,
         });
       }
     }
 
     for (const cmd of this.host.listCommands() as readonly CommandMeta[]) {
-      if (seen.has(cmd.name)) continue;
-      if (q.length === 0 || cmd.name.toLowerCase().includes(q) || cmd.description.toLowerCase().includes(q)) {
+      const lower = cmd.name.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      const detail = cmd.usage ? `${cmd.description} · ${cmd.usage}` : cmd.description;
+      if (q.length === 0 || lower.includes(q) || detail.toLowerCase().includes(q)) {
+        const hasArgs = this.getSlashSubcommandOptions(lower, []).length > 0;
         out.push({
           id: `host-cmd-${cmd.name}`,
           label: `/${cmd.name}`,
-          detail: cmd.description,
+          detail,
           kind: "slash",
-          insertText: `/${cmd.name}`,
+          insertText: `/${cmd.name}${hasArgs ? " " : ""}`,
         });
       }
     }
@@ -1402,17 +1876,42 @@ export class TuiController {
     return out.slice(0, 12);
   }
 
-  private acceptCurrentSuggestion(): void {
+  private acceptCurrentSuggestion(submitIfExact = false): void {
+    const text = this.view.editor.plainText;
+    const trigger = extractTriggerAtQuery(text, this.getEditorCursorStringIndex());
+    if (trigger.mode !== this.state.suggestMode || trigger.query !== this.state.suggestQuery) {
+      void this.handleEditorContentChange();
+      return;
+    }
+
     const item = this.state.suggestItems[this.state.suggestSelectedIndex];
     if (!item) return;
 
-    const text = this.view.editor.plainText;
-    const trigger = extractTriggerAtQuery(text, this.view.editor.cursorOffset);
-
     if (item.kind === "slash") {
-      this.view.editor.setText(`${item.insertText} `);
-      this.view.editor.gotoBufferEnd();
-      this.dispatchLocal({ type: "close_suggest" });
+      if (submitIfExact && text.trim() === item.insertText.trim()) {
+        this.suggestVersion += 1;
+        this.dispatchLocal({ type: "close_suggest" });
+        void this.handleSubmit(false);
+        return;
+      }
+      const suffix = text.slice(trigger.tokenEnd);
+      const consumeFollowingSpace = item.insertText.endsWith(" ") && suffix.startsWith(" ");
+      const normalizedInsert = consumeFollowingSpace
+        ? item.insertText.slice(0, -1)
+        : item.insertText;
+      const nextText = `${normalizedInsert}${suffix}`;
+      this.view.editor.setText(nextText);
+      const nextCursorIndex = consumeFollowingSpace
+        ? normalizedInsert.length + 1
+        : normalizedInsert.length;
+      this.view.editor.cursorOffset =
+        this.view.editor.editBuffer.stringIndexToCellOffset(nextCursorIndex);
+      if (item.insertText.endsWith(" ")) {
+        void this.handleEditorContentChange();
+      } else {
+        this.suggestVersion += 1;
+        this.dispatchLocal({ type: "close_suggest" });
+      }
       return;
     }
 
@@ -1429,6 +1928,7 @@ export class TuiController {
       this.view.editor.setText(cleaned);
       this.view.editor.gotoBufferEnd();
       this.addFileAttachment(item.filePath);
+      this.suggestVersion += 1;
       this.dispatchLocal({ type: "close_suggest" });
     }
   }
@@ -1449,36 +1949,56 @@ export class TuiController {
     });
   }
 
-  private async handleEditorPaste(event: PasteEvent): Promise<void> {
+  private handleEditorPaste(event: PasteEvent): void {
     const text = new TextDecoder("utf-8").decode(event.bytes);
     if (text.trim().length === 0) {
       if (this.state.herdrSession !== null) return;
       event.preventDefault();
-      await this.probeClipboardAttachments();
+      void this.probeClipboardAttachments();
       return;
-    }
-
-    if (this.state.herdrSession === null) {
-      const droppedPaths = await this.platform.extractDroppedPaths(text);
-      if (droppedPaths.length > 0) {
-        event.preventDefault();
-        for (const filePath of droppedPaths) {
-          this.addFileAttachment(filePath);
-        }
-        return;
-      }
     }
 
     const fold = shouldFoldPaste(text);
     if (fold.shouldFold) {
       event.preventDefault();
       const id = this.nextSeq("paste");
-      const token = `[粘贴 ${fold.lineCount} 行]`;
+      const baseToken = `[粘贴 ${fold.lineCount} 行]`;
+      const existingTokens = new Set(this.state.foldedPastes.map((p) => p.token));
+      let token = baseToken;
+      let suffix = 2;
+      while (existingTokens.has(token) || this.view.editor.plainText.includes(token)) {
+        token = `[粘贴 ${fold.lineCount} 行 #${suffix}]`;
+        suffix += 1;
+      }
       this.dispatchLocal({
         type: "add_folded_paste",
         paste: { id, token, fullText: text, lineCount: fold.lineCount },
       });
       this.view.editor.insertText(token);
+      return;
+    }
+
+    if (this.state.herdrSession === null && looksLikeDroppedFilePathList(text)) {
+      event.preventDefault();
+      const beforeText = this.view.editor.plainText;
+      const insertAt = this.getEditorCursorStringIndex();
+      void this.platform.extractDroppedPaths(text).then((droppedPaths) => {
+        if (this.disposed) return;
+        if (droppedPaths.length > 0) {
+          for (const filePath of droppedPaths) {
+            this.addFileAttachment(filePath);
+          }
+        } else if (this.view.editor.plainText === beforeText) {
+          const nextText = `${beforeText.slice(0, insertAt)}${text}${beforeText.slice(insertAt)}`;
+          this.view.editor.setText(nextText);
+          this.view.editor.cursorOffset = this.view.editor.editBuffer.stringIndexToCellOffset(
+            insertAt + text.length,
+          );
+          void this.handleEditorContentChange();
+        } else {
+          this.view.editor.insertText(text);
+        }
+      });
     }
   }
 
@@ -1554,11 +2074,6 @@ export class TuiController {
     }
     if (this.state.mcpAlertCount > 0 || this.state.mcpAuthPrompt !== null) {
       void this.openOverlay("mcp");
-      return;
-    }
-    if (this.state.browserAuthUrl !== null) {
-      this.dispatchLocal({ type: "set_alerts", browserAuthUrl: null });
-      void this.host.runCommand("browser", "open", { channel: "cli" }).catch(() => undefined);
       return;
     }
     if (this.state.herdrBlockedCount > 0) {

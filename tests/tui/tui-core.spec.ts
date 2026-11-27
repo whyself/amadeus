@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { buildTuiPathPolicy, resolveTuiDataPaths } from "../../scripts/tui.ts";
+import { evaluatePathAccess } from "../../src/index.ts";
 import type { HostState } from "../../src/host/types.ts";
 import type { HerdrPluginHandle } from "../../src/plugins/herdr/types.ts";
 import type { SessionEvent } from "../../src/session/types.ts";
@@ -13,13 +15,22 @@ import {
 } from "../../src/tui/brand/logo.ts";
 import { arbitrateKeyPress } from "../../src/tui/control/arbiter.ts";
 import { getTuiTheme, TUI_THEME_IDS } from "../../src/tui/design/tokens.ts";
-import { parseHdropBytes } from "../../src/tui/platform/clipboard-worker.ts";
+import {
+  encodeUtf16LeNullTerminated,
+  parseHdropBytes,
+} from "../../src/tui/platform/clipboard-worker.ts";
 import { encodeDibToPng } from "../../src/tui/platform/dib-png.ts";
 import { parseWindowsLnkTarget } from "../../src/tui/platform/lnk.ts";
 import {
   createFileHistoryStore,
   createFilePreferencesStore,
 } from "../../src/tui/platform/storage.ts";
+import {
+  buildTerminalThemeOscSequence,
+  resetTerminalThemeOscColors,
+  TERMINAL_THEME_OSC_RESET,
+  writeTerminalThemeOscColors,
+} from "../../src/tui/platform/windows.ts";
 import {
   buildMindSyncProgressBar,
   createInitialTuiState,
@@ -34,7 +45,9 @@ import {
 } from "../../src/tui/state/reducer.ts";
 import {
   buildApprovalMemoryKey,
+  expandFoldedPastesLiteral,
   extractTriggerAtQuery,
+  findFoldedPasteAtBackspace,
   hasLinkHostMismatch,
   sanitizeUntrustedText,
   shouldFoldPaste,
@@ -112,6 +125,9 @@ describe("TUI 视觉令牌与品牌动画纯函数", () => {
     expect(AMADEUS_LOGO_MASK.length).toBe(10);
     for (const id of TUI_THEME_IDS) {
       const theme = getTuiTheme(id);
+      expect(theme.selectionBg).toMatch(/^#[0-9A-Fa-f]{6}$/);
+      expect(theme.selectionFg).toMatch(/^#[0-9A-Fa-f]{6}$/);
+      expect(theme.selectionBg).not.toBe(theme.selectionFg);
       const midSweep = computeSweepLogoCells(theme, 1200, false);
       const highlighted = midSweep.filter(
         (c) => c.color !== null && c.color !== theme.ink,
@@ -167,6 +183,23 @@ describe("TUI 文本清洗、URL 安全判定与粘贴折叠", () => {
       tokenStart: 0,
       tokenEnd: 4,
     });
+    expect(extractTriggerAtQuery("/mind toggle s", 14)).toEqual({
+      mode: "slash",
+      query: "mind toggle s",
+      tokenStart: 0,
+      tokenEnd: 14,
+    });
+    expect(extractTriggerAtQuery("/theme cobalt", 9)).toEqual({
+      mode: "slash",
+      query: "theme co",
+      tokenStart: 0,
+      tokenEnd: 13,
+    });
+    expect(
+      expandFoldedPastesLiteral("A [粘贴 2 行] B", [
+        { token: "[粘贴 2 行]", fullText: "price $$100 $& $'" },
+      ]),
+    ).toBe("A price $$100 $& $' B");
     expect(extractTriggerAtQuery("请看 @src\\app", 11)).toEqual({
       mode: "at",
       query: "src\\app",
@@ -174,6 +207,19 @@ describe("TUI 文本清洗、URL 安全判定与粘贴折叠", () => {
       tokenEnd: 11,
     });
     expect(extractTriggerAtQuery("foo@bar.com", 11).mode).toBeNull();
+
+    const pasteText = "prefix [粘贴 15 行] suffix";
+    const tokenEnd = "prefix [粘贴 15 行]".length;
+    expect(
+      findFoldedPasteAtBackspace(pasteText, tokenEnd, [{ id: "p1", token: "[粘贴 15 行]" }]),
+    ).toEqual({
+      id: "p1",
+      start: "prefix ".length,
+      end: tokenEnd,
+    });
+    expect(
+      findFoldedPasteAtBackspace(pasteText, pasteText.length, [{ id: "p1", token: "[粘贴 15 行]" }]),
+    ).toBeNull();
   });
 });
 
@@ -181,7 +227,6 @@ describe("TUI 投影器、历史回放与按键仲裁", () => {
   test("历史回放与实时事件投影，审批会话放行记忆仅对非强制且允许记忆的请求生效", () => {
     const base = createInitialTuiState({
       hostState: makeHostState(),
-      nativeWebSearch: true,
     });
     const history: readonly SessionEvent[] = [
       {
@@ -267,8 +312,43 @@ describe("TUI 投影器、历史回放与按键仲裁", () => {
 
     const footer = selectFooterViewModel(state, 1000);
     expect(footer.modelLabel).toBe("test-model");
-    expect(footer.showWebSearch).toBe(true);
-    expect(footer.permissionLabel).toBe("确认模式");
+    expect(footer.permissionLabel).toBe("ask");
+
+    const fullAccessFooter = selectFooterViewModel(
+      { ...state, permissionMode: "full_access" },
+      1000,
+    );
+    expect(fullAccessFooter.permissionLabel).toBe("full access");
+    expect(fullAccessFooter.permissionTone).toBe("warning");
+
+    const withNotice = reduceHostEvent(
+      state,
+      {
+        type: "notification",
+        notification: {
+          source: "browser",
+          level: "action_required",
+          title: "请完成验证",
+          body: "打开页面验证",
+          metadata: { url: "https://example.com/login" },
+        },
+      },
+      1500,
+    );
+    const noticeFooter = selectFooterViewModel(withNotice, 1500);
+    expect(noticeFooter.alertItems.some((item) => item.text.includes("浏览器"))).toBe(false);
+
+    const lastNotice = withNotice.messages[withNotice.messages.length - 1];
+    expect(lastNotice?.kind).toBe("notice");
+    if (lastNotice?.kind === "notice") {
+      expect(lastNotice.expanded).toBe(true);
+      const collapsed = reduceLocalAction(withNotice, {
+        type: "toggle_message_expand",
+        id: lastNotice.id,
+      });
+      const toggledItem = collapsed.messages.find((m) => m.id === lastNotice.id);
+      expect(toggledItem?.kind === "notice" ? toggledItem.expanded : null).toBe(false);
+    }
   });
 
   test("按键仲裁覆盖 Ctrl+C 三段分级、队列取回、插话与浮层优先级", () => {
@@ -364,6 +444,66 @@ describe("TUI 投影器、历史回放与按键仲裁", () => {
         },
       ),
     ).toEqual({ kind: "overlay_close" });
+
+    expect(
+      arbitrateKeyPress(
+        { name: "c", ctrl: true, meta: false, shift: false },
+        {
+          state: idleState,
+          composerText: "keep-me",
+          cursorAtStart: false,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 2000,
+          hasSelection: true,
+        },
+      ),
+    ).toEqual({ kind: "copy_selection" });
+
+    expect(
+      arbitrateKeyPress(
+        { name: "c", ctrl: true, meta: false, shift: true },
+        {
+          state: idleState,
+          composerText: "keep-me",
+          cursorAtStart: false,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 2000,
+          hasSelection: true,
+        },
+      ),
+    ).toEqual({ kind: "copy_selection" });
+
+    expect(
+      arbitrateKeyPress(
+        { name: "escape", ctrl: false, meta: false, shift: false },
+        {
+          state: queuedState,
+          composerText: "",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 2000,
+          hasSelection: true,
+        },
+      ),
+    ).toEqual({ kind: "clear_selection" });
+
+    expect(
+      arbitrateKeyPress(
+        { name: "backspace", ctrl: false, meta: false, shift: false },
+        {
+          state: idleState,
+          composerText: "[粘贴 15 行]",
+          cursorAtStart: false,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 2000,
+          hasFoldedPasteBeforeCursor: true,
+        },
+      ),
+    ).toEqual({ kind: "remove_folded_paste" });
   });
 });
 
@@ -382,6 +522,136 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
 
     const hdrop = buildWideHdropFixture(["C:\\a.txt", "D:\\pics\\shot.png"]);
     expect(parseHdropBytes(hdrop)).toEqual(["C:\\a.txt", "D:\\pics\\shot.png"]);
+
+    const utf16 = encodeUtf16LeNullTerminated("你好A");
+    expect(utf16.byteLength).toBe(8);
+    expect(utf16[6]).toBe(0);
+    expect(utf16[7]).toBe(0);
+    expect(new TextDecoder("utf-16le").decode(utf16.subarray(0, 6))).toBe("你好A");
+  });
+
+  test("终端 OSC 10/11 同步与 OSC 110/111 复位在 TTY 下输出且非 TTY 安全跳过", () => {
+    expect(buildTerminalThemeOscSequence("#1B1F24", "#F7F6F2")).toBe(
+      "\x1b]10;#1B1F24\x07\x1b]11;#F7F6F2\x07",
+    );
+    expect(buildTerminalThemeOscSequence("bad", "#F7F6F2")).toBeNull();
+
+    const writes: string[] = [];
+    const ttyStdout = {
+      isTTY: true as const,
+      write: (chunk: string | Uint8Array) => {
+        writes.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      },
+    };
+    const nonTtyStdout = {
+      isTTY: false as const,
+      write: (chunk: string | Uint8Array) => {
+        writes.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      },
+    };
+
+    expect(writeTerminalThemeOscColors(nonTtyStdout, "#1B1F24", "#F7F6F2")).toBe(false);
+    expect(resetTerminalThemeOscColors(nonTtyStdout)).toBe(false);
+    expect(writes).toEqual([]);
+
+    expect(writeTerminalThemeOscColors(ttyStdout, "#1B1F24", "#F7F6F2")).toBe(true);
+    expect(resetTerminalThemeOscColors(ttyStdout)).toBe(true);
+    expect(writes).toEqual([
+      "\x1b]10;#1B1F24\x07\x1b]11;#F7F6F2\x07",
+      TERMINAL_THEME_OSC_RESET,
+    ]);
+  });
+
+  test("TUI 默认数据目录收口到 ~/.amadeus 并通过路径策略保护敏感目录与配置文件", () => {
+    const fakeHome = path.resolve("C:\\Users\\demo");
+    const fakeLocalAppData = path.resolve("C:\\Users\\demo\\AppData\\Local");
+    const defaults = resolveTuiDataPaths({
+      argv: [],
+      env: { LOCALAPPDATA: fakeLocalAppData },
+      homeDir: fakeHome,
+      platform: "win32",
+    });
+    expect(defaults.isCustomDataDir).toBe(false);
+    expect(defaults.dataDir).toBe(path.join(fakeHome, ".amadeus"));
+    expect(defaults.sessionDir).toBe(path.join(fakeHome, ".amadeus", "sessions", "main"));
+    expect(defaults.tuiDataDir).toBe(path.join(fakeHome, ".amadeus", "tui"));
+    expect(defaults.mcpConfigPath).toBe(path.join(fakeHome, ".amadeus", "mcp.json"));
+    expect(defaults.pluginsConfigPath).toBe(path.join(fakeHome, ".amadeus", "plugins.yaml"));
+    expect(defaults.mcpTokenPath).toBe(
+      path.join(fakeLocalAppData, "Amadeus", "secrets", "mcp-auth.json"),
+    );
+
+    const customDir = path.resolve("C:\\tmp\\amadeus-custom");
+    const custom = resolveTuiDataPaths({
+      argv: ["--data-dir", customDir],
+      env: { LOCALAPPDATA: fakeLocalAppData },
+      homeDir: fakeHome,
+      platform: "win32",
+    });
+    expect(custom.isCustomDataDir).toBe(true);
+    expect(custom.dataDir).toBe(customDir);
+    expect(custom.sessionDir).toBe(path.join(customDir, "sessions", "main"));
+    expect(custom.mcpTokenPath).toBe(path.join(customDir, "secrets", "mcp-auth.json"));
+
+    const policy = buildTuiPathPolicy(path.resolve("C:\\work"), defaults);
+    expect(
+      evaluatePathAccess(path.join(defaults.dataDir, "sessions", "main", "seg-0001.jsonl"), "read", policy)
+        .decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(path.join(defaults.dataDir, "tui", "history.json"), "read", policy).decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(path.join(defaults.dataDir, "mcp.json"), "read", policy).decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(path.join(defaults.dataDir, "plugins.yaml"), "read", policy).decision,
+    ).toBe("deny");
+
+    const customTokenInRoot = resolveTuiDataPaths({
+      argv: [],
+      env: {
+        LOCALAPPDATA: fakeLocalAppData,
+        AMADEUS_MCP_TOKEN_STORE: path.join(fakeHome, ".amadeus", "my-token.json"),
+      },
+      homeDir: fakeHome,
+      platform: "win32",
+    });
+    const customTokenPolicy = buildTuiPathPolicy(
+      path.join(fakeHome, ".amadeus"),
+      customTokenInRoot,
+    );
+    expect(
+      evaluatePathAccess(customTokenInRoot.mcpTokenPath, "read", customTokenPolicy).decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(`${customTokenInRoot.mcpTokenPath}.lock`, "read", customTokenPolicy)
+        .decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(
+        `${customTokenInRoot.mcpTokenPath}.4321.a1b2c3d4.tmp`,
+        "read",
+        customTokenPolicy,
+      ).decision,
+    ).toBe("deny");
+    expect(
+      evaluatePathAccess(
+        path.join(fakeHome, ".amadeus", "downloads", "file.pdf"),
+        "write",
+        customTokenPolicy,
+      ).decision,
+    ).toBe("allow");
+  });
+
+  test("expandFoldedPastesLiteral 单遍扫描展开，不误替换前段原文中的后续占位符", () => {
+    const expanded = expandFoldedPastesLiteral("[粘贴 5 行] + [粘贴 5 行 #2]", [
+      { token: "[粘贴 5 行]", fullText: "LITERAL_[粘贴 5 行 #2]_$$&" },
+      { token: "[粘贴 5 行 #2]", fullText: "SECOND_BODY" },
+    ]);
+    expect(expanded).toBe("LITERAL_[粘贴 5 行 #2]_$$& + SECOND_BODY");
   });
 
   test("主题偏好与输入历史原子读写", async () => {

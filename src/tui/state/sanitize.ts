@@ -181,12 +181,16 @@ export function extractTriggerAtQuery(text: string, cursorCharIndex: number): {
 } {
   const clamped = Math.max(0, Math.min(text.length, cursorCharIndex));
   const before = text.slice(0, clamped);
-  if (before.startsWith("/") && !before.includes("\n") && !before.includes(" ")) {
+  if (before.startsWith("/") && !before.includes("\n")) {
+    let tokenEnd = clamped;
+    while (tokenEnd < text.length && !/\s/.test(text[tokenEnd] ?? "")) {
+      tokenEnd += 1;
+    }
     return {
       mode: "slash",
       query: before.slice(1),
       tokenStart: 0,
-      tokenEnd: clamped,
+      tokenEnd,
     };
   }
   let idx = clamped - 1;
@@ -210,4 +214,117 @@ export function extractTriggerAtQuery(text: string, cursorCharIndex: number): {
     idx -= 1;
   }
   return { mode: null, query: "", tokenStart: clamped, tokenEnd: clamped };
+}
+
+export function expandFoldedPastesLiteral(
+  text: string,
+  foldedPastes: readonly { readonly token: string; readonly fullText: string }[],
+): string {
+  if (foldedPastes.length === 0 || text.length === 0) return text;
+  const remaining = foldedPastes.filter((paste) => paste.token.length > 0);
+  if (remaining.length === 0) return text;
+  const used = new Array<boolean>(remaining.length).fill(false);
+  let cursor = 0;
+  let out = "";
+  while (cursor < text.length) {
+    let bestIdx = -1;
+    let bestPos = -1;
+    for (let i = 0; i < remaining.length; i += 1) {
+      if (used[i]) continue;
+      const paste = remaining[i];
+      if (!paste) continue;
+      const pos = text.indexOf(paste.token, cursor);
+      if (pos === -1) continue;
+      if (
+        bestPos === -1 ||
+        pos < bestPos ||
+        (pos === bestPos && paste.token.length > (remaining[bestIdx]?.token.length ?? 0))
+      ) {
+        bestPos = pos;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1 || bestPos === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    const matched = remaining[bestIdx];
+    if (!matched) break;
+    used[bestIdx] = true;
+    out += text.slice(cursor, bestPos);
+    out += matched.fullText;
+    cursor = bestPos + matched.token.length;
+  }
+  return out;
+}
+
+export function looksLikeDroppedFilePathList(rawText: string): boolean {
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0 || trimmed.includes("\n") || trimmed.includes("\r")) {
+    return false;
+  }
+  const regex = /"([^"]+)"|'([^']+)'|(\S+)/g;
+  let match: RegExpExecArray | null;
+  let count = 0;
+  while ((match = regex.exec(trimmed)) !== null) {
+    const token = match[1] ?? match[2] ?? match[3] ?? "";
+    if (token.length === 0) continue;
+    count += 1;
+    if (!path.isAbsolute(token) && !/^[a-zA-Z]:[/\\]/.test(token)) {
+      return false;
+    }
+  }
+  return count > 0;
+}
+
+export function findFoldedPasteAtBackspace(
+  text: string,
+  cursorCharIndex: number,
+  foldedPastes: readonly { readonly id: string; readonly token: string }[],
+): {
+  readonly id: string;
+  readonly start: number;
+  readonly end: number;
+} | null {
+  if (foldedPastes.length === 0 || cursorCharIndex <= 0) return null;
+  const clamped = Math.max(0, Math.min(text.length, cursorCharIndex));
+  for (let i = foldedPastes.length - 1; i >= 0; i--) {
+    const paste = foldedPastes[i];
+    if (!paste || paste.token.length === 0) continue;
+    let searchFrom = 0;
+    while (searchFrom < text.length) {
+      const idx = text.indexOf(paste.token, searchFrom);
+      if (idx === -1) break;
+      const end = idx + paste.token.length;
+      if (clamped > idx && clamped <= end) {
+        return { id: paste.id, start: idx, end };
+      }
+      searchFrom = idx + 1;
+    }
+  }
+  return null;
+}
+
+export function estimateDisplayWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    width += code > 0xff ? 2 : 1;
+  }
+  return width;
+}
+
+export function truncateToDisplayColumns(text: string, maxCols: number): string {
+  if (maxCols <= 0) return "";
+  if (estimateDisplayWidth(text) <= maxCols) return text;
+  if (maxCols === 1) return "…";
+  let out = "";
+  let width = 0;
+  for (const ch of text) {
+    const w = (ch.codePointAt(0) ?? 0) > 0xff ? 2 : 1;
+    if (width + w > maxCols - 1) break;
+    out += ch;
+    width += w;
+  }
+  return `${out}…`;
 }
