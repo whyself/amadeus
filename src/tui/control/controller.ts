@@ -17,7 +17,10 @@ import type {
   TuiPortRegistry,
   TuiPreferencesStore,
 } from "../ports/types.ts";
-import { isHerdrSessionWorking } from "../state/herdr-session.ts";
+import {
+  isHerdrSessionWorking,
+  selectVisibleHerdrOverlayTerminals,
+} from "../state/herdr-session.ts";
 import {
   createInitialTuiState,
   hasRunningMindSync,
@@ -908,7 +911,9 @@ export class TuiController {
       return;
     }
     const ov = herdr.getOverview();
-    const blocked = ov.terminals.filter((t) => t.status === "blocked").length;
+    const blocked = selectVisibleHerdrOverlayTerminals(ov).filter(
+      (t) => t.status === "blocked",
+    ).length;
     this.state = reduceLocalAction(this.state, {
       type: "set_alerts",
       herdrBlockedCount: blocked,

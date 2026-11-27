@@ -4,6 +4,7 @@ import type {
   HerdrBlockedPromptSnapshot,
   HerdrChatEntry,
   HerdrChatPage,
+  HerdrOverviewSnapshot,
   HerdrTerminalItem,
 } from "../ports/types.ts";
 import { sanitizeSingleLine, sanitizeUntrustedText } from "./sanitize.ts";
@@ -177,6 +178,21 @@ export function sortHerdrTerminals(
       return a.idx - b.idx;
     })
     .map((entry) => entry.item);
+}
+
+export function selectVisibleHerdrOverlayTerminals(
+  overview: Pick<HerdrOverviewSnapshot, "spaces" | "terminals">,
+): readonly HerdrTerminalItem[] {
+  const hasSpaceTopology =
+    overview.spaces !== undefined ||
+    overview.terminals.some((t) => typeof t.inActiveSpace === "boolean");
+  const activeSpaceIds = overview.spaces
+    ? new Set(overview.spaces.map((s) => s.id))
+    : undefined;
+  const filtered = hasSpaceTopology
+    ? overview.terminals.filter((t) => isHerdrTerminalInActiveSpace(t, activeSpaceIds))
+    : overview.terminals;
+  return sortHerdrTerminals(filtered, activeSpaceIds);
 }
 
 export function formatHerdrCompactName(rawName: string): string {

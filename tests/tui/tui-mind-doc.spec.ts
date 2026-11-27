@@ -510,9 +510,8 @@ describe("居中浮层精简去噪与 Herdr Space 分组 (#9 / #11 / #55)", () =
       expect(herdrFrame).not.toContain("下方还有");
       expect(herdrFrame).toContain("本机 · ubuntu24");
       expect(herdrFrame).toContain("[blog] t6q");
-      expect(herdrFrame).toContain("后台终端");
-      expect(herdrFrame.indexOf("[blog] t6q")).toBeLessThan(herdrFrame.indexOf("后台终端"));
-      expect(herdrFrame.indexOf("后台终端")).toBeLessThan(herdrFrame.indexOf("review-mind-17-v2"));
+      expect(herdrFrame).not.toContain("后台终端");
+      expect(herdrFrame).not.toContain("review-mind-17-v2");
     } finally {
       await app.dispose();
       testSetup.renderer.destroy();

@@ -1401,4 +1401,163 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
     expect(clock.activeTimerCount()).toBe(0);
     controller.dispose();
   });
+
+  test("Herdr 浮层在存在 Space 拓扑时彻底隐藏无头后台终端，且上下选择与 Enter/G/D 索引零偏移", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 28, exitOnCtrlC: false });
+    const clock = new ManualClock();
+    const host = new MockHost();
+    const { preferencesStore, historyStore } = makeStores("paper");
+    const platform = makePlatform();
+
+    const focusedAddrs: string[] = [];
+    const closedAddrs: string[] = [];
+    let onlyHeadless = false;
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        localMachineName: "amadeus-pc",
+        machines: [
+          { name: "amadeus-pc", connected: true, isLocal: true },
+          { name: "ubuntu24", connected: true, isLocal: false },
+        ],
+        spaces: onlyHeadless
+          ? []
+          : [
+              { id: "sp-blog", localId: "blog", machine: "local", name: "blog", tabs: [] },
+              { id: "sp-app", localId: "app", machine: "local", name: "app", tabs: [] },
+            ],
+        terminals: onlyHeadless
+          ? [
+              makeTerminal({
+                address: "headless-only",
+                name: "review-bg-1",
+                status: "blocked",
+                inActiveSpace: false,
+              }),
+            ]
+          : [
+              makeTerminal({
+                address: "headless-block",
+                name: "review-bg-blocked",
+                spaceId: "sp-dead",
+                inActiveSpace: false,
+                status: "blocked",
+              }),
+              makeTerminal({
+                address: "space-idle",
+                name: "blog-codex",
+                spaceId: "sp-blog",
+                spaceName: "blog",
+                inActiveSpace: true,
+                status: "idle",
+              }),
+              makeTerminal({
+                address: "headless-idle",
+                name: "tmp-worker",
+                inActiveSpace: false,
+                status: "idle",
+              }),
+              makeTerminal({
+                address: "space-work",
+                name: "app-claude",
+                spaceId: "sp-app",
+                spaceName: "app",
+                inActiveSpace: true,
+                status: "working",
+              }),
+            ],
+      }),
+      readChat: async (target) => ({
+        address: target,
+        available: true,
+        messages: [{ id: "m1", role: "assistant", text: `chat of ${target}`, toolCalls: [] }],
+        hasMore: false,
+        startIndex: 0,
+      }),
+      readBlockedPrompt: async (target) => ({
+        address: target,
+        terminalInstanceId: `inst-${target}`,
+        turn: 1,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      sendMessage: async () => undefined,
+      interrupt: async () => undefined,
+      focus: async (target) => {
+        focusedAddrs.push(target);
+        return { focused: true };
+      },
+      close: async (target) => {
+        closedAddrs.push(target);
+      },
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      expect(app.getState().herdrBlockedCount).toBe(0);
+
+      await app.openOverlay("herdr");
+      await testSetup.renderOnce();
+      const frame = testSetup.captureCharFrame();
+      expect(frame).toContain("[app] *app-claude");
+      expect(frame).toContain("[blog] *blog-codex");
+      expect(frame).not.toContain("后台终端");
+      expect(frame).not.toContain("review-bg-blocked");
+      expect(frame).not.toContain("tmp-worker");
+      expect(app.getState().overlay?.herdrOverview?.terminals.map((t) => t.address)).toEqual([
+        "space-work",
+        "space-idle",
+      ]);
+
+      testSetup.mockInput.pressKey("g");
+      await flush(25);
+      expect(focusedAddrs).toEqual(["space-work"]);
+
+      testSetup.mockInput.pressArrow("down");
+      await flush(15);
+      testSetup.mockInput.pressKey("d");
+      await flush(25);
+      expect(closedAddrs).toEqual(["space-idle"]);
+
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      expect(app.getState().herdrSession?.address).toBe("space-idle");
+
+      onlyHeadless = true;
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.topology_changed" });
+      await app.openOverlay("herdr");
+      await testSetup.renderOnce();
+      const emptyFrame = testSetup.captureCharFrame();
+      expect(emptyFrame).toContain("暂无活跃外部助手");
+      expect(emptyFrame).not.toContain("review-bg-1");
+      expect(emptyFrame).not.toContain("后台终端");
+      expect(app.getState().herdrBlockedCount).toBe(0);
+
+      testSetup.mockInput.pressKey("g");
+      testSetup.mockInput.pressKey("d");
+      await flush(25);
+      expect(focusedAddrs).toEqual(["space-work"]);
+      expect(closedAddrs).toEqual(["space-idle"]);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
 });

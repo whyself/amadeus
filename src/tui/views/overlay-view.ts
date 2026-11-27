@@ -10,7 +10,7 @@ import type { TuiThemeTokens } from "../design/tokens.ts";
 import {
   formatHerdrCompactName,
   getHerdrStatusMeta,
-  isHerdrTerminalInActiveSpace,
+  selectVisibleHerdrOverlayTerminals,
 } from "../state/herdr-session.ts";
 import { sanitizeSingleLine } from "../state/sanitize.ts";
 import type { TuiOverlayKind, TuiOverlayState, TuiState } from "../state/types.ts";
@@ -544,7 +544,8 @@ export function buildOverlayRenderable(params: {
         }),
       );
 
-      if (ov.terminals.length === 0) {
+      const visibleTerminals = selectVisibleHerdrOverlayTerminals(ov);
+      if (visibleTerminals.length === 0) {
         body.add(
           new TextRenderable(ctx, {
             id: "ov-herdr-none",
@@ -558,7 +559,7 @@ export function buildOverlayRenderable(params: {
       const spaceNameById = new Map<string, string>();
       if (richOv.spaces) {
         for (const sp of richOv.spaces) {
-          const safeSpaceName = sanitizeSingleLine(sp.name, 32);
+          const safeSpaceName = sp.name ? sanitizeSingleLine(sp.name, 32) : "";
           if (sp.id && safeSpaceName.length > 0) {
             spaceNameById.set(sp.id, safeSpaceName);
           }
@@ -568,34 +569,22 @@ export function buildOverlayRenderable(params: {
       const rowInnerCols = Math.max(24, dims.cols - 6);
       const connLineCols = estimateDisplayWidth(`● 调度核心已连接  ${machineNames}`);
       const connWrappedLines = Math.max(1, Math.ceil(connLineCols / rowInnerCols));
-      const hasSpaceSessions = ov.terminals.some((t) => isHerdrTerminalInActiveSpace(t));
-      const hasBackgroundTerms = ov.terminals.some((t) => !isHerdrTerminalInActiveSpace(t));
-      const bgHeaderReserve = hasBackgroundTerms ? (hasSpaceSessions ? 2 : 1) : 0;
       const maxVisible = Math.max(
         1,
-        dims.maxHeight - 6 - statusReserve - connWrappedLines - bgHeaderReserve,
+        dims.maxHeight - 6 - statusReserve - connWrappedLines,
       );
-      const herdrWin = computeOverlayWindow(ov.terminals.length, overlay.selectedIndex, maxVisible);
+      const herdrWin = computeOverlayWindow(
+        visibleTerminals.length,
+        overlay.selectedIndex,
+        maxVisible,
+      );
 
       const activeAddr = params.state.herdrSession?.address ?? null;
-      let renderedBackgroundHeader = false;
 
       for (let i = herdrWin.startIdx; i < herdrWin.endIdx; i++) {
-        const term = ov.terminals[i];
+        const term = visibleTerminals[i];
         if (!term) continue;
         const richTerm = term as typeof term & HerdrRichTerminalCompat;
-        const inSpace = isHerdrTerminalInActiveSpace(term);
-        if (!inSpace && !renderedBackgroundHeader) {
-          renderedBackgroundHeader = true;
-          body.add(
-            new TextRenderable(ctx, {
-              id: "ov-herdr-bg-header",
-              marginTop: hasSpaceSessions && i > herdrWin.startIdx ? 1 : 0,
-              content: styledLine([fg(theme.inkMuted)("后台终端")]),
-              wrapMode: "none",
-            }),
-          );
-        }
         const badge = term.managedByCurrentSession ? "*" : "";
         const safeAddr = sanitizeSingleLine(term.address, 32);
         const safeTab =
@@ -607,7 +596,7 @@ export function buildOverlayRenderable(params: {
             : richTerm.spaceId
               ? (spaceNameById.get(richTerm.spaceId) ?? sanitizeSingleLine(richTerm.spaceId, 24))
               : "";
-        const spaceTag = inSpace && rawSpaceName.length > 0 ? `[${rawSpaceName}] ` : "";
+        const spaceTag = rawSpaceName.length > 0 ? `[${rawSpaceName}] ` : "";
         const safeMachine = sanitizeSingleLine(term.machine, 24);
         const localHint =
           typeof richOv.localMachineName === "string"
@@ -649,7 +638,6 @@ export function buildOverlayRenderable(params: {
           statusText,
           stColor,
           term.status === "blocked" ? theme.warningSoft : undefined,
-          inSpace ? theme.ink : theme.inkSecondary,
         );
       }
       break;

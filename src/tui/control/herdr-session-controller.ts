@@ -13,6 +13,7 @@ import {
   HERDR_CHAT_MAX_LIMIT,
   HERDR_CHAT_PAGE_SIZE,
   isHerdrSessionWorking,
+  selectVisibleHerdrOverlayTerminals,
   sortHerdrTerminals,
   wrapHerdrBlockedPromptLines,
 } from "../state/herdr-session.ts";
@@ -217,7 +218,10 @@ export class HerdrSessionController {
     const prevSelectedAddr =
       state.overlay.herdrOverview?.terminals[state.overlay.selectedIndex]?.address ??
       state.herdrSession?.address;
-    const herdrOverview = this.getSortedOverview();
+    const rawOverview = this.getSortedOverview();
+    const herdrOverview = rawOverview
+      ? { ...rawOverview, terminals: selectVisibleHerdrOverlayTerminals(rawOverview) }
+      : null;
     let nextIndex = 0;
     if (herdrOverview && herdrOverview.terminals.length > 0 && prevSelectedAddr) {
       const found = herdrOverview.terminals.findIndex((t) => t.address === prevSelectedAddr);
