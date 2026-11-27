@@ -89,9 +89,12 @@ import type {
   ModelSwitchReconcileApi,
   ModelSwitchResult,
   PendingApprovalView,
+  PluginApproverHandle,
   PluginControlOptions,
   PluginEventSchemaDefinition,
   PluginMeta,
+  PluginRunCommandOptions,
+  PluginSendMessageInput,
   PrefixProvider,
   PrefixRefreshUrgency,
   RecentFileCandidate,
@@ -104,6 +107,7 @@ import type {
   SessionHostConfig,
   SlashCommandDefinition,
   SubscribeOptions,
+  TriggerCancelPredicate,
   TriggerDeliveryMode,
   TriggerDeliveryReceipt,
   TriggerDeliverySettlement,
@@ -148,6 +152,8 @@ interface CommandOrigin {
   readonly isHost: boolean;
   readonly source: string;
   readonly activationSeq: number;
+  readonly invokerPlugin?: string;
+  readonly invokerActivationSeq?: number;
 }
 
 interface ActiveCommandRecord {
@@ -155,6 +161,7 @@ interface ActiveCommandRecord {
   readonly isHost: boolean;
   readonly source: string;
   readonly activationSeq: number;
+  readonly invokerPlugin?: string;
   readonly controller: AbortController;
   promise: Promise<CommandResult> | null;
 }
@@ -166,6 +173,7 @@ interface ManagedPluginEntry {
   enabled: boolean;
   active: boolean;
   activationSeq: number;
+  approverRegistrationClosed: boolean;
   slotDisposers: Disposer[];
   userDisposers: Disposer[];
   revokeWrites: (() => void) | null;
@@ -180,6 +188,19 @@ interface PendingApprovalEntry {
   readonly view: PendingApprovalView;
   settled: boolean;
   readonly resolve: (response: ApprovalResponse) => void;
+}
+
+interface PluginApproverEntry {
+  readonly id: string;
+  readonly pluginName: string;
+  readonly activationSeq: number;
+  readonly approverId: string;
+  active: boolean;
+}
+
+interface TriggerOwner {
+  readonly pluginName: string;
+  readonly activationSeq: number;
 }
 
 interface BufferedTriggerEntry {
@@ -198,6 +219,8 @@ interface BufferedTriggerEntry {
   readonly correlationMeta: JsonObject | undefined;
   readonly shouldCommit: (() => boolean) | undefined;
   readonly onSettled: ((settlement: TriggerDeliverySettlement) => void) | undefined;
+  readonly ownerPlugin: string | undefined;
+  readonly ownerActivationSeq: number | undefined;
   coalescedCount: number;
   settled: boolean;
 }
@@ -323,8 +346,10 @@ interface DeactivationImpact {
 }
 
 const DEFAULT_TRUSTED_CHANNELS: readonly string[] = ["cli", "desktop", "web_local"];
+const PLUGIN_CHANNEL_PREFIX = "plugin:";
 const EMPTY_PLUGIN_META_LIST: readonly PluginMeta[] = Object.freeze([]);
 const EMPTY_PLUGIN_EVENT_LIST: readonly RegisteredPluginEventMeta[] = Object.freeze([]);
+const EMPTY_PENDING_APPROVAL_LIST: readonly PendingApprovalView[] = Object.freeze([]);
 const DEFAULT_TURN_META_TIMEOUT_MS = 3_000;
 const MAX_TURN_META_LINE_CHARS = 512;
 const MAX_TURN_META_TOTAL_CHARS = 4_096;
@@ -357,6 +382,18 @@ const TRIGGER_WRITE_DENY_RULES: readonly DenyRule[] = Object.freeze([
 
 function pluginEventSchemaKey(source: string, topic: string): string {
   return `${source}\0${topic}`;
+}
+
+function formatPluginChannel(pluginName: string): string {
+  return `${PLUGIN_CHANNEL_PREFIX}${pluginName}`;
+}
+
+function assertExternalChannelAllowed(channel: string, operation: string): void {
+  if (channel.startsWith(PLUGIN_CHANNEL_PREFIX)) {
+    throw new Error(
+      `Channel "${channel}" uses reserved prefix "${PLUGIN_CHANNEL_PREFIX}" and cannot be supplied externally to ${operation}.`,
+    );
+  }
 }
 
 function sliceUtf8Bytes(raw: string, maxBytes: number): string {
@@ -396,6 +433,7 @@ function settleTriggerEntryOnce(
   status: TriggerSettlementStatus,
   turnId?: string,
   reason?: string,
+  writeUncertain?: boolean,
 ): void {
   if (entry.settled) return;
   entry.settled = true;
@@ -406,6 +444,7 @@ function settleTriggerEntryOnce(
       status,
       ...(turnId !== undefined ? { turnId } : {}),
       ...(reason !== undefined ? { reason } : {}),
+      ...(writeUncertain === true ? { writeUncertain: true } : {}),
     });
   } catch {
   }
@@ -1004,6 +1043,8 @@ export class DefaultSessionHost implements SessionHost {
   private lastEmittedPluginTurnMeta: readonly string[] | null = null;
 
   private readonly subscribers = new Map<string, SubscriberEntry>();
+  private readonly pluginApprovers = new Map<string, PluginApproverEntry>();
+  private activePreAppendTriggers: BufferedTriggerEntry[] | null = null;
   private readonly pluginListeners = new Set<PluginListenerEntry>();
   private readonly prefixProviders = new Set<PrefixProviderEntry>();
   private readonly turnMetaProviders = new Set<TurnMetaProviderEntry>();
@@ -1192,7 +1233,44 @@ export class DefaultSessionHost implements SessionHost {
     for (const sub of this.subscribers.values()) {
       if (sub.active && sub.canApprove) return true;
     }
+    for (const approver of this.pluginApprovers.values()) {
+      if (approver.active) return true;
+    }
     return false;
+  }
+
+  private hasActivePluginApprover(pluginName: string): boolean {
+    for (const approver of this.pluginApprovers.values()) {
+      if (approver.active && approver.pluginName === pluginName) return true;
+    }
+    return false;
+  }
+
+  private revokePluginApprovers(
+    pluginName: string,
+    reason: string,
+    activationSeq?: number,
+  ): void {
+    let removedAny = false;
+    for (const [id, approver] of [...this.pluginApprovers.entries()]) {
+      if (approver.pluginName !== pluginName) continue;
+      if (activationSeq !== undefined && approver.activationSeq !== activationSeq) continue;
+      if (approver.active) {
+        approver.active = false;
+        removedAny = true;
+      }
+      this.pluginApprovers.delete(id);
+    }
+    if (removedAny && !this.hasActiveApprover()) {
+      this.rejectAllPendingApprovals(reason);
+    }
+  }
+
+  private revokeAllPluginApprovers(): void {
+    for (const [id, approver] of [...this.pluginApprovers.entries()]) {
+      approver.active = false;
+      this.pluginApprovers.delete(id);
+    }
   }
 
   private settleApproval(
@@ -1205,7 +1283,11 @@ export class DefaultSessionHost implements SessionHost {
     entry.settled = true;
     this.pendingApprovals.delete(approvalId);
 
-    if (this.pendingApprovals.size === 0 && this.status === "awaiting_approval") {
+    if (
+      this.pendingApprovals.size === 0 &&
+      this.status === "awaiting_approval" &&
+      !this.stopRequested
+    ) {
       this.setStatus("running");
     }
 
@@ -1355,7 +1437,23 @@ export class DefaultSessionHost implements SessionHost {
   private revokeAllPluginWriteApis(): void {
     this.activePluginActivationRevoker?.();
     for (const entry of this.managedPlugins.values()) {
+      entry.approverRegistrationClosed = true;
       entry.revokeWrites?.();
+    }
+    this.revokeAllPluginApprovers();
+  }
+
+  private maybeReopenApproverRegistration(pluginName: string): void {
+    if (this.stopRequested) return;
+    const targetEntry = this.managedPlugins.get(pluginName);
+    if (!targetEntry || !targetEntry.active) return;
+    const stillPendingDisableOrUnload = this.taskQueue.some(
+      (task) =>
+        (task.kind === "plugin_unload" && task.pluginName === pluginName) ||
+        (task.kind === "plugin_set_enabled" && task.pluginName === pluginName && !task.enabled),
+    );
+    if (!stillPendingDisableOrUnload) {
+      targetEntry.approverRegistrationClosed = false;
     }
   }
 
@@ -1372,6 +1470,16 @@ export class DefaultSessionHost implements SessionHost {
     if (!activeCmd || activeCmd.controller.signal.aborted) {
       return false;
     }
+    if (origin.invokerPlugin !== undefined) {
+      const invokerEntry = this.managedPlugins.get(origin.invokerPlugin);
+      if (
+        !invokerEntry ||
+        !invokerEntry.active ||
+        invokerEntry.activationSeq !== origin.invokerActivationSeq
+      ) {
+        return false;
+      }
+    }
     if (origin.isHost) {
       return true;
     }
@@ -1384,10 +1492,18 @@ export class DefaultSessionHost implements SessionHost {
   }
 
   private rejectQueuedTasksByPluginSource(pluginName: string, reason: string): void {
+    const affectedDisableTargets = new Set<string>();
     for (let i = this.taskQueue.length - 1; i >= 0; i--) {
       const task = this.taskQueue[i];
       if (!task || task.kind === "turn") continue;
-      if (task.origin && !task.origin.isHost && task.origin.source === pluginName) {
+      if (
+        task.origin &&
+        ((!task.origin.isHost && task.origin.source === pluginName) ||
+          task.origin.invokerPlugin === pluginName)
+      ) {
+        if (task.kind === "plugin_set_enabled" && !task.enabled) {
+          affectedDisableTargets.add(task.pluginName);
+        }
         this.taskQueue.splice(i, 1);
         if (!task.settled) {
           task.settled = true;
@@ -1395,19 +1511,36 @@ export class DefaultSessionHost implements SessionHost {
         }
       }
     }
+    for (const targetName of affectedDisableTargets) {
+      this.maybeReopenApproverRegistration(targetName);
+    }
   }
 
   private async deactivatePluginEntry(entry: ManagedPluginEntry): Promise<DeactivationImpact> {
     const touchedTools = entry.toolNames.length > 0;
     const touchedPrefixProviders = entry.prefixProviderCount > 0;
     const touchedTurnMeta = entry.turnMetaProviderCount > 0;
+    const prevActivationSeq = entry.activationSeq;
 
+    entry.approverRegistrationClosed = true;
     entry.revokeWrites?.();
     entry.closeDispose?.();
     entry.revokeWrites = null;
     entry.closeDispose = null;
     entry.active = false;
     entry.activationSeq = 0;
+
+    this.revokePluginApprovers(
+      entry.name,
+      `Approving plugin "${entry.name}" was deactivated.`,
+    );
+    if (prevActivationSeq > 0) {
+      this.cancelPendingTriggersInternal(
+        undefined,
+        `Plugin "${entry.name}" was deactivated.`,
+        { pluginName: entry.name, activationSeq: prevActivationSeq },
+      );
+    }
 
     const slotDisposers = entry.slotDisposers;
     entry.slotDisposers = [];
@@ -1428,7 +1561,7 @@ export class DefaultSessionHost implements SessionHost {
 
     const inflightPromises: Promise<unknown>[] = [];
     for (const cmd of this.activeCommands.values()) {
-      if (!cmd.isHost && cmd.source === entry.name) {
+      if ((!cmd.isHost && cmd.source === entry.name) || cmd.invokerPlugin === entry.name) {
         cmd.controller.abort();
         if (cmd.promise) {
           inflightPromises.push(cmd.promise);
@@ -1470,6 +1603,7 @@ export class DefaultSessionHost implements SessionHost {
     entry.commandNames = [];
     entry.prefixProviderCount = 0;
     entry.turnMetaProviderCount = 0;
+    entry.approverRegistrationClosed = false;
     const activationSeq = ++this.nextActivationSeq;
     entry.activationSeq = activationSeq;
 
@@ -1500,10 +1634,24 @@ export class DefaultSessionHost implements SessionHost {
     };
 
     const isReadAllowed = (): boolean => !writeRevoked && entry.activationSeq === activationSeq;
+    const pluginChannel = formatPluginChannel(pluginName);
+    const triggerOwner: TriggerOwner = { pluginName, activationSeq };
+
+    const assertRuntimeActionAllowed = (method: string): void => {
+      if (writeRevoked || this.stopRequested || entry.activationSeq !== activationSeq) {
+        throw new Error(`Plugin "${pluginName}" runtime API "${method}" has been revoked.`);
+      }
+      if (!committed || !isStarted() || !entry.active) {
+        throw new Error(
+          `Plugin "${pluginName}" cannot call "${method}" before setup() commits and SessionHost is ready.`,
+        );
+      }
+    };
 
     const api: HostExtensionApi = {
       pluginName,
       startSignal: signal,
+      pluginChannel,
       registerTool: (tool: ToolDefinition) => {
         assertRegistrationAllowed("registerTool");
         const toolName = tool.name;
@@ -1657,6 +1805,10 @@ export class DefaultSessionHost implements SessionHost {
         }
         this.emitEvent(event, guard);
       },
+      getHostStatus: () => {
+        if (!isReadAllowed()) return "disposed";
+        return this.status;
+      },
       listPlugins: () => {
         if (!isReadAllowed()) return EMPTY_PLUGIN_META_LIST;
         return this.listPlugins();
@@ -1684,6 +1836,139 @@ export class DefaultSessionHost implements SessionHost {
       onDispose: (cleanup) => {
         if (disposeClosed) return;
         entry.userDisposers.push(cleanup);
+      },
+      sendMessage: (input: PluginSendMessageInput) => {
+        try {
+          assertRuntimeActionAllowed("sendMessage");
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        return this.enqueueTurnMessage(
+          {
+            text: input.text,
+            ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+            ...(input.correlationMeta !== undefined
+              ? { correlationMeta: input.correlationMeta }
+              : {}),
+            ...(input.turnPolicy !== undefined ? { turnPolicy: input.turnPolicy } : {}),
+            ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}),
+            channel: pluginChannel,
+          },
+          { skipInlineExpand: false, allowPluginChannel: true },
+        );
+      },
+      runCommand: (
+        rawName: string,
+        rawArgs = "",
+        options?: PluginRunCommandOptions,
+      ) => {
+        try {
+          assertRuntimeActionAllowed("runCommand");
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        return this.runCommandInternal(
+          rawName,
+          rawArgs,
+          {
+            channel: pluginChannel,
+            ...(options?.requestId !== undefined ? { requestId: options.requestId } : {}),
+          },
+          true,
+          pluginName,
+        );
+      },
+      abort: () => {
+        if (
+          writeRevoked ||
+          this.stopRequested ||
+          !committed ||
+          !isStarted() ||
+          !entry.active ||
+          entry.activationSeq !== activationSeq
+        ) {
+          return;
+        }
+        this.abort();
+      },
+      registerApprover: (): PluginApproverHandle => {
+        assertRuntimeActionAllowed("registerApprover");
+        if (entry.approverRegistrationClosed) {
+          throw new Error(
+            `Plugin "${pluginName}" cannot register an approver while deactivation or unloading is pending.`,
+          );
+        }
+        if (
+          this.status === "created" ||
+          this.status === "starting" ||
+          this.status === "stopping" ||
+          this.status === "recovery_required" ||
+          this.status === "disposed"
+        ) {
+          throw new Error(
+            `Cannot registerApprover while SessionHost is in status "${this.status}".`,
+          );
+        }
+        const approverKey = crypto.randomUUID();
+        const approverEntry: PluginApproverEntry = {
+          id: approverKey,
+          pluginName,
+          activationSeq,
+          approverId: pluginChannel,
+          active: true,
+        };
+        this.pluginApprovers.set(approverKey, approverEntry);
+        return Object.freeze({
+          approverId: pluginChannel,
+          resolveApproval: (approvalId: string, response: ApprovalResponse): boolean => {
+            if (
+              !approverEntry.active ||
+              writeRevoked ||
+              entry.activationSeq !== activationSeq
+            ) {
+              return false;
+            }
+            return this.settleApproval(approvalId, response, approverEntry.approverId);
+          },
+          listPendingApprovals: (): readonly PendingApprovalView[] => {
+            if (!approverEntry.active || !isReadAllowed()) {
+              return EMPTY_PENDING_APPROVAL_LIST;
+            }
+            return Object.freeze([...this.pendingApprovals.values()].map((item) => item.view));
+          },
+          dispose: (): void => {
+            if (!approverEntry.active) return;
+            approverEntry.active = false;
+            this.pluginApprovers.delete(approverKey);
+            if (!this.hasActiveApprover()) {
+              this.rejectAllPendingApprovals("All interactive approval subscribers disconnected.");
+            }
+          },
+        });
+      },
+      enqueueTrigger: (input: EnqueueTriggerInput) => {
+        try {
+          assertRuntimeActionAllowed("enqueueTrigger");
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        return this.enqueueTriggerInternal(input, triggerOwner);
+      },
+      cancelPendingTriggers: (predicate?: TriggerCancelPredicate, reason?: string) => {
+        if (
+          writeRevoked ||
+          !committed ||
+          !isStarted() ||
+          !entry.active ||
+          entry.activationSeq !== activationSeq
+        ) {
+          return 0;
+        }
+        return this.cancelPendingTriggersInternal(
+          predicate,
+          reason ?? `Pending trigger cancelled by plugin "${pluginName}".`,
+          triggerOwner,
+        );
       },
     };
 
@@ -1908,6 +2193,7 @@ export class DefaultSessionHost implements SessionHost {
             enabled: !initiallyDisabled,
             active: false,
             activationSeq: 0,
+            approverRegistrationClosed: false,
             slotDisposers: [],
             userDisposers: [],
             revokeWrites: null,
@@ -2178,6 +2464,12 @@ export class DefaultSessionHost implements SessionHost {
   }
 
   private evaluateTriggerValidity(entry: BufferedTriggerEntry): boolean {
+    if (entry.ownerPlugin !== undefined) {
+      const managed = this.managedPlugins.get(entry.ownerPlugin);
+      if (!managed || !managed.active || managed.activationSeq !== entry.ownerActivationSeq) {
+        return false;
+      }
+    }
     if (!entry.shouldCommit) return true;
     try {
       return entry.shouldCommit();
@@ -2220,6 +2512,15 @@ export class DefaultSessionHost implements SessionHost {
       if (!entry || entry.settled) continue;
       if (entry.expiresAtMs <= nowMs) {
         settleTriggerEntryOnce(entry, "expired", undefined, "Trigger expired before turn persisted.");
+        continue;
+      }
+      if (!this.evaluateTriggerValidity(entry)) {
+        settleTriggerEntryOnce(
+          entry,
+          "cancelled",
+          undefined,
+          "Trigger rule or plugin was revoked before turn persisted.",
+        );
         continue;
       }
       if (this.pendingTriggerBuffer.length >= MAX_PENDING_TRIGGER_BUFFER) {
@@ -2352,6 +2653,9 @@ export class DefaultSessionHost implements SessionHost {
         await this.executeTurnTask(next);
       } else {
         if (next.origin && !this.isCommandOriginStillValid(next.origin)) {
+          if (next.kind === "plugin_set_enabled" && !next.enabled) {
+            this.maybeReopenApproverRegistration(next.pluginName);
+          }
           if (!next.settled) {
             next.settled = true;
             next.reject(
@@ -2490,7 +2794,7 @@ export class DefaultSessionHost implements SessionHost {
 
       for (const req of stagedReplacements) {
         for (const cmd of this.activeCommands.values()) {
-          if (!cmd.isHost && cmd.source === req.pluginName) {
+          if ((!cmd.isHost && cmd.source === req.pluginName) || cmd.invokerPlugin === req.pluginName) {
             throw new Error(
               `Cannot switch model while plugin "${req.pluginName}" is executing an in-flight command that requires replacing it.`,
             );
@@ -2515,6 +2819,7 @@ export class DefaultSessionHost implements SessionHost {
             enabled: oldEntry.enabled,
             active: false,
             activationSeq: oldEntry.activationSeq,
+            approverRegistrationClosed: false,
             slotDisposers: [],
             userDisposers: [],
             revokeWrites: null,
@@ -2651,6 +2956,7 @@ export class DefaultSessionHost implements SessionHost {
           enabled: true,
           active: false,
           activationSeq: 0,
+          approverRegistrationClosed: false,
           slotDisposers: [],
           userDisposers: [],
           revokeWrites: null,
@@ -3061,6 +3367,9 @@ export class DefaultSessionHost implements SessionHost {
     let claimedTriggers: BufferedTriggerEntry[] = isStandaloneTrigger
       ? [...(task.standaloneTriggers ?? [])]
       : [];
+    if (claimedTriggers.length > 0) {
+      this.activePreAppendTriggers = claimedTriggers;
+    }
     let triggersCommitted = false;
     const committedDeliveryIds: string[] = [];
 
@@ -3187,9 +3496,13 @@ export class DefaultSessionHost implements SessionHost {
 
       if (!isStandaloneTrigger && trusted) {
         claimedTriggers = this.takeBufferedTriggers(turnNow.getTime(), "all");
+        this.activePreAppendTriggers = claimedTriggers.length > 0 ? claimedTriggers : null;
       } else if (isStandaloneTrigger) {
         const validStandalone: BufferedTriggerEntry[] = [];
         for (const entry of claimedTriggers) {
+          if (entry.settled) {
+            continue;
+          }
           if (entry.expiresAtMs <= turnNow.getTime()) {
             settleTriggerEntryOnce(entry, "expired", task.turnId, "Trigger expired before turn persisted.");
           } else if (!this.evaluateTriggerValidity(entry)) {
@@ -3204,6 +3517,7 @@ export class DefaultSessionHost implements SessionHost {
           }
         }
         claimedTriggers = validStandalone;
+        this.activePreAppendTriggers = claimedTriggers.length > 0 ? claimedTriggers : null;
         if (claimedTriggers.length === 0) {
           outcome = "cancelled";
           return;
@@ -3269,8 +3583,66 @@ export class DefaultSessionHost implements SessionHost {
         }
       }
 
+      if (controller.signal.aborted || this.stopRequested) {
+        outcome = "aborted";
+        return;
+      }
+
+      let payloadToAppend = pendingUserPayload;
+      if (claimedTriggers.length > 0) {
+        const nowBeforeAppendMs = this.now().getTime();
+        const validBeforeAppend: BufferedTriggerEntry[] = [];
+        let changedBeforeAppend = false;
+        for (const entry of claimedTriggers) {
+          if (entry.settled) {
+            changedBeforeAppend = true;
+            continue;
+          }
+          if (entry.expiresAtMs <= nowBeforeAppendMs) {
+            changedBeforeAppend = true;
+            settleTriggerEntryOnce(
+              entry,
+              "expired",
+              task.turnId,
+              "Trigger expired before turn persisted.",
+            );
+          } else if (!this.evaluateTriggerValidity(entry)) {
+            changedBeforeAppend = true;
+            settleTriggerEntryOnce(
+              entry,
+              "cancelled",
+              task.turnId,
+              "Trigger rule or plugin was revoked before turn persisted.",
+            );
+          } else if (entry.settled) {
+            changedBeforeAppend = true;
+          } else {
+            validBeforeAppend.push(entry);
+          }
+        }
+        if (changedBeforeAppend) {
+          claimedTriggers = validBeforeAppend;
+          if (isStandaloneTrigger && claimedTriggers.length === 0) {
+            outcome = "cancelled";
+            return;
+          }
+          const refreshedSignals =
+            claimedTriggers.length > 0 ? claimedTriggers.map(toSystemTriggerSignal) : undefined;
+          const { attachedTriggers: _droppedTriggers, ...payloadRest } = pendingUserPayload;
+          payloadToAppend = {
+            ...payloadRest,
+            ...(refreshedSignals !== undefined ? { attachedTriggers: refreshedSignals } : {}),
+          };
+        }
+        if (controller.signal.aborted || this.stopRequested) {
+          outcome = "aborted";
+          return;
+        }
+      }
+
+      this.activePreAppendTriggers = null;
       try {
-        await this.store.append(pendingUserPayload, { ts: turnTs });
+        await this.store.append(payloadToAppend, { ts: turnTs });
         triggersCommitted = true;
         for (const entry of claimedTriggers) {
           committedDeliveryIds.push(entry.deliveryId);
@@ -3288,7 +3660,7 @@ export class DefaultSessionHost implements SessionHost {
         this.activeTurnWriteFailed = true;
         const detail = writeError instanceof Error ? writeError.message : String(writeError);
         for (const entry of claimedTriggers) {
-          settleTriggerEntryOnce(entry, "failed", task.turnId, detail);
+          settleTriggerEntryOnce(entry, "failed", task.turnId, detail, true);
         }
         this.enterRecoveryRequired(`Failed to append user_message: ${detail}`);
         outcome = "failed";
@@ -3598,6 +3970,7 @@ export class DefaultSessionHost implements SessionHost {
         });
       }
     } finally {
+      this.activePreAppendTriggers = null;
       if (!triggersCommitted && claimedTriggers.length > 0) {
         if (this.stopRequested || this.status === "recovery_required") {
           const settleStatus: TriggerSettlementStatus =
@@ -3635,7 +4008,7 @@ export class DefaultSessionHost implements SessionHost {
 
   private enqueueTurnMessage(
     input: SendMessageInput,
-    options: { readonly skipInlineExpand: boolean },
+    options: { readonly skipInlineExpand: boolean; readonly allowPluginChannel?: boolean },
   ): Promise<SendMessageReceipt> {
     if (
       this.status === "created" ||
@@ -3647,6 +4020,15 @@ export class DefaultSessionHost implements SessionHost {
       return Promise.reject(
         new Error(`Cannot sendMessage while SessionHost is in status "${this.status}".`),
       );
+    }
+
+    const channel = input.channel?.trim() || "cli";
+    if (!options.allowPluginChannel) {
+      try {
+        assertExternalChannelAllowed(channel, "sendMessage");
+      } catch (error) {
+        return Promise.reject(error);
+      }
     }
 
     let safeCorrelationMeta: JsonObject | undefined;
@@ -3666,7 +4048,6 @@ export class DefaultSessionHost implements SessionHost {
     }
 
     const turnId = crypto.randomUUID();
-    const channel = input.channel?.trim() || "cli";
     const deliveryMode = input.deliveryMode ?? "queue";
     const isBusy =
       this.status === "running" ||
@@ -3715,6 +4096,13 @@ export class DefaultSessionHost implements SessionHost {
   }
 
   enqueueTrigger(input: EnqueueTriggerInput): Promise<TriggerDeliveryReceipt> {
+    return this.enqueueTriggerInternal(input);
+  }
+
+  private enqueueTriggerInternal(
+    input: EnqueueTriggerInput,
+    owner?: TriggerOwner,
+  ): Promise<TriggerDeliveryReceipt> {
     if (
       this.status === "created" ||
       this.status === "starting" ||
@@ -3768,9 +4156,12 @@ export class DefaultSessionHost implements SessionHost {
       input.ttlMs !== undefined && Number.isFinite(input.ttlMs) && input.ttlMs > 0
         ? Math.floor(input.ttlMs)
         : DEFAULT_TRIGGER_BUFFER_TTL_MS;
+    const ownerScope = owner
+      ? `${PLUGIN_CHANNEL_PREFIX}${owner.pluginName}#${owner.activationSeq}`
+      : "external";
     const mergeKey =
       input.coalesceKey !== undefined || input.groupKey !== undefined
-        ? `${input.ruleId}\0${input.coalesceKey ?? ""}\0${input.groupKey ?? ""}`
+        ? `${ownerScope}\0${input.ruleId}\0${input.coalesceKey ?? ""}\0${input.groupKey ?? ""}`
         : undefined;
 
     const entry: BufferedTriggerEntry = {
@@ -3789,6 +4180,8 @@ export class DefaultSessionHost implements SessionHost {
       correlationMeta: safeCorrelationMeta,
       shouldCommit: input.shouldCommit,
       onSettled: input.onSettled,
+      ownerPlugin: owner?.pluginName,
+      ownerActivationSeq: owner?.activationSeq,
       coalescedCount: 1,
       settled: false,
     };
@@ -3879,15 +4272,26 @@ export class DefaultSessionHost implements SessionHost {
   }
 
   cancelPendingTriggers(
-    predicate?: (meta: { readonly deliveryId: string; readonly ruleId: string }) => boolean,
+    predicate?: TriggerCancelPredicate,
     reason = "Pending trigger cancelled by caller.",
   ): number {
+    return this.cancelPendingTriggersInternal(predicate, reason);
+  }
+
+  private cancelPendingTriggersInternal(
+    predicate?: TriggerCancelPredicate,
+    reason = "Pending trigger cancelled by caller.",
+    owner?: TriggerOwner,
+  ): number {
     const match = predicate ?? (() => true);
+    const matchesOwner = (entry: BufferedTriggerEntry): boolean =>
+      owner === undefined ||
+      (entry.ownerPlugin === owner.pluginName && entry.ownerActivationSeq === owner.activationSeq);
     let cancelledCount = 0;
 
     for (let i = this.pendingTriggerBuffer.length - 1; i >= 0; i--) {
       const entry = this.pendingTriggerBuffer[i];
-      if (!entry) continue;
+      if (!entry || !matchesOwner(entry)) continue;
       if (match({ deliveryId: entry.deliveryId, ruleId: entry.ruleId })) {
         this.pendingTriggerBuffer.splice(i, 1);
         settleTriggerEntryOnce(entry, "cancelled", undefined, reason);
@@ -3903,7 +4307,7 @@ export class DefaultSessionHost implements SessionHost {
       const surviving: BufferedTriggerEntry[] = [];
       let changed = false;
       for (const entry of task.standaloneTriggers) {
-        if (match({ deliveryId: entry.deliveryId, ruleId: entry.ruleId })) {
+        if (matchesOwner(entry) && match({ deliveryId: entry.deliveryId, ruleId: entry.ruleId })) {
           settleTriggerEntryOnce(entry, "cancelled", task.turnId, reason);
           cancelledCount += 1;
           changed = true;
@@ -3917,6 +4321,16 @@ export class DefaultSessionHost implements SessionHost {
         this.finishTurnOnce(task, "cancelled");
       } else {
         this.taskQueue[i] = { ...task, standaloneTriggers: surviving };
+      }
+    }
+
+    if (this.activePreAppendTriggers) {
+      for (const entry of this.activePreAppendTriggers) {
+        if (entry.settled || !matchesOwner(entry)) continue;
+        if (match({ deliveryId: entry.deliveryId, ruleId: entry.ruleId })) {
+          settleTriggerEntryOnce(entry, "cancelled", this.activeTurnId ?? undefined, reason);
+          cancelledCount += 1;
+        }
       }
     }
 
@@ -3962,10 +4376,20 @@ export class DefaultSessionHost implements SessionHost {
     return this.commands.list();
   }
 
-  async runCommand(
+  runCommand(
     rawName: string,
     rawArgs = "",
     options?: RunCommandOptions,
+  ): Promise<CommandResult> {
+    return this.runCommandInternal(rawName, rawArgs, options, false);
+  }
+
+  private async runCommandInternal(
+    rawName: string,
+    rawArgs = "",
+    options?: RunCommandOptions,
+    allowPluginChannel = false,
+    invokerPlugin?: string,
   ): Promise<CommandResult> {
     if (
       this.status === "created" ||
@@ -3979,6 +4403,9 @@ export class DefaultSessionHost implements SessionHost {
 
     const name = rawName.trim().replace(/^\/+/, "");
     const channel = options?.channel?.trim() || "cli";
+    if (!allowPluginChannel) {
+      assertExternalChannelAllowed(channel, "runCommand");
+    }
     const trusted = this.isTrustedChannel(channel);
     const registered = this.commands.getEntry(name);
 
@@ -4023,17 +4450,26 @@ export class DefaultSessionHost implements SessionHost {
       isHost,
       source,
       activationSeq: cmdActivationSeq,
+      ...(invokerPlugin !== undefined ? { invokerPlugin } : {}),
       controller: cmdController,
       promise: null,
     };
     this.activeCommands.set(commandId, record);
 
     let commandFinished = false;
+    const invokerEntry =
+      invokerPlugin !== undefined ? this.managedPlugins.get(invokerPlugin) : undefined;
     const origin: CommandOrigin = {
       commandId,
       isHost,
       source,
       activationSeq: cmdActivationSeq,
+      ...(invokerPlugin !== undefined
+        ? {
+            invokerPlugin,
+            invokerActivationSeq: invokerEntry?.activationSeq ?? 0,
+          }
+        : {}),
     };
 
     const assertCommandActive = (): void => {
@@ -4087,7 +4523,7 @@ export class DefaultSessionHost implements SessionHost {
             },
             setPermissionMode: (mode) => {
               assertCommandActive();
-              this.setPermissionMode(mode, channel);
+              this.setPermissionModeInternal(mode, channel, true);
             },
             compact: () => {
               assertCommandActive();
@@ -4100,24 +4536,29 @@ export class DefaultSessionHost implements SessionHost {
             },
             setPluginEnabled: (pluginName, enabled) => {
               assertCommandActive();
-              if (!isHost && pluginName.trim() === source && !enabled) {
+              const trimmedTarget = pluginName.trim();
+              if (
+                !enabled &&
+                ((!isHost && trimmedTarget === source) ||
+                  (invokerPlugin !== undefined && trimmedTarget === invokerPlugin))
+              ) {
                 return Promise.reject(
-                  new Error(`Plugin "${source}" cannot disable itself from inside its own command.`),
+                  new Error(`Plugin "${trimmedTarget}" cannot disable itself from inside its own command.`),
                 );
               }
-              return this.enqueuePluginSetEnabled(pluginName, enabled, { channel }, origin);
+              return this.enqueuePluginSetEnabled(pluginName, enabled, { channel }, origin, true);
             },
             switchModel: (profileId, effort) => {
               assertCommandActive();
-              return this.enqueueModelSwitchProfile(profileId, effort, { channel }, origin);
+              return this.enqueueModelSwitchProfile(profileId, effort, { channel }, origin, true);
             },
             setReasoningEffort: (effort) => {
               assertCommandActive();
-              return this.enqueueModelSwitchEffort(effort, { channel }, origin);
+              return this.enqueueModelSwitchEffort(effort, { channel }, origin, true);
             },
             reloadModels: () => {
               assertCommandActive();
-              return this.enqueueModelReload({ channel }, origin);
+              return this.enqueueModelReload({ channel }, origin, true);
             },
           };
           const outcome = await def.execute(rawArgs, ctx);
@@ -4156,7 +4597,7 @@ export class DefaultSessionHost implements SessionHost {
             ...(outcome.attachments ? { attachments: outcome.attachments } : {}),
             channel,
           },
-          { skipInlineExpand: true },
+          { skipInlineExpand: true, allowPluginChannel },
         );
         return {
           ok: true,
@@ -4194,8 +4635,10 @@ export class DefaultSessionHost implements SessionHost {
     limit = 20,
     channel = "cli",
   ): Promise<readonly RecentFileCandidate[]> {
-    if (!this.isTrustedChannel(channel)) {
-      throw new Error(`Channel "${channel}" is not allowed to list host files.`);
+    const normalizedChannel = channel.trim();
+    assertExternalChannelAllowed(normalizedChannel, "listRecentFiles");
+    if (!this.isTrustedChannel(normalizedChannel)) {
+      throw new Error(`Channel "${normalizedChannel}" is not allowed to list host files.`);
     }
     const segments = await this.store.loadAllSegments();
     return extractRecentFilesFromSegments(segments, this.config.pathPolicy ?? {}, query, limit);
@@ -4228,7 +4671,14 @@ export class DefaultSessionHost implements SessionHost {
     );
   }
 
-  private assertPluginControlAllowed(operation: string, channel: string): void {
+  private assertPluginControlAllowed(
+    operation: string,
+    channel: string,
+    allowPluginChannel = false,
+  ): void {
+    if (!allowPluginChannel) {
+      assertExternalChannelAllowed(channel, operation);
+    }
     if (
       this.status === "created" ||
       this.status === "starting" ||
@@ -4276,6 +4726,16 @@ export class DefaultSessionHost implements SessionHost {
     } catch (error) {
       return Promise.reject(error);
     }
+    const targetEntry = this.managedPlugins.get(pluginName);
+    if (targetEntry && targetEntry.active) {
+      targetEntry.approverRegistrationClosed = true;
+    }
+    if (this.hasActivePluginApprover(pluginName)) {
+      this.revokePluginApprovers(
+        pluginName,
+        `Approving plugin "${pluginName}" is unloading.`,
+      );
+    }
     const prefixRefresh = options?.prefixRefresh ?? "next_turn";
     return new Promise<boolean>((resolve, reject) => {
       this.taskQueue.push({
@@ -4295,13 +4755,26 @@ export class DefaultSessionHost implements SessionHost {
     enabled: boolean,
     options?: PluginControlOptions,
     origin?: CommandOrigin,
+    allowPluginChannel = false,
   ): Promise<boolean> {
     const channel = options?.channel?.trim() || "cli";
     try {
-      this.assertPluginControlAllowed("setPluginEnabled", channel);
+      this.assertPluginControlAllowed("setPluginEnabled", channel, allowPluginChannel);
       assertValidPluginName(pluginName);
     } catch (error) {
       return Promise.reject(error);
+    }
+    if (!enabled) {
+      const targetEntry = this.managedPlugins.get(pluginName);
+      if (targetEntry && targetEntry.active) {
+        targetEntry.approverRegistrationClosed = true;
+      }
+      if (this.hasActivePluginApprover(pluginName)) {
+        this.revokePluginApprovers(
+          pluginName,
+          `Approving plugin "${pluginName}" is being disabled.`,
+        );
+      }
     }
     const prefixRefresh = options?.prefixRefresh ?? "next_turn";
     return new Promise<boolean>((resolve, reject) => {
@@ -4327,7 +4800,14 @@ export class DefaultSessionHost implements SessionHost {
     return this.enqueuePluginSetEnabled(pluginName, enabled, options);
   }
 
-  private assertModelControlAllowed(action: string, channel: string): void {
+  private assertModelControlAllowed(
+    action: string,
+    channel: string,
+    allowPluginChannel = false,
+  ): void {
+    if (!allowPluginChannel) {
+      assertExternalChannelAllowed(channel, action);
+    }
     if (!this.isTrustedChannel(channel)) {
       throw new Error(`Channel "${channel}" is not allowed to call ${action}.`);
     }
@@ -4357,12 +4837,13 @@ export class DefaultSessionHost implements SessionHost {
     effort?: ReasoningEffort,
     options?: ModelSwitchOptions,
     origin?: CommandOrigin,
+    allowPluginChannel = false,
   ): Promise<ModelSwitchResult> {
     const channel = options?.channel?.trim() || "cli";
     const trimmedId = profileId.trim();
     const trimmedEffort = effort?.trim();
     try {
-      this.assertModelControlAllowed("switchModel", channel);
+      this.assertModelControlAllowed("switchModel", channel, allowPluginChannel);
       if (trimmedId.length === 0) {
         throw new Error("Model profile id must be a non-empty string.");
       }
@@ -4390,11 +4871,12 @@ export class DefaultSessionHost implements SessionHost {
     effort: ReasoningEffort,
     options?: ModelSwitchOptions,
     origin?: CommandOrigin,
+    allowPluginChannel = false,
   ): Promise<ModelSwitchResult> {
     const channel = options?.channel?.trim() || "cli";
     const trimmedEffort = effort.trim();
     try {
-      this.assertModelControlAllowed("setReasoningEffort", channel);
+      this.assertModelControlAllowed("setReasoningEffort", channel, allowPluginChannel);
       if (trimmedEffort.length === 0) {
         throw new Error("Reasoning effort must be a non-empty string.");
       }
@@ -4418,10 +4900,11 @@ export class DefaultSessionHost implements SessionHost {
   private enqueueModelReload(
     options?: ModelSwitchOptions,
     origin?: CommandOrigin,
+    allowPluginChannel = false,
   ): Promise<readonly ModelProfileSummary[]> {
     const channel = options?.channel?.trim() || "cli";
     try {
-      this.assertModelControlAllowed("reloadModels", channel);
+      this.assertModelControlAllowed("reloadModels", channel, allowPluginChannel);
     } catch (error) {
       return Promise.reject(error);
     }
@@ -4490,8 +4973,20 @@ export class DefaultSessionHost implements SessionHost {
   }
 
   setPermissionMode(mode: PermissionMode, channel = "cli"): void {
-    if (!this.isTrustedChannel(channel)) {
-      throw new Error(`Channel "${channel}" is not allowed to change permission mode.`);
+    this.setPermissionModeInternal(mode, channel, false);
+  }
+
+  private setPermissionModeInternal(
+    mode: PermissionMode,
+    channel: string,
+    allowPluginChannel: boolean,
+  ): void {
+    const normalizedChannel = channel.trim();
+    if (!allowPluginChannel) {
+      assertExternalChannelAllowed(normalizedChannel, "setPermissionMode");
+    }
+    if (!this.isTrustedChannel(normalizedChannel)) {
+      throw new Error(`Channel "${normalizedChannel}" is not allowed to change permission mode.`);
     }
     this.permissions.setMode(mode);
   }
@@ -4508,6 +5003,11 @@ export class DefaultSessionHost implements SessionHost {
     const approverId = canApprove ? options.approverId.trim() : undefined;
     if (canApprove && (!approverId || approverId.length === 0)) {
       throw new Error("Approving subscription requires a non-empty approverId.");
+    }
+    if (canApprove && approverId && approverId.startsWith(PLUGIN_CHANNEL_PREFIX)) {
+      throw new Error(
+        `Approver id "${approverId}" uses reserved prefix "${PLUGIN_CHANNEL_PREFIX}" and cannot be used externally.`,
+      );
     }
 
     const id = crypto.randomUUID();

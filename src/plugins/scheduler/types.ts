@@ -103,6 +103,7 @@ export interface SchedulerRuleBase {
   readonly lastRunStatus?: string;
   readonly lastError?: string;
   readonly inFlightDeliveryId?: string;
+  readonly lastCommittedDeliveryId?: string;
   readonly nextRunAt?: string;
 }
 

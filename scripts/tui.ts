@@ -363,7 +363,6 @@ async function main(): Promise<void> {
   let mcpHandle: McpPluginHandle | null = null;
   let herdrHandle: HerdrPluginHandle | null = null;
   let schedulerHandle: SchedulerHandle | null = null;
-  let detachScheduler: (() => void) | null = null;
 
   mindHandle = createMindPluginWithHandle({
     dataDir: mindDataDir,
@@ -511,8 +510,6 @@ async function main(): Promise<void> {
   const stopHostOnce = (): Promise<void> => {
     if (hostStopPromise) return hostStopPromise;
     hostStopPromise = (async () => {
-      detachScheduler?.();
-      detachScheduler = null;
       try {
         host.abort();
       } catch {
@@ -620,9 +617,6 @@ async function main(): Promise<void> {
       preferencesStore,
       terminalStdout: process.stdout,
       reducedMotion,
-      onBeforeStartHost: () => {
-        detachScheduler = schedulerBundle.attachHost(host);
-      },
       onPrepareExit: () => {
         void stopHostOnce();
       },

@@ -64,6 +64,7 @@ export interface TriggerDeliverySettlement {
   readonly status: TriggerSettlementStatus;
   readonly turnId?: string;
   readonly reason?: string;
+  readonly writeUncertain?: boolean;
 }
 
 export interface EnqueueTriggerInput {
@@ -90,6 +91,11 @@ export interface TriggerDeliveryReceipt {
   readonly disposition: TriggerDeliveryDisposition;
   readonly turnId?: string;
 }
+
+export type TriggerCancelPredicate = (meta: {
+  readonly deliveryId: string;
+  readonly ruleId: string;
+}) => boolean;
 
 export interface PluginEventSchemaDefinition {
   readonly topic: string;
@@ -133,6 +139,8 @@ export interface SendMessageInput {
   readonly turnPolicy?: TurnTightenPolicy;
   readonly deliveryMode?: SendDeliveryMode;
 }
+
+export type PluginSendMessageInput = Omit<SendMessageInput, "channel">;
 
 export interface SendMessageReceipt {
   readonly turnId: string;
@@ -196,6 +204,8 @@ export interface RunCommandOptions {
   readonly channel?: string;
   readonly requestId?: string;
 }
+
+export type PluginRunCommandOptions = Omit<RunCommandOptions, "channel">;
 
 export interface ActiveModelSnapshot {
   readonly profileId: string;
@@ -454,8 +464,16 @@ export interface HostSubscription {
   readonly resolveApproval?: (approvalId: string, response: ApprovalResponse) => boolean;
 }
 
+export interface PluginApproverHandle {
+  readonly approverId: string;
+  readonly resolveApproval: (approvalId: string, response: ApprovalResponse) => boolean;
+  readonly listPendingApprovals: () => readonly PendingApprovalView[];
+  readonly dispose: () => void;
+}
+
 export interface HostExtensionApi extends PluginApi {
   readonly startSignal: AbortSignal;
+  readonly pluginChannel: string;
   registerCommand(command: SlashCommandDefinition): void;
   registerPrefixProvider(provider: PrefixProvider): void;
   registerTurnMetaProvider(provider: TurnMetaProvider): void;
@@ -463,11 +481,22 @@ export interface HostExtensionApi extends PluginApi {
   invalidatePrefix(urgency: PrefixRefreshUrgency): void;
   notify(notification: Omit<HostNotification, "source">): void;
   emitPluginEvent(topic: string, payload?: JsonObject): void;
+  getHostStatus(): HostLifecycleStatus;
   listPlugins(): readonly PluginMeta[];
   listPluginEvents(): readonly RegisteredPluginEventMeta[];
   readEvents(): Promise<readonly SessionEvent[]>;
   readSegments(options?: ReadSegmentsOptions): Promise<readonly SessionSegmentEvents[]>;
   onHostEvent(listener: (event: HostEvent) => Promise<void> | void): void;
+  sendMessage(input: PluginSendMessageInput): Promise<SendMessageReceipt>;
+  runCommand(
+    rawName: string,
+    rawArgs?: string,
+    options?: PluginRunCommandOptions,
+  ): Promise<CommandResult>;
+  abort(): void;
+  registerApprover(): PluginApproverHandle;
+  enqueueTrigger(input: EnqueueTriggerInput): Promise<TriggerDeliveryReceipt>;
+  cancelPendingTriggers(predicate?: TriggerCancelPredicate, reason?: string): number;
 }
 
 export interface HostPlugin {
@@ -513,10 +542,7 @@ export interface SessionHost {
 
   sendMessage(input: SendMessageInput): Promise<SendMessageReceipt>;
   enqueueTrigger(input: EnqueueTriggerInput): Promise<TriggerDeliveryReceipt>;
-  cancelPendingTriggers(
-    predicate?: (meta: { readonly deliveryId: string; readonly ruleId: string }) => boolean,
-    reason?: string,
-  ): number;
+  cancelPendingTriggers(predicate?: TriggerCancelPredicate, reason?: string): number;
   abort(): void;
   compact(): Promise<PressureReliefResult>;
 

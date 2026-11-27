@@ -4568,4 +4568,779 @@ describe("SessionHost 审核回归防线（P0/P1/P2）", () => {
       await dirs.cleanup();
     }
   });
+
+  test("插件运行期通道能力强绑定 plugin:<name> 防伪造、保留外侧命名空间并复用 trustedChannels 提权", async () => {
+    const dirs = await createTempEnv();
+    try {
+      await mkdir(dirs.workspaceDir, { recursive: true });
+      const localFile = path.join(dirs.workspaceDir, "secret-note.txt");
+      await Bun.write(localFile, "LOCAL_FILE_PAYLOAD");
+
+      const apiBox: { api: HostExtensionApi | null } = { api: null };
+      const feishuPlugin: HostPlugin = {
+        name: "feishu",
+        setup(api) {
+          apiBox.api = api;
+          api.registerTool({
+            name: "write_note",
+            description: "write note",
+            inputSchema: { type: "object", properties: {} },
+            riskLevel: "local_write",
+            concurrencySafe: false,
+            execute: async () => "note_written",
+          });
+        },
+      };
+
+      const { provider: provider1 } = createScriptedProvider([
+        () =>
+          yieldChunks([
+            { type: "tool_call_delta", index: 0, id: "c1", name: "write_note", argumentsDelta: "{}" },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("after denied")),
+      ]);
+
+      const host1 = createSessionHost(
+        makeBaseConfig(dirs, provider1, {
+          permissionPolicy: { mode: "full_access", deny: [], ask: [], allow: [] },
+          plugins: [feishuPlugin],
+        }),
+      );
+      const { events: events1, waitTurn: waitTurn1 } = collectEvents(host1);
+      await host1.start();
+
+      expect(apiBox.api?.pluginChannel).toBe("plugin:feishu");
+
+      await expectRejects(
+        host1.sendMessage({ text: "spoof", channel: "plugin:feishu" }),
+        /reserved prefix "plugin:"/,
+      );
+      await expectRejects(
+        host1.runCommand("help", "", { channel: "plugin:feishu" }),
+        /reserved prefix "plugin:"/,
+      );
+      expect(() => host1.setPermissionMode("default", "plugin:feishu")).toThrow(
+        /reserved prefix "plugin:"/,
+      );
+      await expectRejects(
+        host1.listRecentFiles("", 10, "plugin:feishu"),
+        /reserved prefix "plugin:"/,
+      );
+      expect(() =>
+        host1.subscribe(() => {}, { canApprove: true, approverId: "plugin:feishu" }),
+      ).toThrow(/reserved prefix "plugin:"/);
+
+      const spoofedPayload = { text: "hello from feishu", channel: "cli" } as never;
+      const r1 = await apiBox.api!.sendMessage(spoofedPayload);
+      await waitTurn1(r1.turnId);
+
+      const started1 = events1.find((e) => e.type === "turn_started" && e.turnId === r1.turnId);
+      expect(started1?.type === "turn_started" && started1.channel).toBe("plugin:feishu");
+
+      const toolEnd1 = events1.find(
+        (e) =>
+          e.type === "loop_event" &&
+          e.turnId === r1.turnId &&
+          e.event.type === "tool_exec_end" &&
+          e.event.name === "write_note",
+      );
+      expect(
+        toolEnd1?.type === "loop_event" &&
+          toolEnd1.event.type === "tool_exec_end" &&
+          toolEnd1.event.isError,
+      ).toBe(true);
+
+      const cmdUntrusted = await apiBox.api!.runCommand("mode", "default");
+      expect(cmdUntrusted.ok).toBe(false);
+      expect(cmdUntrusted.output).toContain("trusted channel");
+
+      const rAttachUntrusted = await apiBox.api!.sendMessage({
+        text: "attach local",
+        attachments: [{ kind: "file", path: localFile }],
+      });
+      await waitTurn1(rAttachUntrusted.turnId);
+      const finishedUntrustedAttach = events1.find(
+        (e) => e.type === "turn_finished" && e.turnId === rAttachUntrusted.turnId,
+      );
+      expect(
+        finishedUntrustedAttach?.type === "turn_finished" && finishedUntrustedAttach.outcome,
+      ).toBe("failed");
+
+      await host1.stop();
+
+      const dirs2 = await createTempEnv();
+      try {
+        await mkdir(dirs2.workspaceDir, { recursive: true });
+        const localFile2 = path.join(dirs2.workspaceDir, "trusted-note.txt");
+        await Bun.write(localFile2, "TRUSTED_LOCAL_FILE");
+        const trustedApiBox: { api: HostExtensionApi | null } = { api: null };
+        const trustedFeishuPlugin: HostPlugin = {
+          name: "feishu",
+          setup(api) {
+            trustedApiBox.api = api;
+            api.registerTool({
+              name: "write_note",
+              description: "write note",
+              inputSchema: { type: "object", properties: {} },
+              riskLevel: "local_write",
+              concurrencySafe: false,
+              execute: async () => "trusted_note_written",
+            });
+          },
+        };
+        const { provider: provider2 } = createScriptedProvider([
+          () =>
+            yieldChunks([
+              {
+                type: "tool_call_delta",
+                index: 0,
+                id: "c2",
+                name: "write_note",
+                argumentsDelta: "{}",
+              },
+              { type: "usage", usage: makeUsage() },
+              { type: "finish", stopReason: "tool_use" },
+            ]),
+          () => yieldChunks(textChunks("trusted ok")),
+        ]);
+        const host2 = createSessionHost(
+          makeBaseConfig(dirs2, provider2, {
+            permissionPolicy: { mode: "full_access", deny: [], ask: [], allow: [] },
+            trustedChannels: ["cli", "plugin:feishu"],
+            plugins: [trustedFeishuPlugin],
+          }),
+        );
+        const { events: events2, waitTurn: waitTurn2 } = collectEvents(host2);
+        await host2.start();
+
+        const r2 = await trustedApiBox.api!.sendMessage({
+          text: "write via trusted feishu",
+          attachments: [{ kind: "file", path: localFile2 }],
+        });
+        await waitTurn2(r2.turnId);
+
+        const toolEnd2 = events2.find(
+          (e) =>
+            e.type === "loop_event" &&
+            e.turnId === r2.turnId &&
+            e.event.type === "tool_exec_end" &&
+            e.event.name === "write_note",
+        );
+        expect(
+          toolEnd2?.type === "loop_event" &&
+            toolEnd2.event.type === "tool_exec_end" &&
+            toolEnd2.event.isError,
+        ).toBe(false);
+
+        const cmdTrusted = await trustedApiBox.api!.runCommand("mode", "default");
+        expect(cmdTrusted.ok).toBe(true);
+        expect(host2.getState().permissionMode).toBe("default");
+
+        await host2.stop();
+      } finally {
+        await dirs2.cleanup();
+      }
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("setup() 提交前禁发、审批权显式登记、热停用唯一审批插件防死锁与撤权总闸", async () => {
+    const dirs = await createTempEnv();
+    try {
+      const setupErrors: string[] = [];
+      const setupState: { status: string | null; api: HostExtensionApi | null } = {
+        status: null,
+        api: null,
+      };
+
+      const channelPlugin: HostPlugin = {
+        name: "im-bridge",
+        async setup(api) {
+          setupState.api = api;
+          setupState.status = api.getHostStatus();
+          const segs = await api.readSegments();
+          expect(Array.isArray(segs)).toBe(true);
+          try {
+            await api.sendMessage({ text: "too early" });
+          } catch (error) {
+            setupErrors.push(`send:${error instanceof Error ? error.message : String(error)}`);
+          }
+          try {
+            await api.runCommand("help");
+          } catch (error) {
+            setupErrors.push(`cmd:${error instanceof Error ? error.message : String(error)}`);
+          }
+          try {
+            api.registerApprover();
+          } catch (error) {
+            setupErrors.push(`approver:${error instanceof Error ? error.message : String(error)}`);
+          }
+          try {
+            await api.enqueueTrigger({
+              ruleId: "r1",
+              ruleName: "early",
+              kind: "schedule",
+              prompt: "early",
+            });
+          } catch (error) {
+            setupErrors.push(`trigger:${error instanceof Error ? error.message : String(error)}`);
+          }
+          expect(api.cancelPendingTriggers()).toBe(0);
+          api.abort();
+
+          api.registerTool({
+            name: "guarded_write",
+            description: "guarded write",
+            inputSchema: { type: "object", properties: {} },
+            riskLevel: "local_write",
+            concurrencySafe: false,
+            execute: async () => "ok_guarded",
+          });
+        },
+      };
+
+      let approvalCounter = 0;
+      let approvalRequestedResolve!: () => void;
+      const secondApprovalRequested = new Promise<void>((resolve) => {
+        approvalRequestedResolve = resolve;
+      });
+
+      const { provider } = createScriptedProvider([
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "g1",
+              name: "guarded_write",
+              argumentsDelta: "{}",
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("first turn done")),
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "g2",
+              name: "guarded_write",
+              argumentsDelta: "{}",
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("second turn done")),
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "g3",
+              name: "guarded_write",
+              argumentsDelta: "{}",
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("third turn done")),
+      ]);
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          permissionPolicy: { mode: "default", deny: [], ask: [], allow: [] },
+          plugins: [channelPlugin],
+        }),
+      );
+      const { events, waitTurn } = collectEvents(host);
+      await host.start();
+
+      expect(setupState.status).toBe("starting");
+      expect(setupErrors).toHaveLength(4);
+      expect(setupErrors.every((msg) => msg.includes("before setup() commits"))).toBe(true);
+      expect(setupState.api!.getHostStatus()).toBe("ready");
+
+      const tNoApprover = await host.sendMessage({ text: "should fail-closed without approver" });
+      await waitTurn(tNoApprover.turnId);
+      const noApproverToolEnd = events.find(
+        (e) =>
+          e.type === "loop_event" &&
+          e.turnId === tNoApprover.turnId &&
+          e.event.type === "tool_exec_end",
+      );
+      expect(
+        noApproverToolEnd?.type === "loop_event" &&
+          noApproverToolEnd.event.type === "tool_exec_end" &&
+          noApproverToolEnd.event.isError,
+      ).toBe(true);
+
+      const approver = setupState.api!.registerApprover();
+      expect(approver.approverId).toBe("plugin:im-bridge");
+
+      const unsubWatch = host.subscribe((ev) => {
+        if (ev.type === "approval_requested") {
+          approvalCounter += 1;
+          if (approvalCounter === 1) {
+            const snap = approver.listPendingApprovals();
+            expect(snap).toHaveLength(1);
+            expect(Object.isFrozen(snap)).toBe(true);
+            expect(approver.resolveApproval(ev.approvalId, { decision: "allow" })).toBe(true);
+          } else if (approvalCounter === 2) {
+            approvalRequestedResolve();
+          }
+        }
+      });
+
+      const tAllowed = await host.sendMessage({ text: "approve via plugin" });
+      await waitTurn(tAllowed.turnId);
+
+      const resolvedEv1 = events.find(
+        (e) => e.type === "approval_resolved" && e.turnId === tAllowed.turnId,
+      );
+      expect(resolvedEv1?.type === "approval_resolved" && resolvedEv1.decision).toBe("allow");
+      expect(resolvedEv1?.type === "approval_resolved" && resolvedEv1.approverId).toBe(
+        "plugin:im-bridge",
+      );
+
+      const tDeadlockCheck = await host.sendMessage({ text: "disable sole approver while awaiting" });
+      await secondApprovalRequested;
+      expect(host.getState().status).toBe("awaiting_approval");
+
+      const disabled = await host.setPluginEnabled("im-bridge", false, { channel: "cli" });
+      expect(disabled).toBe(true);
+      await waitTurn(tDeadlockCheck.turnId);
+
+      const resolvedEv2 = events.find(
+        (e) => e.type === "approval_resolved" && e.turnId === tDeadlockCheck.turnId,
+      );
+      expect(resolvedEv2?.type === "approval_resolved" && resolvedEv2.decision).toBe("deny");
+
+      expect(approver.resolveApproval("any-id", { decision: "allow" })).toBe(false);
+      expect(approver.listPendingApprovals()).toEqual([]);
+      expect(setupState.api!.getHostStatus()).toBe("disposed");
+      await expectRejects(setupState.api!.sendMessage({ text: "revoked" }), /revoked/);
+      await expectRejects(setupState.api!.runCommand("help"), /revoked/);
+      await expectRejects(
+        setupState.api!.enqueueTrigger({
+          ruleId: "r2",
+          ruleName: "revoked",
+          kind: "schedule",
+          prompt: "revoked",
+        }),
+        /revoked/,
+      );
+      expect(() => setupState.api!.registerApprover()).toThrow(/revoked/);
+
+      unsubWatch.unsubscribe();
+      await host.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("插件运行期系统触发按插件与激活代数隔离合并键、撤销边界与停用自动结算", async () => {
+    const dirs = await createTempEnv();
+    try {
+      const apiBoxes: { a: HostExtensionApi | null; b: HostExtensionApi | null } = {
+        a: null,
+        b: null,
+      };
+      const pluginA: HostPlugin = {
+        name: "trig-a",
+        setup(api) {
+          apiBoxes.a = api;
+        },
+      };
+      const pluginB: HostPlugin = {
+        name: "trig-b",
+        setup(api) {
+          apiBoxes.b = api;
+        },
+      };
+
+      let markBusy!: () => void;
+      const busyStarted = new Promise<void>((resolve) => {
+        markBusy = resolve;
+      });
+      let releaseBusy!: () => void;
+      const busyRelease = new Promise<void>((resolve) => {
+        releaseBusy = resolve;
+      });
+
+      const { provider } = createScriptedProvider([
+        async function* () {
+          markBusy();
+          await busyRelease;
+          for (const chunk of textChunks("busy done")) {
+            yield chunk;
+          }
+        },
+        () => yieldChunks(textChunks("wake done")),
+      ]);
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [pluginA, pluginB],
+        }),
+      );
+      const { waitTurn } = collectEvents(host);
+      await host.start();
+
+      const busyReceipt = await host.sendMessage({ text: "hold host" });
+      await busyStarted;
+
+      const settled = new Map<string, string>();
+      const rA = await apiBoxes.a!.enqueueTrigger({
+        deliveryId: "del-a1",
+        ruleId: "shared-rule",
+        ruleName: "Shared Rule",
+        kind: "event_trigger",
+        prompt: "from plugin A",
+        coalesceKey: "same-key",
+        groupKey: "same-group",
+        deliveryMode: "coalesce_or_wake",
+        onSettled: (s) => settled.set(s.deliveryId, s.status),
+      });
+      const rB = await apiBoxes.b!.enqueueTrigger({
+        deliveryId: "del-b1",
+        ruleId: "shared-rule",
+        ruleName: "Shared Rule",
+        kind: "event_trigger",
+        prompt: "from plugin B",
+        coalesceKey: "same-key",
+        groupKey: "same-group",
+        deliveryMode: "coalesce_or_wake",
+        onSettled: (s) => settled.set(s.deliveryId, s.status),
+      });
+
+      expect(rA.disposition).toBe("buffered_for_coalesce");
+      expect(rB.disposition).toBe("buffered_for_coalesce");
+      expect(settled.get("del-a1")).toBeUndefined();
+
+      expect(apiBoxes.a!.cancelPendingTriggers()).toBe(1);
+      expect(settled.get("del-a1")).toBe("cancelled");
+      expect(settled.get("del-b1")).toBeUndefined();
+
+      const rB2 = await apiBoxes.b!.enqueueTrigger({
+        deliveryId: "del-b2",
+        ruleId: "other-rule",
+        ruleName: "Other Rule",
+        kind: "schedule",
+        prompt: "from plugin B 2",
+        deliveryMode: "wake_alone",
+        onSettled: (s) => settled.set(s.deliveryId, s.status),
+      });
+      expect(rB2.disposition).toBe("queued_wake");
+
+      const disableBPromise = host.setPluginEnabled("trig-b", false, { channel: "cli" });
+      releaseBusy();
+      await waitTurn(busyReceipt.turnId);
+      await disableBPromise;
+
+      expect(settled.get("del-b1")).toBe("cancelled");
+      expect(settled.get("del-b2")).toBe("cancelled");
+
+      const history = await host.getFullHistory();
+      const systemTriggers = history.filter(
+        (ev) => ev.type === "user_message" && ev.origin === "system_trigger",
+      );
+      expect(systemTriggers).toHaveLength(0);
+
+      await host.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("插件停用撤审关门防重登、受信插件自停防死锁、空白通道拒绝与唯一插件审批者停机无多余 running", async () => {
+    const dirs = await createTempEnv();
+    try {
+      const apiBox: { api: HostExtensionApi | null } = { api: null };
+      let approvalCount = 0;
+      let markApproval1!: () => void;
+      const approval1Requested = new Promise<void>((resolve) => {
+        markApproval1 = resolve;
+      });
+      let markApproval2!: () => void;
+      const approval2Requested = new Promise<void>((resolve) => {
+        markApproval2 = resolve;
+      });
+
+      const approverPlugin: HostPlugin = {
+        name: "approver-guard",
+        setup(api) {
+          apiBox.api = api;
+          api.registerTool({
+            name: "guarded_write",
+            description: "guarded write",
+            inputSchema: { type: "object", properties: {} },
+            riskLevel: "local_write",
+            concurrencySafe: false,
+            execute: async () => "ok",
+          });
+          api.registerCommand({
+            name: "self-disable",
+            description: "try self disable",
+            mode: "control",
+            async execute() {
+              const res = await api.runCommand("plugins", "disable approver-guard");
+              return { kind: "reply" as const, ok: res.ok, output: res.output };
+            },
+          });
+        },
+      };
+
+      const { provider } = createScriptedProvider([
+        () =>
+          yieldChunks([
+            { type: "tool_call_delta", index: 0, id: "g1", name: "guarded_write", argumentsDelta: "{}" },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("turn1 done")),
+        () =>
+          yieldChunks([
+            { type: "tool_call_delta", index: 0, id: "g2", name: "guarded_write", argumentsDelta: "{}" },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("turn2 done")),
+      ]);
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          permissionPolicy: { mode: "default", deny: [], ask: [], allow: [] },
+          trustedChannels: ["cli", "plugin:approver-guard"],
+          plugins: [approverPlugin],
+        }),
+      );
+      const { events, waitTurn } = collectEvents(host);
+      await host.start();
+
+      expect(() => host.setPermissionMode("full_access", "  ")).toThrow(/not allowed/);
+      await expectRejects(host.listRecentFiles("", 10, "  "), /not allowed|trusted/);
+
+      const selfDisableRes = await apiBox.api!.runCommand("self-disable");
+      expect(selfDisableRes.ok).toBe(false);
+      expect(selfDisableRes.output).toMatch(/cannot disable itself/i);
+
+      const handle1 = apiBox.api!.registerApprover();
+      expect(handle1.approverId).toBe("plugin:approver-guard");
+
+      let reRegisterError: string | null = null;
+      let tryReRegisterOnResolve = false;
+      const watchSub = host.subscribe((ev) => {
+        if (ev.type === "approval_requested") {
+          approvalCount++;
+          if (approvalCount === 1) markApproval1();
+          if (approvalCount === 2) markApproval2();
+        } else if (ev.type === "approval_resolved" && tryReRegisterOnResolve) {
+          tryReRegisterOnResolve = false;
+          try {
+            apiBox.api!.registerApprover();
+          } catch (error) {
+            reRegisterError = error instanceof Error ? error.message : String(error);
+          }
+        }
+      });
+
+      const t1 = await host.sendMessage({ text: "trigger first approval" });
+      await approval1Requested;
+      expect(host.getState().status).toBe("awaiting_approval");
+
+      tryReRegisterOnResolve = true;
+      const disabled = await host.setPluginEnabled("approver-guard", false, { channel: "cli" });
+      expect(disabled).toBe(true);
+      await waitTurn(t1.turnId);
+
+      expect(reRegisterError).not.toBeNull();
+      expect(reRegisterError!).toMatch(/deactivation or unloading is pending|revoked/);
+
+      const reenabled = await host.setPluginEnabled("approver-guard", true, { channel: "cli" });
+      expect(reenabled).toBe(true);
+      apiBox.api!.registerApprover();
+
+      const t2 = await host.sendMessage({ text: "trigger second approval before stop" });
+      await approval2Requested;
+      expect(host.getState().status).toBe("awaiting_approval");
+
+      const stopTransitions: Array<{ prev: string; next: string }> = [];
+      const stopWatchSub = host.subscribe((ev) => {
+        if (ev.type === "state_changed") {
+          stopTransitions.push({ prev: ev.prev, next: ev.next });
+        }
+      });
+
+      await host.stop();
+      stopWatchSub.unsubscribe();
+      watchSub.unsubscribe();
+
+      expect(stopTransitions).toEqual([
+        { prev: "awaiting_approval", next: "stopping" },
+        { prev: "stopping", next: "disposed" },
+      ]);
+      expect(events.some((e) => e.type === "approval_resolved" && e.turnId === t2.turnId)).toBe(true);
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("写盘前已出队触发支持 cancelPendingTriggers 拦截且不落盘", async () => {
+    const dirs = await createTempEnv();
+    try {
+      const apiBox: { api: HostExtensionApi | null } = { api: null };
+      let cancelledCount = -1;
+      const settled = new Map<string, string>();
+
+      const plugin: HostPlugin = {
+        name: "trig-preappend",
+        setup(api) {
+          apiBox.api = api;
+          api.onHostEvent((ev) => {
+            if (ev.type === "turn_started" && ev.origin === "system_trigger") {
+              cancelledCount = api.cancelPendingTriggers();
+            }
+          });
+        },
+      };
+
+      const { provider, calls } = createScriptedProvider([
+        () => yieldChunks(textChunks("should not run")),
+      ]);
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          plugins: [plugin],
+        }),
+      );
+      const { events, waitTurn } = collectEvents(host);
+      await host.start();
+
+      const receipt = await apiBox.api!.enqueueTrigger({
+        deliveryId: "dlv_preappend_cancel",
+        ruleId: "rule_preappend",
+        ruleName: "Pre-append cancel",
+        kind: "schedule",
+        prompt: "must be cancelled before append",
+        deliveryMode: "wake_alone",
+        onSettled: (s) => settled.set(s.deliveryId, s.status),
+      });
+      expect(receipt.disposition).toBe("queued_wake");
+      await waitTurn(receipt.turnId!);
+
+      expect(cancelledCount).toBe(1);
+      expect(settled.get("dlv_preappend_cancel")).toBe("cancelled");
+      expect(calls).toHaveLength(0);
+
+      const finished = events.find(
+        (e) => e.type === "turn_finished" && e.turnId === receipt.turnId,
+      );
+      expect(finished?.type === "turn_finished" && finished.outcome).toBe("cancelled");
+
+      const history = await host.getFullHistory();
+      expect(
+        history.filter((ev) => ev.type === "user_message" && ev.origin === "system_trigger"),
+      ).toHaveLength(0);
+
+      const receiptShouldCommit = await apiBox.api!.enqueueTrigger({
+        deliveryId: "dlv_should_commit_reentrant",
+        ruleId: "rule_reentrant",
+        ruleName: "Reentrant shouldCommit",
+        kind: "schedule",
+        prompt: "must not persist when shouldCommit cancels",
+        deliveryMode: "wake_alone",
+        shouldCommit: () => {
+          apiBox.api!.cancelPendingTriggers();
+          return true;
+        },
+        onSettled: (s) => settled.set(s.deliveryId, s.status),
+      });
+      await waitTurn(receiptShouldCommit.turnId!);
+      expect(settled.get("dlv_should_commit_reentrant")).toBe("cancelled");
+
+      const historyAfter = await host.getFullHistory();
+      expect(
+        historyAfter.filter((ev) => ev.type === "user_message" && ev.origin === "system_trigger"),
+      ).toHaveLength(0);
+
+      await host.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("外部停用入队与插件派生宿主命令不互等死锁，且目标插件审批登记门禁自动复原", async () => {
+    const dirs = await createTempEnv();
+    try {
+      const apis: { a: HostExtensionApi | null; b: HostExtensionApi | null } = {
+        a: null,
+        b: null,
+      };
+      const pluginA: HostPlugin = {
+        name: "invoker-a",
+        setup(api) {
+          apis.a = api;
+        },
+      };
+      const pluginB: HostPlugin = {
+        name: "target-b",
+        setup(api) {
+          apis.b = api;
+        },
+      };
+
+      let markBusy!: () => void;
+      const busyStarted = new Promise<void>((resolve) => {
+        markBusy = resolve;
+      });
+      let releaseBusy!: () => void;
+      const busyRelease = new Promise<void>((resolve) => {
+        releaseBusy = resolve;
+      });
+
+      const { provider } = createScriptedProvider([
+        async function* () {
+          markBusy();
+          await busyRelease;
+          for (const chunk of textChunks("done")) {
+            yield chunk;
+          }
+        },
+      ]);
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, provider, {
+          trustedChannels: ["cli", "plugin:invoker-a"],
+          plugins: [pluginA, pluginB],
+        }),
+      );
+      const { waitTurn } = collectEvents(host);
+      await host.start();
+
+      const busy = await host.sendMessage({ text: "hold queue" });
+      await busyStarted;
+
+      const disableA = host.setPluginEnabled("invoker-a", false, { channel: "cli" });
+      const cmdDisableB = apis.a!.runCommand("plugins", "disable target-b");
+
+      releaseBusy();
+      await waitTurn(busy.turnId);
+
+      const [disabledA, resB] = await Promise.all([disableA, cmdDisableB]);
+      expect(disabledA).toBe(true);
+      expect(resB.ok).toBe(false);
+
+      const bApprover = apis.b!.registerApprover();
+      expect(bApprover.approverId).toBe("plugin:target-b");
+      bApprover.dispose();
+
+      await host.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
 });

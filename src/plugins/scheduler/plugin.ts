@@ -3,7 +3,6 @@ import type {
   HostExtensionApi,
   HostPlugin,
   RegisteredPluginEventMeta,
-  SessionHost,
   SlashCommandDefinition,
   TriggerDeliveryMode,
 } from "../../host/types.ts";
@@ -127,7 +126,6 @@ export interface SchedulerPluginBundle {
   readonly handle: SchedulerHandle;
   readonly runner: SchedulerRunner;
   readonly store: SchedulerStore;
-  attachHost(host: SessionHost): () => void;
 }
 
 export function createSchedulerPluginWithHandle(
@@ -162,16 +160,9 @@ export function createSchedulerPluginWithHandle(
     now,
     ...(options.onError ? { onError: options.onError } : {}),
     callbacks: {
-      notify: (notification) => {
-        activeApi?.notify(notification);
-      },
-      emitPluginEvent: (topic, payload) => {
-        activeApi?.emitPluginEvent(topic, payload);
-      },
       onRulesChanged: (rules) => {
         cachedRules = rules;
       },
-      isPluginActive: () => activeApi !== null,
     },
   });
 
@@ -927,10 +918,10 @@ export function createSchedulerPluginWithHandle(
     name: SCHEDULER_PLUGIN_NAME,
     async setup(api: HostExtensionApi): Promise<void> {
       const gen = ++activeGeneration;
-      api.onDispose(() => {
+      api.onDispose(async () => {
         if (activeGeneration === gen) {
           activeApi = null;
-          runner.cancelAllPending("Scheduler plugin deactivated.");
+          await runner.deactivate();
         }
       });
 
@@ -1006,7 +997,12 @@ export function createSchedulerPluginWithHandle(
       });
 
       api.registerCommand(command);
+      api.onHostEvent((event) => {
+        if (activeGeneration !== gen || activeApi !== api) return;
+        runner.onHostEvent(event);
+      });
       activeApi = api;
+      runner.activate(api, () => activeGeneration === gen && activeApi === api);
     },
   };
 
@@ -1015,7 +1011,6 @@ export function createSchedulerPluginWithHandle(
     handle,
     runner,
     store,
-    attachHost: (host: SessionHost) => runner.attachHost(host),
   };
 }
 

@@ -1,10 +1,8 @@
 import crypto from "node:crypto";
 import type {
   HostEvent,
-  HostNotification,
-  HostSubscription,
-  JsonObject,
-  SessionHost,
+  HostExtensionApi,
+  HostLifecycleStatus,
   TriggerDeliverySettlement,
 } from "../../host/types.ts";
 import { computeNextCronTime, computeNextScheduleTime, formatCronCalendarKey } from "./cron.ts";
@@ -16,6 +14,7 @@ import {
   DEFAULT_BURST_LIMIT_PER_MINUTE,
   DEFAULT_MISSED_GRACE_MS,
   DEFAULT_TICK_MAX_SLEEP_MS,
+  SCHEDULER_PLUGIN_NAME,
 } from "./types.ts";
 import type {
   EventTriggerRule,
@@ -25,11 +24,10 @@ import type {
   SchedulerRunRecord,
 } from "./types.ts";
 
+const MAX_PENDING_INIT_EVENTS = 64;
+
 export interface SchedulerRunnerCallbacks {
-  readonly notify?: (notification: Omit<HostNotification, "source">) => void;
-  readonly emitPluginEvent?: (topic: string, payload?: JsonObject) => void;
   readonly onRulesChanged?: (rules: readonly SchedulerRule[]) => void;
-  readonly isPluginActive?: () => boolean;
 }
 
 export interface SchedulerRunnerOptions {
@@ -41,6 +39,15 @@ export interface SchedulerRunnerOptions {
   readonly now?: () => Date;
   readonly onError?: (source: string, error: unknown) => void;
   readonly callbacks?: SchedulerRunnerCallbacks;
+}
+
+function isRunnableHostStatus(status: HostLifecycleStatus): boolean {
+  return (
+    status === "ready" ||
+    status === "running" ||
+    status === "awaiting_approval" ||
+    status === "compacting"
+  );
 }
 
 function stripRuleOptional(
@@ -75,14 +82,17 @@ export class SchedulerRunner {
   private readonly onError: ((source: string, error: unknown) => void) | undefined;
   private callbacks: SchedulerRunnerCallbacks;
 
-  private host: SessionHost | null = null;
-  private subscription: HostSubscription | null = null;
+  private api: HostExtensionApi | null = null;
+  private isActivationValid: (() => boolean) | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private rules: SchedulerRule[] = [];
   private generation = 0;
-  private started = false;
-  private stopped = false;
+  private initializing = false;
+  private initialized = false;
+  private stopped = true;
   private tickInFlight = false;
+  private readonly pendingInitEvents: HostEvent[] = [];
+  private readonly pendingWork = new Set<Promise<unknown>>();
   private readonly cooldownByRuleGroup = new Map<string, number>();
   private readonly burstTimestampsByRule = new Map<string, number[]>();
   private readonly inFlightCountByRule = new Map<string, number>();
@@ -108,66 +118,78 @@ export class SchedulerRunner {
     return this.rules;
   }
 
-  isAttached(): boolean {
-    return this.host !== null && !this.stopped;
+  isRunning(): boolean {
+    return this.api !== null && !this.stopped && this.initialized;
   }
 
-  attachHost(host: SessionHost): () => void {
-    if (this.host && this.host !== host) {
-      this.detach();
-    }
-    this.stopped = false;
-    this.host = host;
-    const gen = ++this.generation;
-    this.subscription = host.subscribe((event) => {
-      if (this.generation !== gen || this.stopped) return;
-      this.handleHostEvent(event, gen);
-    });
-    const hostState = host.getState();
-    if (
-      hostState.status === "ready" ||
-      hostState.status === "running" ||
-      hostState.status === "awaiting_approval" ||
-      hostState.status === "compacting"
-    ) {
-      void this.startRunning(gen);
-    }
-    return () => {
-      if (this.generation === gen) {
-        this.detach();
-      }
-    };
-  }
-
-  detach(): void {
-    const activeHost = this.host;
-    this.stopped = true;
-    this.started = false;
-    this.generation++;
+  activate(api: HostExtensionApi, isActivationValid: () => boolean): void {
     this.clearTimer();
-    this.inFlightCountByRule.clear();
-    if (activeHost) {
-      activeHost.cancelPendingTriggers(undefined, "SchedulerRunner detached.");
+    this.generation += 1;
+    this.stopped = false;
+    this.initializing = false;
+    this.initialized = false;
+    this.pendingInitEvents.length = 0;
+    this.api = api;
+    this.isActivationValid = isActivationValid;
+  }
+
+  async deactivate(): Promise<void> {
+    const activeApi = this.api;
+    this.stopped = true;
+    this.initializing = false;
+    this.initialized = false;
+    this.generation += 1;
+    this.pendingInitEvents.length = 0;
+    this.clearTimer();
+    if (activeApi) {
+      activeApi.cancelPendingTriggers(undefined, "Scheduler plugin deactivated.");
     }
-    this.subscription?.unsubscribe();
-    this.subscription = null;
-    this.host = null;
-    void this.lease.release();
+    this.api = null;
+    this.isActivationValid = null;
+    await this.drainPendingWork();
+    await this.store.flush();
+    this.inFlightCountByRule.clear();
+    await this.lease.release();
   }
 
   cancelPendingForRule(ruleId: string, reason = "Scheduler rule modified or removed."): number {
-    if (!this.host || this.stopped) return 0;
-    return this.host.cancelPendingTriggers((meta) => meta.ruleId === ruleId, reason);
+    if (!this.api || this.stopped) return 0;
+    return this.api.cancelPendingTriggers((meta) => meta.ruleId === ruleId, reason);
   }
 
   cancelAllPending(reason = "Scheduler plugin deactivated."): number {
-    if (!this.host || this.stopped) return 0;
-    return this.host.cancelPendingTriggers(undefined, reason);
+    if (!this.api || this.stopped) return 0;
+    return this.api.cancelPendingTriggers(undefined, reason);
+  }
+
+  private trackWork<T>(work: Promise<T>): Promise<T> {
+    this.pendingWork.add(work);
+    const cleanup = (): void => {
+      this.pendingWork.delete(work);
+    };
+    work.then(cleanup, cleanup);
+    return work;
+  }
+
+  private async drainPendingWork(): Promise<void> {
+    while (this.pendingWork.size > 0) {
+      await Promise.allSettled([...this.pendingWork]);
+    }
+  }
+
+  private isGenerationActive(gen: number): boolean {
+    if (this.stopped || this.generation !== gen || !this.api) return false;
+    if (this.isActivationValid && !this.isActivationValid()) return false;
+    return true;
+  }
+
+  private isExecutionAllowed(gen: number): boolean {
+    if (!this.isGenerationActive(gen) || !this.initialized || !this.api) return false;
+    return isRunnableHostStatus(this.api.getHostStatus());
   }
 
   private isDeliveryStillValid(ruleId: string, expectedRevision: number, gen: number): boolean {
-    if (this.stopped || this.generation !== gen) return false;
-    if (this.callbacks.isPluginActive && !this.callbacks.isPluginActive()) return false;
+    if (!this.isGenerationActive(gen)) return false;
     const current = this.rules.find((r) => r.id === ruleId);
     if (!current) return false;
     return current.revision === expectedRevision && current.enabled && current.status === "active";
@@ -176,7 +198,7 @@ export class SchedulerRunner {
   async syncRules(nextRules: readonly SchedulerRule[]): Promise<void> {
     this.rules = nextRules.map((r) => structuredClone(r));
     this.callbacks.onRulesChanged?.(this.rules);
-    if (this.started && !this.stopped) {
+    if (this.initialized && !this.stopped) {
       this.scheduleNextTick(this.generation);
     }
   }
@@ -193,24 +215,19 @@ export class SchedulerRunner {
     if (!target) {
       throw new Error(`Scheduler rule "${ruleId}" not found.`);
     }
-    if (!this.host || this.stopped) {
-      throw new Error("SchedulerRunner is not attached to an active SessionHost.");
+    if (
+      !this.api ||
+      this.stopped ||
+      !this.initialized ||
+      !isRunnableHostStatus(this.api.getHostStatus())
+    ) {
+      throw new Error("Scheduler plugin is not initialized on an active SessionHost.");
     }
-    return this.dispatchRule(target, {
-      manual: true,
-      generation: this.generation,
-    });
-  }
-
-  private isExecutionAllowed(gen: number): boolean {
-    if (this.stopped || this.generation !== gen || !this.host) return false;
-    if (this.callbacks.isPluginActive && !this.callbacks.isPluginActive()) return false;
-    const status = this.host.getState().status;
-    return (
-      status === "ready" ||
-      status === "running" ||
-      status === "awaiting_approval" ||
-      status === "compacting"
+    return this.trackWork(
+      this.dispatchRule(target, {
+        manual: true,
+        generation: this.generation,
+      }),
     );
   }
 
@@ -221,7 +238,10 @@ export class SchedulerRunner {
     }
   }
 
-  private handleHostEvent(event: HostEvent, gen: number): void {
+  onHostEvent(event: HostEvent): void {
+    const gen = this.generation;
+    if (!this.isGenerationActive(gen) || !this.api) return;
+
     if (event.type === "state_changed") {
       if (
         event.next === "stopping" ||
@@ -229,88 +249,166 @@ export class SchedulerRunner {
         event.next === "recovery_required"
       ) {
         this.clearTimer();
-        this.started = false;
+        this.initializing = false;
+        this.initialized = false;
+        this.pendingInitEvents.length = 0;
         return;
       }
-      if (event.next === "ready" && !this.started) {
-        void this.startRunning(gen);
+      if (event.next === "ready" && !this.initialized && !this.initializing) {
+        void this.trackWork(this.startRunning(gen));
       }
       return;
     }
 
-    if (!this.isExecutionAllowed(gen)) return;
+    if (
+      event.type === "plugin_changed" &&
+      event.pluginName === SCHEDULER_PLUGIN_NAME &&
+      (event.action === "enabled" || event.action === "loaded")
+    ) {
+      if (
+        !this.initialized &&
+        !this.initializing &&
+        isRunnableHostStatus(this.api.getHostStatus())
+      ) {
+        void this.trackWork(this.startRunning(gen));
+      }
+      return;
+    }
+
+    if (!this.initialized) {
+      if (this.initializing && this.pendingInitEvents.length < MAX_PENDING_INIT_EVENTS) {
+        if (toMatchedEventEnvelope(event)) {
+          this.pendingInitEvents.push(event);
+        }
+      }
+      return;
+    }
+
+    this.processSubscribableEvent(event, gen);
+  }
+
+  private processSubscribableEvent(event: HostEvent, gen: number): void {
+    if (!this.isExecutionAllowed(gen) || !this.api) return;
 
     const envelope = toMatchedEventEnvelope(event);
     if (!envelope) return;
 
-    const declaredEvents = this.host?.listPluginEvents();
+    const declaredEvents = this.api.listPluginEvents();
     const nowMs = this.now().getTime();
 
     for (const rule of this.rules) {
       if (rule.kind !== "event_trigger") continue;
       if (!rule.enabled || rule.status !== "active") continue;
       if (rule.expiresAt && Date.parse(rule.expiresAt) <= nowMs) {
-        void this.markRuleExpired(rule.id, rule.revision);
+        void this.trackWork(this.markRuleExpired(rule.id, rule.revision));
         continue;
       }
       const match = matchesEventTrigger(rule.trigger, envelope, declaredEvents);
       if (!match.matched) continue;
-      void this.handleEventRuleMatch(rule, envelope, match.groupKey, gen);
+      void this.trackWork(this.handleEventRuleMatch(rule, envelope, match.groupKey, gen));
     }
   }
 
   private async startRunning(gen: number): Promise<void> {
-    if (this.started || this.stopped || this.generation !== gen || !this.host) return;
-    this.started = true;
+    if (this.initialized || this.initializing || !this.isGenerationActive(gen) || !this.api) {
+      return;
+    }
+    this.initializing = true;
     try {
       const acquired = await this.lease.acquire();
       if (!acquired) {
-        this.started = false;
-        this.callbacks.notify?.({
+        this.initializing = false;
+        this.pendingInitEvents.length = 0;
+        this.api?.notify({
           level: "warning",
           title: "Scheduler runner lease busy",
           body: "Another active SchedulerRunner already holds the exclusive lease for this data directory.",
         });
         return;
       }
-      if (this.generation !== gen || this.stopped) {
+      if (!this.isGenerationActive(gen)) {
+        this.initializing = false;
+        this.pendingInitEvents.length = 0;
         await this.lease.release();
         return;
       }
-      await this.reconcileOnStart(gen);
-      if (this.generation !== gen || this.stopped) return;
+      const toCatchUp = await this.reconcileOnStart(gen);
+      if (toCatchUp === null || !this.isGenerationActive(gen)) {
+        this.initializing = false;
+        this.pendingInitEvents.length = 0;
+        await this.lease.release();
+        return;
+      }
+      this.initializing = false;
+      this.initialized = true;
       this.scheduleNextTick(gen);
+
+      for (const rule of toCatchUp) {
+        if (!this.isExecutionAllowed(gen)) break;
+        await this.dispatchRule(rule, { manual: false, generation: gen });
+      }
+
+      const queuedEvents = this.pendingInitEvents.splice(0, this.pendingInitEvents.length);
+      for (const bufferedEvent of queuedEvents) {
+        if (!this.isExecutionAllowed(gen)) break;
+        this.processSubscribableEvent(bufferedEvent, gen);
+      }
     } catch (error) {
+      this.initializing = false;
+      this.initialized = false;
+      this.pendingInitEvents.length = 0;
+      await this.lease.release();
       this.onError?.("scheduler:start", error);
     }
   }
 
-  private async reconcileOnStart(gen: number): Promise<void> {
-    if (!this.host || this.generation !== gen) return;
+  private async reconcileOnStart(gen: number): Promise<ScheduleRule[] | null> {
+    if (!this.isGenerationActive(gen) || !this.api || !isRunnableHostStatus(this.api.getHostStatus())) {
+      return null;
+    }
     const committedDeliveryIds = new Set<string>();
+    let segments;
     try {
-      const history = await this.host.getFullHistory();
-      for (const ev of history) {
+      segments = await this.api.readSegments();
+    } catch (error) {
+      this.onError?.("scheduler:reconcile", error);
+      return null;
+    }
+    if (!this.isGenerationActive(gen) || !this.api || !isRunnableHostStatus(this.api.getHostStatus())) {
+      return null;
+    }
+
+    for (const seg of segments) {
+      for (const ev of seg.events) {
+        if (ev.carriedFrom !== undefined) continue;
         if (ev.type === "user_message" && ev.attachedTriggers) {
           for (const sig of ev.attachedTriggers) {
             committedDeliveryIds.add(sig.deliveryId);
           }
         }
       }
-    } catch {
     }
 
     const nowMs = this.now().getTime();
     const toCatchUp: ScheduleRule[] = [];
 
     const reconciled = await this.store.mutateRules((current) => {
+      if (
+        !this.isGenerationActive(gen) ||
+        !this.api ||
+        !isRunnableHostStatus(this.api.getHostStatus())
+      ) {
+        return { rules: current, result: null as SchedulerRule[] | null };
+      }
       const updated: SchedulerRule[] = [];
       for (const rule of current) {
         let nextRule: SchedulerRule = rule;
 
         if (nextRule.inFlightDeliveryId) {
-          if (committedDeliveryIds.has(nextRule.inFlightDeliveryId)) {
-            const newRunCount = nextRule.runCount + 1;
+          const deliveryId = nextRule.inFlightDeliveryId;
+          if (committedDeliveryIds.has(deliveryId)) {
+            const alreadyCounted = nextRule.lastCommittedDeliveryId === deliveryId;
+            const newRunCount = alreadyCounted ? nextRule.runCount : nextRule.runCount + 1;
             const isTerminalOnce =
               (nextRule.kind === "schedule" && nextRule.schedule.type === "once") ||
               (nextRule.kind === "event_trigger" && nextRule.trigger.oneShot) ||
@@ -318,6 +416,7 @@ export class SchedulerRunner {
             nextRule = {
               ...stripRuleOptional(nextRule, { inFlightDeliveryId: true }),
               runCount: newRunCount,
+              lastCommittedDeliveryId: deliveryId,
               status: isTerminalOnce ? "completed" : nextRule.status,
               enabled: isTerminalOnce ? false : nextRule.enabled,
               lastRunStatus: "committed",
@@ -364,7 +463,11 @@ export class SchedulerRunner {
                   updatedAt: this.now().toISOString(),
                 };
               }
-              if (nextRule.kind === "schedule" && nextRule.schedule.type !== "once" && nextRule.status === "active") {
+              if (
+                nextRule.kind === "schedule" &&
+                nextRule.schedule.type !== "once" &&
+                nextRule.status === "active"
+              ) {
                 const futureMs = computeNextScheduleTime(nextRule.schedule, nowMs);
                 nextRule = {
                   ...stripRuleOptional(nextRule, { nextRunAt: true }),
@@ -386,17 +489,22 @@ export class SchedulerRunner {
       return { rules: updated, result: updated };
     });
 
-    await this.syncRules(reconciled);
-
-    for (const rule of toCatchUp) {
-      if (!this.isExecutionAllowed(gen)) break;
-      await this.dispatchRule(rule, { manual: false, generation: gen });
+    if (
+      reconciled === null ||
+      !this.isGenerationActive(gen) ||
+      !this.api ||
+      !isRunnableHostStatus(this.api.getHostStatus())
+    ) {
+      return null;
     }
+
+    await this.syncRules(reconciled);
+    return toCatchUp;
   }
 
   private scheduleNextTick(gen: number): void {
     this.clearTimer();
-    if (this.stopped || this.generation !== gen || !this.host) return;
+    if (!this.isGenerationActive(gen) || !this.initialized) return;
     const nowMs = this.now().getTime();
     let earliestMs = Infinity;
     for (const rule of this.rules) {
@@ -421,7 +529,7 @@ export class SchedulerRunner {
     const delayMs = Math.min(rawDelay, this.tickMaxSleepMs);
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.onTick(gen);
+      void this.trackWork(this.onTick(gen));
     }, delayMs);
     const unrefFn: unknown = Reflect.get(this.timer, "unref");
     if (typeof unrefFn === "function") {
@@ -430,7 +538,7 @@ export class SchedulerRunner {
   }
 
   private async onTick(gen: number): Promise<void> {
-    if (this.tickInFlight || this.stopped || this.generation !== gen) return;
+    if (this.tickInFlight || !this.isGenerationActive(gen) || !this.initialized) return;
     this.tickInFlight = true;
     try {
       if (!this.isExecutionAllowed(gen)) return;
@@ -499,7 +607,7 @@ export class SchedulerRunner {
       this.onError?.("scheduler:tick", error);
     } finally {
       this.tickInFlight = false;
-      if (this.started && !this.stopped && this.generation === gen) {
+      if (this.initialized && this.isGenerationActive(gen)) {
         this.scheduleNextTick(gen);
       }
     }
@@ -578,13 +686,13 @@ export class SchedulerRunner {
         ...(groupKey !== undefined ? { groupKey } : {}),
         reason: "Burst circuit breaker tripped.",
       });
-      this.callbacks.notify?.({
+      this.api?.notify({
         level: "warning",
         title: `Scheduler rule "${rule.name}" paused`,
         body: `Rule "${rule.id}" exceeded burst trigger limit and was automatically paused to prevent an infinite loop.`,
         metadata: { ruleId: rule.id, status: "circuit_broken" },
       });
-      this.callbacks.emitPluginEvent?.("scheduler.rules_changed", {
+      this.api?.emitPluginEvent("scheduler.rules_changed", {
         reason: "circuit_broken",
         ruleId: rule.id,
       });
@@ -614,7 +722,7 @@ export class SchedulerRunner {
       return { rules: nextRules, result: nextRules };
     });
     await this.syncRules(updated);
-    this.callbacks.emitPluginEvent?.("scheduler.rules_changed", {
+    this.api?.emitPluginEvent("scheduler.rules_changed", {
       reason: "expired",
       ruleId,
     });
@@ -696,7 +804,7 @@ export class SchedulerRunner {
       if (!ctx.manual) {
         await this.finalizeCommittedDelivery(rule.id, rule.revision, deliveryId, false);
       }
-      this.callbacks.notify?.({
+      this.api?.notify({
         level: "info",
         title: rule.notifyTitle ?? `Scheduled reminder: ${rule.name}`,
         body: rule.prompt,
@@ -719,7 +827,7 @@ export class SchedulerRunner {
         ...(ctx.groupKey !== undefined ? { groupKey: ctx.groupKey } : {}),
       };
       await this.store.appendRunRecord(record);
-      this.callbacks.emitPluginEvent?.("scheduler.rule_fired", {
+      this.api?.emitPluginEvent("scheduler.rule_fired", {
         ruleId: rule.id,
         deliveryId,
         action: rule.action,
@@ -729,7 +837,8 @@ export class SchedulerRunner {
       return record;
     }
 
-    if (!this.host || this.stopped || this.generation !== ctx.generation) {
+    const activeApi = this.api;
+    if (!activeApi || !this.isGenerationActive(ctx.generation)) {
       if (!ctx.manual && isOneShotRule) {
         await this.clearInFlightDelivery(rule.id, rule.revision, deliveryId, "cancelled");
       }
@@ -743,8 +852,9 @@ export class SchedulerRunner {
       this.inFlightCountByRule.set(rule.id, (this.inFlightCountByRule.get(rule.id) ?? 0) + 1);
     }
 
+    let acceptedByHost = false;
     try {
-      const receipt = await this.host.enqueueTrigger({
+      const receipt = await activeApi.enqueueTrigger({
         deliveryId,
         ruleId: rule.id,
         ruleName: rule.name,
@@ -769,9 +879,12 @@ export class SchedulerRunner {
                 this.isDeliveryStillValid(rule.id, rule.revision, ctx.generation),
             }),
         onSettled: (settlement) => {
-          void this.handleTriggerSettlement(rule, ctx.manual, settlement, ctx.groupKey);
+          void this.trackWork(
+            this.handleTriggerSettlement(rule, ctx.manual, settlement, ctx.groupKey),
+          );
         },
       });
+      acceptedByHost = true;
 
       const statusMap: Record<typeof receipt.disposition, SchedulerRunRecord["status"]> = {
         queued_wake: "queued_wake",
@@ -792,7 +905,7 @@ export class SchedulerRunner {
         ...(ctx.groupKey !== undefined ? { groupKey: ctx.groupKey } : {}),
       };
       await this.store.appendRunRecord(record);
-      this.callbacks.emitPluginEvent?.("scheduler.rule_fired", {
+      this.api?.emitPluginEvent("scheduler.rule_fired", {
         ruleId: rule.id,
         deliveryId: receipt.deliveryId,
         action: rule.action,
@@ -802,14 +915,16 @@ export class SchedulerRunner {
       });
       return record;
     } catch (error) {
-      if (!ctx.manual) {
-        const remaining = (this.inFlightCountByRule.get(rule.id) ?? 1) - 1;
-        if (remaining <= 0) this.inFlightCountByRule.delete(rule.id);
-        else this.inFlightCountByRule.set(rule.id, remaining);
-      }
       const reason = error instanceof Error ? error.message : String(error);
-      if (!ctx.manual && isOneShotRule) {
-        await this.clearInFlightDelivery(rule.id, rule.revision, deliveryId, "failed", reason);
+      if (!acceptedByHost) {
+        if (!ctx.manual) {
+          const remaining = (this.inFlightCountByRule.get(rule.id) ?? 1) - 1;
+          if (remaining <= 0) this.inFlightCountByRule.delete(rule.id);
+          else this.inFlightCountByRule.set(rule.id, remaining);
+        }
+        if (!ctx.manual && isOneShotRule) {
+          await this.clearInFlightDelivery(rule.id, rule.revision, deliveryId, "failed", reason);
+        }
       }
       const failRecord: SchedulerRunRecord = {
         ts: nowIso,
@@ -823,7 +938,7 @@ export class SchedulerRunner {
         ...(ctx.groupKey !== undefined ? { groupKey: ctx.groupKey } : {}),
         reason,
       };
-      await this.store.appendRunRecord(failRecord);
+      await this.store.appendRunRecord(failRecord).catch(() => {});
       return failRecord;
     }
   }
@@ -865,6 +980,7 @@ export class SchedulerRunner {
           settlement.deliveryId,
           settlement.status,
           settlement.reason,
+          settlement.writeUncertain === true,
         );
       }
     } catch (error) {
@@ -884,6 +1000,9 @@ export class SchedulerRunner {
     const updated = await this.store.mutateRules((current) => {
       const nextRules = current.map((r) => {
         if (r.id !== ruleId || r.revision !== expectedRevision) return r;
+        if (r.lastCommittedDeliveryId === deliveryId) {
+          return r;
+        }
         matched = true;
         const nextCount = r.runCount + 1;
         const isOneShot =
@@ -899,6 +1018,7 @@ export class SchedulerRunner {
         return {
           ...cleaned,
           runCount: nextCount,
+          lastCommittedDeliveryId: deliveryId,
           lastTriggeredAt: nowIso,
           lastRunStatus: "committed",
           status: completed ? ("completed" as const) : r.status,
@@ -910,7 +1030,7 @@ export class SchedulerRunner {
     });
     if (!matched) return;
     await this.syncRules(updated);
-    this.callbacks.emitPluginEvent?.("scheduler.rules_changed", {
+    this.api?.emitPluginEvent("scheduler.rules_changed", {
       reason: "committed",
       ruleId,
     });
@@ -922,6 +1042,7 @@ export class SchedulerRunner {
     deliveryId: string,
     status: string,
     reason?: string,
+    preserveInFlight = false,
   ): Promise<void> {
     const nowIso = this.now().toISOString();
     let matched = false;
@@ -930,7 +1051,7 @@ export class SchedulerRunner {
         if (r.id !== ruleId || r.revision !== expectedRevision) return r;
         matched = true;
         const cleaned = stripRuleOptional(r, {
-          inFlightDeliveryId: r.inFlightDeliveryId === deliveryId,
+          inFlightDeliveryId: !preserveInFlight && r.inFlightDeliveryId === deliveryId,
         });
         return {
           ...cleaned,

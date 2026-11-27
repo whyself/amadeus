@@ -1161,7 +1161,6 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
       const { waitTurn } = attachTurnTracker(host);
 
       await host.start();
-      const detach = schedBundle.attachHost(host);
       await waitForCondition(() => core.isConnected());
 
       const eventCatalog = host.listPluginEvents();
@@ -1207,7 +1206,6 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
 
       expect(HERDR_RESPOND_BLOCKED_TOOL_NAME).toBe("herdr_respond_blocked");
 
-      detach();
       await host.stop();
     } finally {
       await rm(tmpDir, { recursive: true, force: true });

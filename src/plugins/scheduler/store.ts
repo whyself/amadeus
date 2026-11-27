@@ -331,6 +331,10 @@ export class SchedulerStore {
     return next;
   }
 
+  flush(): Promise<void> {
+    return this.serialQueue;
+  }
+
   async ensureLayout(): Promise<void> {
     await assertNoSymlinkPath(this.dataDir, this.dataDir);
     await mkdir(this.dataDir, { recursive: true });

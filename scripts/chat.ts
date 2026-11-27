@@ -1790,7 +1790,6 @@ async function buildSessionHost(
   readonly protectedMindDataDir: string;
   readonly pluginNotes: ReadonlyMap<CliPluginId, string>;
   readonly dsWebHandle?: DsWebToolsPluginHandle;
-  readonly attachSchedulerHost?: (host: SessionHost) => () => void;
 }> {
   const sessionDir = path.join(env.dataDir, "sessions", sessionName);
   const permissionPolicy: PermissionPolicyConfig = {
@@ -1844,7 +1843,6 @@ async function buildSessionHost(
     }),
   );
 
-  let attachSchedulerHost: ((targetHost: SessionHost) => () => void) | undefined;
   if (sessionName === "main") {
     const schedulerBundle = createSchedulerPluginWithHandle({
       dataDir: path.join(env.dataDir, "scheduler"),
@@ -1852,7 +1850,6 @@ async function buildSessionHost(
       onError: onPluginError,
     });
     extraPlugins.push(schedulerBundle.plugin);
-    attachSchedulerHost = (targetHost: SessionHost) => schedulerBundle.attachHost(targetHost);
   }
 
   const host = createDefaultSessionHost({
@@ -1894,7 +1891,6 @@ async function buildSessionHost(
     protectedMindDataDir,
     pluginNotes,
     ...(dsWebHandle ? { dsWebHandle } : {}),
-    ...(attachSchedulerHost ? { attachSchedulerHost } : {}),
   };
 }
 
@@ -2362,7 +2358,6 @@ interface AttachedSession {
   readonly sessionDir: string;
   readonly protectedMindDataDir: string;
   readonly subscription: HostSubscription;
-  readonly detachScheduler?: () => void;
   readonly restoredCount: number;
   readonly pluginNotes: Map<CliPluginId, string>;
 }
@@ -2829,7 +2824,6 @@ async function main(): Promise<void> {
       { canApprove: true, approverId: "cli-user" },
     );
 
-    const detachScheduler = built.attachSchedulerHost?.(host);
     try {
       await host.start();
       refreshRecentFiles(host);
@@ -2840,12 +2834,10 @@ async function main(): Promise<void> {
         sessionDir: built.sessionDir,
         protectedMindDataDir: built.protectedMindDataDir,
         subscription: subRef,
-        ...(detachScheduler ? { detachScheduler } : {}),
         restoredCount: history.length,
         pluginNotes: new Map(built.pluginNotes),
       };
     } catch (error) {
-      detachScheduler?.();
       subRef.unsubscribe();
       await host.stop().catch(() => {});
       throw error;
@@ -3302,7 +3294,6 @@ async function main(): Promise<void> {
         const customName = trimmed.slice(4).trim().replace(/[^a-zA-Z0-9_-]/g, "_");
         const previous = attached;
         attached = null;
-        previous.detachScheduler?.();
         previous.subscription.unsubscribe();
         await previous.host.stop();
         sessionAllowedTools.clear();
@@ -3392,7 +3383,6 @@ async function main(): Promise<void> {
     process.off("SIGINT", handleSigint);
     onBusyLine = null;
     if (attached) {
-      attached.detachScheduler?.();
       attached.subscription.unsubscribe();
       await attached.host.stop();
     }

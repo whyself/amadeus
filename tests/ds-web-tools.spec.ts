@@ -1126,6 +1126,7 @@ describe("ds-web-tools 插件激活避让、热启停与 SessionHost 端到端�
     await standalonePlugin.setup({
       pluginName: DS_WEB_TOOLS_PLUGIN_NAME,
       startSignal: new AbortController().signal,
+      pluginChannel: `plugin:${DS_WEB_TOOLS_PLUGIN_NAME}`,
       registerTool(tool) {
         if (tool.name === DS_WEB_SEARCH_TOOL_NAME) {
           searchToolExecute = (args, ctx) => tool.execute(args, ctx);
@@ -1142,11 +1143,26 @@ describe("ds-web-tools 插件激活避让、热启停与 SessionHost 端到端�
       invalidatePrefix() {},
       notify() {},
       emitPluginEvent() {},
+      getHostStatus: () => "ready",
       listPlugins: () => [],
       listPluginEvents: () => [],
       readEvents: async () => [],
       readSegments: async () => [],
       onHostEvent() {},
+      sendMessage: async () => {
+        throw new Error("not implemented");
+      },
+      runCommand: async () => {
+        throw new Error("not implemented");
+      },
+      abort() {},
+      registerApprover: () => {
+        throw new Error("not implemented");
+      },
+      enqueueTrigger: async () => {
+        throw new Error("not implemented");
+      },
+      cancelPendingTriggers: () => 0,
     });
 
     expect(searchToolExecute).not.toBeNull();

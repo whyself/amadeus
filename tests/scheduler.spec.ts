@@ -28,7 +28,10 @@ import {
 import type {
   ApprovalRequestView,
   DefaultSessionHostConfig,
+  EnqueueTriggerInput,
   HostEvent,
+  HostExtensionApi,
+  HostLifecycleStatus,
   HostPlugin,
   JsonObject,
   LlmStreamChunk,
@@ -39,6 +42,7 @@ import type {
   SessionEvent,
   SessionHost,
   ToolDefinition,
+  TriggerDeliveryReceipt,
 } from "../src/index.ts";
 
 type ToolResultEvent = Extract<SessionEvent, { type: "tool_result" }>;
@@ -724,7 +728,6 @@ describe("SessionHost 触发基座与 Scheduler 全链路集成", () => {
       const { waitTurn } = attachTurnTracker(host);
 
       await host.start();
-      const detach = bundle.attachHost(host);
 
       expect(host.listPluginEvents().some((e) => e.source === "sensor" && e.topic === "sensor.alert")).toBe(true);
 
@@ -802,7 +805,6 @@ describe("SessionHost 触发基座与 Scheduler 全链路集成", () => {
       expect(delOk).toBe(true);
       expect(await bundle.handle.getRule(noisyRule.id)).toBeNull();
 
-      detach();
       await host.stop();
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
@@ -1085,6 +1087,469 @@ describe("SessionHost 触发基座与 Scheduler 全链路集成", () => {
       expect(followUp?.attachedTriggers?.map((t) => t.deliveryId)).toEqual(["piggy-d1"]);
 
       await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("纯内侧 scheduler 热停用自动撤权并释放 runner.lock，热重新启用无泄漏恢复且 deliveryId 幂等计数", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-sched-hot-toggle-"));
+    try {
+      let emitSensor: ((topic: string, payload: Record<string, string>) => void) | null = null;
+      const sensorPlugin: HostPlugin = {
+        name: "sensor",
+        setup(api) {
+          api.registerPluginEventSchema({
+            topic: "sensor.ping",
+            description: "Sensor ping event",
+            subscribable: true,
+          });
+          emitSensor = (topic, payload) => api.emitPluginEvent(topic, payload);
+        },
+      };
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("c-create", SCHEDULER_CREATE_TRIGGER_TOOL_NAME, {
+              name: "Ping Watcher",
+              eventSource: "plugin_event",
+              source: "sensor",
+              topic: "sensor.ping",
+              action: "wake_agent",
+              prompt: "Handle sensor ping",
+              deliveryMode: "wake_alone",
+              oneShot: false,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("Trigger created")) yield c;
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("Handled ping 1")) yield c;
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("Handled ping 2")) yield c;
+          })(),
+      ]);
+
+      const schedulerDataDir = path.join(tmpDir, "scheduler-data");
+      const leasePath = path.join(schedulerDataDir, "runner.lock");
+      const bundle = createSchedulerPluginWithHandle({
+        dataDir: schedulerDataDir,
+        sessionId: "test-sched-session",
+        tickMaxSleepMs: 200,
+      });
+
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [sensorPlugin, bundle.plugin],
+        }),
+      );
+      const { waitTurn } = attachTurnTracker(host);
+      await host.start();
+
+      await waitForCondition(() => bundle.runner.isRunning());
+      expect(await Bun.file(leasePath).exists()).toBe(true);
+
+      const createReceipt = await host.sendMessage({ text: "create ping watcher", channel: "tui" });
+      await waitTurn(createReceipt.turnId);
+      const created = (await bundle.handle.listRules())[0]!.rule;
+
+      emitSensor!("sensor.ping", { seq: "1" });
+      await waitForCondition(async () => {
+        const current = await bundle.handle.getRule(created.id);
+        return current?.rule.runCount === 1 && host.getState().status === "ready";
+      });
+
+      const disabled = await host.setPluginEnabled("scheduler", false, { channel: "tui" });
+      expect(disabled).toBe(true);
+      expect(bundle.runner.isRunning()).toBe(false);
+      expect(await Bun.file(leasePath).exists()).toBe(false);
+      let inactiveErr = "";
+      try {
+        await bundle.handle.listRules();
+      } catch (error) {
+        inactiveErr = error instanceof Error ? error.message : String(error);
+      }
+      expect(inactiveErr).toMatch(/not active/);
+
+      emitSensor!("sensor.ping", { seq: "ignored-while-disabled" });
+      await Bun.sleep(60);
+
+      const reenabled = await host.setPluginEnabled("scheduler", true, { channel: "tui" });
+      expect(reenabled).toBe(true);
+      await waitForCondition(() => bundle.runner.isRunning());
+      expect(await Bun.file(leasePath).exists()).toBe(true);
+
+      const afterReenable = await bundle.handle.getRule(created.id);
+      expect(afterReenable?.rule.runCount).toBe(1);
+
+      emitSensor!("sensor.ping", { seq: "2" });
+      await waitForCondition(async () => {
+        const current = await bundle.handle.getRule(created.id);
+        return current?.rule.runCount === 2 && host.getState().status === "ready";
+      });
+
+      await host.stop();
+      expect(await Bun.file(leasePath).exists()).toBe(false);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("纯内侧 scheduler 冷启动期间启动暂存事件等待对账初始化完成再派发，且支持热加载与热卸载闭环", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-sched-startup-init-"));
+    try {
+      const schedulerDataDir = path.join(tmpDir, "scheduler-data");
+      const leasePath = path.join(schedulerDataDir, "runner.lock");
+
+      const bootEmitterPlugin: HostPlugin = {
+        name: "boot-emitter",
+        setup(api) {
+          api.registerPluginEventSchema({
+            topic: "boot.ready_signal",
+            description: "Startup buffered signal",
+            subscribable: true,
+          });
+          api.emitPluginEvent("boot.ready_signal", { stage: "startup" });
+        },
+      };
+
+      const seedBundle = createSchedulerPluginWithHandle({
+        dataDir: schedulerDataDir,
+        sessionId: "test-sched-session",
+      });
+      await seedBundle.store.ensureLayout();
+      const nowIso = new Date().toISOString();
+      await seedBundle.store.saveRules([
+        {
+          id: "trg_boot_1",
+          revision: 1,
+          name: "Startup Signal Rule",
+          kind: "event_trigger",
+          enabled: true,
+          status: "active",
+          action: "notify_only",
+          prompt: "Caught startup buffered event",
+          deliveryMode: "coalesce_or_wake",
+          runCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          trigger: {
+            eventSource: "plugin_event",
+            source: "boot-emitter",
+            topic: "boot.ready_signal",
+            oneShot: true,
+            cooldownSeconds: 0,
+          },
+        },
+      ]);
+
+      const bundle = createSchedulerPluginWithHandle({
+        dataDir: schedulerDataDir,
+        sessionId: "test-sched-session",
+        tickMaxSleepMs: 200,
+      });
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of textChunks("unused")) yield c;
+          })(),
+      ]);
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [bootEmitterPlugin, bundle.plugin],
+        }),
+      );
+
+      const notifications: HostEvent[] = [];
+      host.subscribe((ev) => {
+        if (ev.type === "notification") notifications.push(ev);
+      });
+
+      await host.start();
+
+      await waitForCondition(async () => {
+        const current = await bundle.handle.getRule("trg_boot_1");
+        return (
+          current?.rule.status === "completed" &&
+          current.rule.runCount === 1 &&
+          notifications.some(
+            (n) =>
+              n.type === "notification" &&
+              n.notification.body.includes("Caught startup buffered event"),
+          )
+        );
+      });
+      expect(
+        notifications.some(
+          (n) =>
+            n.type === "notification" &&
+            n.notification.body.includes("Caught startup buffered event"),
+        ),
+      ).toBe(true);
+
+      const unloaded = await host.unloadPlugin("scheduler", { channel: "tui" });
+      expect(unloaded).toBe(true);
+      expect(await Bun.file(leasePath).exists()).toBe(false);
+
+      const hotBundle = createSchedulerPluginWithHandle({
+        dataDir: schedulerDataDir,
+        sessionId: "test-sched-session",
+        tickMaxSleepMs: 200,
+      });
+      await host.loadPlugin(hotBundle.plugin, { channel: "tui" });
+      await waitForCondition(() => hotBundle.runner.isRunning());
+      expect(await Bun.file(leasePath).exists()).toBe(true);
+
+      await host.stop();
+      expect(await Bun.file(leasePath).exists()).toBe(false);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("scheduler 对账期宿主撤权中止不误清 inFlightDeliveryId，且 writeUncertain 保留 inFlightDeliveryId", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-sched-reconcile-guard-"));
+    try {
+      const schedulerDataDir = path.join(tmpDir, "scheduler-data");
+      const nowIso = new Date().toISOString();
+
+      const bundle1 = createSchedulerPluginWithHandle({
+        dataDir: schedulerDataDir,
+        sessionId: "test-sched-session",
+        tickMaxSleepMs: 200,
+      });
+      await bundle1.store.ensureLayout();
+      await bundle1.store.saveRules([
+        {
+          id: "sch_reconcile_guard",
+          revision: 1,
+          name: "Reconcile Abort Guard",
+          kind: "schedule",
+          enabled: true,
+          status: "active",
+          action: "wake_agent",
+          prompt: "must preserve inFlightDeliveryId on host revoke",
+          deliveryMode: "wake_alone",
+          runCount: 0,
+          inFlightDeliveryId: "dlv_reconcile_abort",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          schedule: {
+            type: "once",
+            runAt: new Date(Date.now() + 3600_000).toISOString(),
+          },
+          missedPolicy: "run_once",
+        },
+      ]);
+
+      let mockStatus: HostLifecycleStatus = "ready";
+      const makeMockApi = (
+        overrides: Partial<Pick<HostExtensionApi, "readSegments" | "enqueueTrigger">> = {},
+      ): HostExtensionApi => ({
+        pluginName: "scheduler",
+        startSignal: new AbortController().signal,
+        pluginChannel: "plugin:scheduler",
+        getHostStatus: () => mockStatus,
+        registerTool: () => {},
+        addHook: () => {},
+        registerCommand: () => {},
+        registerPrefixProvider: () => {},
+        registerTurnMetaProvider: () => {},
+        registerPluginEventSchema: () => {},
+        invalidatePrefix: () => {},
+        onHostEvent: () => {},
+        readEvents: async () => [],
+        readSegments: overrides.readSegments ?? (async () => []),
+        emitPluginEvent: () => {},
+        notify: () => {},
+        listPluginEvents: () => [],
+        listPlugins: () => [],
+        sendMessage: async () => {
+          throw new Error("unused");
+        },
+        runCommand: async () => {
+          throw new Error("unused");
+        },
+        abort: () => {},
+        registerApprover: () => {
+          throw new Error("unused");
+        },
+        enqueueTrigger:
+          overrides.enqueueTrigger ??
+          (async (): Promise<TriggerDeliveryReceipt> => ({
+            deliveryId: "unused",
+            disposition: "queued_wake",
+          })),
+        cancelPendingTriggers: () => 0,
+        onDispose: () => {},
+      });
+
+      let readSegmentsCalled = false;
+      const revokedDuringReconcileApi = makeMockApi({
+        readSegments: async () => {
+          readSegmentsCalled = true;
+          mockStatus = "disposed";
+          return [];
+        },
+      });
+      bundle1.runner.activate(revokedDuringReconcileApi, () => true);
+      bundle1.runner.onHostEvent({ type: "state_changed", prev: "starting", next: "ready" });
+      await waitForCondition(() => readSegmentsCalled);
+      await bundle1.runner.deactivate();
+
+      const afterRevokedReconcile = (await bundle1.store.loadRules()).find(
+        (r) => r.id === "sch_reconcile_guard",
+      );
+      expect(afterRevokedReconcile?.inFlightDeliveryId).toBe("dlv_reconcile_abort");
+      expect(afterRevokedReconcile?.status).toBe("active");
+
+      const bundle2 = createSchedulerPluginWithHandle({
+        dataDir: schedulerDataDir,
+        sessionId: "test-sched-session",
+        tickMaxSleepMs: 200,
+      });
+      await bundle2.store.saveRules([
+        {
+          id: "sch_write_uncertain",
+          revision: 1,
+          name: "Write Uncertain Rule",
+          kind: "schedule",
+          enabled: true,
+          status: "active",
+          action: "wake_agent",
+          prompt: "preserve inFlight on uncertain write",
+          deliveryMode: "wake_alone",
+          runCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          schedule: {
+            type: "once",
+            runAt: new Date(Date.now() - 1_000).toISOString(),
+          },
+          missedPolicy: "run_once",
+        },
+      ]);
+
+      mockStatus = "ready";
+      let capturedDeliveryId = "";
+      const uncertainWriteApi = makeMockApi({
+        enqueueTrigger: async (input: EnqueueTriggerInput): Promise<TriggerDeliveryReceipt> => {
+          capturedDeliveryId = input.deliveryId ?? "";
+          queueMicrotask(() => {
+            input.onSettled?.({
+              deliveryId: capturedDeliveryId,
+              status: "failed",
+              reason: "append uncertain",
+              writeUncertain: true,
+            });
+          });
+          return {
+            deliveryId: capturedDeliveryId,
+            disposition: "queued_wake",
+            turnId: "turn-uncertain",
+          };
+        },
+      });
+
+      bundle2.runner.activate(uncertainWriteApi, () => true);
+      bundle2.runner.onHostEvent({ type: "state_changed", prev: "starting", next: "ready" });
+      await waitForCondition(() => capturedDeliveryId.length > 0);
+      await bundle2.runner.deactivate();
+
+      const afterUncertain = (await bundle2.store.loadRules()).find(
+        (r) => r.id === "sch_write_uncertain",
+      );
+      expect(capturedDeliveryId.length).toBeGreaterThan(0);
+      expect(afterUncertain?.inFlightDeliveryId).toBe(capturedDeliveryId);
+      expect(afterUncertain?.status).toBe("active");
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("scheduler 未取得 runner.lock 租约完成初始化时 triggerNow 明确拒绝不绕过租约", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-sched-lease-gate-"));
+    try {
+      const schedulerDataDir = path.join(tmpDir, "scheduler-data");
+      const leasePath = path.join(schedulerDataDir, "runner.lock");
+
+      const bundle = createSchedulerPluginWithHandle({
+        dataDir: schedulerDataDir,
+        sessionId: "test-sched-session",
+        tickMaxSleepMs: 200,
+      });
+      await bundle.store.ensureLayout();
+      const nowIso = new Date().toISOString();
+      await bundle.store.saveRules([
+        {
+          id: "sch_lease_gate",
+          revision: 1,
+          name: "Lease Gated Rule",
+          kind: "schedule",
+          enabled: true,
+          status: "active",
+          action: "notify_only",
+          prompt: "must not fire without lease",
+          deliveryMode: "coalesce_or_wake",
+          runCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          schedule: {
+            type: "once",
+            runAt: new Date(Date.now() + 3600_000).toISOString(),
+          },
+          missedPolicy: "run_once",
+        },
+      ]);
+
+      await writeFile(
+        leasePath,
+        JSON.stringify({
+          pid: process.pid,
+          ownerId: "external-active-holder",
+          acquiredAt: new Date().toISOString(),
+        }),
+        "utf8",
+      );
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of textChunks("unused")) yield c;
+          })(),
+      ]);
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [bundle.plugin],
+        }),
+      );
+      await host.start();
+      await Bun.sleep(80);
+
+      expect(bundle.runner.isRunning()).toBe(false);
+
+      let triggerErr = "";
+      try {
+        await bundle.handle.triggerNow("sch_lease_gate");
+      } catch (error) {
+        triggerErr = error instanceof Error ? error.message : String(error);
+      }
+      expect(triggerErr).toMatch(/not initialized|active/i);
+
+      const ruleAfter = (await bundle.store.loadRules()).find((r) => r.id === "sch_lease_gate");
+      expect(ruleAfter?.runCount).toBe(0);
+
+      await host.stop();
+      expect(await Bun.file(leasePath).exists()).toBe(true);
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
