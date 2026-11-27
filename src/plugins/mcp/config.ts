@@ -3,8 +3,10 @@ import {
   assertSafeHttpEndpoint,
   isLoopbackHost,
   isLoopbackIpLiteral,
+  sanitizeMcpInstructionText,
   validateServerId,
 } from "./naming.ts";
+import { MAX_CONFIG_INSTRUCTION_CHARS } from "./types.ts";
 import type {
   McpHttpAuthConfig,
   McpOAuthFlow,
@@ -86,6 +88,21 @@ function parseOptionalStringRecord(
     out[k] = resolved;
   }
   return out;
+}
+
+function parseOptionalInstructions(raw: unknown, fieldPath: string): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string") {
+    throw new Error(`Expected string at "${fieldPath}".`);
+  }
+  const cleaned = sanitizeMcpInstructionText(raw);
+  if (cleaned.length === 0) return undefined;
+  if (cleaned.length > MAX_CONFIG_INSTRUCTION_CHARS) {
+    throw new Error(
+      `Invalid "${fieldPath}": length (${cleaned.length}) exceeds maximum (${MAX_CONFIG_INSTRUCTION_CHARS} chars).`,
+    );
+  }
+  return cleaned;
 }
 
 function parseDefaultPolicy(raw: unknown, fieldPath: string): McpServerDefaultPolicy | undefined {
@@ -251,6 +268,10 @@ export function parseMcpConfigObject(
     const defaultPolicy = parseDefaultPolicy(item["defaultPolicy"], `${entryPath}.defaultPolicy`);
     const trustReadOnlyHint =
       typeof item["trustReadOnlyHint"] === "boolean" ? item["trustReadOnlyHint"] : undefined;
+    const instructions = parseOptionalInstructions(
+      item["instructions"],
+      `${entryPath}.instructions`,
+    );
     const includeTools = parseOptionalStringArray(item["includeTools"], `${entryPath}.includeTools`);
     const excludeTools = parseOptionalStringArray(item["excludeTools"], `${entryPath}.excludeTools`);
     const connectTimeoutMs = parseOptionalPositiveInt(
@@ -269,6 +290,7 @@ export function parseMcpConfigObject(
       ...(alwaysLoad !== undefined ? { alwaysLoad } : {}),
       ...(defaultPolicy !== undefined ? { defaultPolicy } : {}),
       ...(trustReadOnlyHint !== undefined ? { trustReadOnlyHint } : {}),
+      ...(instructions !== undefined ? { instructions } : {}),
       ...(includeTools !== undefined ? { includeTools } : {}),
       ...(excludeTools !== undefined ? { excludeTools } : {}),
       ...(connectTimeoutMs !== undefined ? { connectTimeoutMs } : {}),

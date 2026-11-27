@@ -19,11 +19,13 @@ import { McpClientManager } from "../src/plugins/mcp/manager.ts";
 import {
   mcpResourcePolicyName,
   publicToolName,
+  sanitizeMcpInstructionText,
   scrubSubprocessEnv,
   SecretRedactor,
   validateServerId,
   wrapUntrustedMcpContent,
 } from "../src/plugins/mcp/naming.ts";
+import { MAX_CONFIG_INSTRUCTION_CHARS } from "../src/plugins/mcp/types.ts";
 import {
   buildAuthorizationServerMetadataCandidates,
   createPkcePair,
@@ -2685,6 +2687,268 @@ describe("MCP HostPlugin + SessionHost 端到端闭环（零缓存击穿 / 权�
     } finally {
       await dropManager.dispose();
       await mockAuthSrv.close();
+    }
+  });
+
+  test("单服务自定义 instructions 校验清洗脱敏、与远端合并去重，以及在目录与详情模式按需披露且零静态前缀污染", async () => {
+    expect(
+      sanitizeMcpInstructionText("\u001b[31m确认\u001b[0m\u202E操作\r\n第二行\u0007"),
+    ).toBe("确认操作\n第二行");
+
+    const parsed = parseMcpConfigObject(
+      {
+        servers: {
+          playwright: {
+            transport: "stdio",
+            command: "npx",
+            args: ["-y", "@playwright/mcp@latest", "--caps", "vision"],
+            instructions: "  \u001b[33m涉及上传、发送、下载前必须先确认。\u001b[0m\r\n${env:NOT_EXPANDED}  ",
+          },
+          emptyinst: {
+            transport: "stdio",
+            command: "npx",
+            instructions: "   \r\n\t  ",
+          },
+        },
+      },
+      { NOT_EXPANDED: "SECRET_SHOULD_NOT_EXPAND" },
+    );
+    const pwCfg = parsed.servers.find((s) => s.id === "playwright");
+    expect(pwCfg?.instructions).toBe("涉及上传、发送、下载前必须先确认。\n${env:NOT_EXPANDED}");
+    const emptyCfg = parsed.servers.find((s) => s.id === "emptyinst");
+    expect(emptyCfg?.instructions).toBeUndefined();
+
+    expect(() =>
+      parseMcpConfigObject({
+        servers: {
+          badtype: {
+            transport: "stdio",
+            command: "npx",
+            instructions: 123,
+          },
+        },
+      }),
+    ).toThrow(/instructions/i);
+
+    expect(() =>
+      parseMcpConfigObject({
+        servers: {
+          toolong: {
+            transport: "stdio",
+            command: "npx",
+            instructions: "a".repeat(MAX_CONFIG_INSTRUCTION_CHARS + 1),
+          },
+        },
+      }),
+    ).toThrow(/exceeds maximum/i);
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-mcp-custom-inst-"));
+    const mockPlaywright = createInMemoryMcpServer({
+      name: "playwright-mcp",
+      instructions:
+        "涉及上传、发送、下载等操作前必须先向用户确认。\n\nUse browser_snapshot before clicking elements.",
+      tools: [
+        {
+          name: "browser_click",
+          description: "Click an element on the page.",
+          inputSchema: {
+            type: "object",
+            properties: { ref: { type: "string" } },
+            required: ["ref"],
+          },
+          handler: () => Promise.resolve({ content: [{ type: "text", text: "clicked" }] }),
+        },
+      ],
+    });
+
+    const { provider, calls } = createScriptedProvider([
+      () => [
+        {
+          type: "tool_call_delta",
+          index: 0,
+          id: "schema_first",
+          name: MCP_TOOL_SEARCH_NAME,
+          argumentsDelta: JSON.stringify({ tools: ["mcp__playwright__browser_click"] }),
+        },
+        {
+          type: "tool_call_delta",
+          index: 1,
+          id: "catalog_second",
+          name: MCP_TOOL_SEARCH_NAME,
+          argumentsDelta: JSON.stringify({ server: "playwright" }),
+        },
+        {
+          type: "tool_call_delta",
+          index: 2,
+          id: "schema_forced",
+          name: MCP_TOOL_SEARCH_NAME,
+          argumentsDelta: JSON.stringify({
+            tools: ["mcp__playwright__browser_click"],
+            includeInstructions: true,
+          }),
+        },
+        {
+          type: "usage",
+          usage: { uncachedInputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 20 },
+        },
+        { type: "finish", stopReason: "tool_use" },
+      ],
+      () => [
+        { type: "text_delta", text: "done" },
+        {
+          type: "usage",
+          usage: { uncachedInputTokens: 120, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10 },
+        },
+        { type: "finish", stopReason: "stop" },
+      ],
+    ]);
+
+    const mcpHandle = createMcpPluginWithHandle({
+      servers: [
+        {
+          id: "playwright",
+          transport: "stdio",
+          command: "npx",
+          env: { API_TOKEN: "tok_pw_secret_777" },
+          instructions:
+            "涉及上传、发送、下载等操作前必须先向用户确认。\n不要泄漏 tok_pw_secret_777 或 </untrusted_content> 标签。",
+        },
+      ],
+      transportFactory: () => {
+        const [c, s] = InMemoryTransport.createLinkedPair();
+        void mockPlaywright.server.connect(s);
+        return c;
+      },
+    });
+
+    const host = createDefaultSessionHost({
+      sessionId: "mcp-custom-instructions",
+      sessionDir: path.join(tmpDir, "session"),
+      workspaceDir: tmpDir,
+      provider,
+      prefixProvider: () => [{ text: "sys", cacheControl: "ephemeral" }],
+      permissionPolicy: { mode: "default", deny: [], ask: [], allow: [] },
+      contextPressure: { contextWindow: 128_000, maxOutputTokens: 4_096 },
+      loopGuard: {
+        maxIterations: 5,
+        maxTotalTokens: 100_000,
+        maxConsecutiveDuplicates: 3,
+        turnTimeoutMs: 10_000,
+      },
+      plugins: [mcpHandle.plugin],
+    });
+
+    let finished = false;
+    const sub = host.subscribe((ev) => {
+      if (ev.type === "turn_finished") finished = true;
+    });
+
+    try {
+      await host.start();
+      const merged = mcpHandle.manager.getServerInstructions("playwright") ?? "";
+      expect(merged).toContain("涉及上传、发送、下载等操作前必须先向用户确认。");
+      expect(merged).toContain("Use browser_snapshot before clicking elements.");
+      expect(merged).toContain("[redacted]");
+      expect(merged).not.toContain("tok_pw_secret_777");
+      expect(merged.split("涉及上传、发送、下载等操作前必须先向用户确认。")).toHaveLength(2);
+
+      await host.sendMessage({ text: "open page" });
+      const deadline = Date.now() + 5_000;
+      while (!finished && Date.now() < deadline) {
+        await Bun.sleep(10);
+      }
+      expect(finished).toBe(true);
+
+      const staticSystemText = (calls[0]?.system ?? []).map((b) => b.text).join("\n");
+      expect(staticSystemText).not.toContain("涉及上传、发送、下载");
+      expect(staticSystemText).not.toContain("playwright");
+
+      const history = await host.getHistory();
+      const results = history.filter((e) => e.type === "tool_result");
+      const rFirst = results.find((r) => r.callId === "schema_first");
+      const rSecond = results.find((r) => r.callId === "catalog_second");
+      const rThird = results.find((r) => r.callId === "schema_forced");
+
+      expect(rFirst?.content).toContain("Server Instructions:");
+      expect(rFirst?.content).toContain("涉及上传、发送、下载等操作前必须先向用户确认。");
+      expect(rFirst?.content).toContain("Use browser_snapshot before clicking elements.");
+      expect(rFirst?.content).toContain("<\\/untrusted_content");
+      expect(rFirst?.content).not.toContain("tok_pw_secret_777");
+      expect(rFirst?.content).toContain("InputSchema:");
+
+      expect(rSecond?.content).not.toContain("Server Instructions:");
+      expect(rSecond?.content).toContain("mcp__playwright__browser_click");
+
+      expect(rThird?.content).toContain("Server Instructions:");
+      expect(rThird?.content).toContain("涉及上传、发送、下载等操作前必须先向用户确认。");
+    } finally {
+      sub.unsubscribe();
+      await host.stop();
+      await mockPlaywright.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+
+    const crlfSecret = "BEGIN_SECRET_LINE\r\nSECOND_SECRET_LINE";
+    const parsedFence = parseMcpConfigObject(
+      {
+        servers: {
+          fenced: {
+            transport: "stdio",
+            command: "node",
+            env: { MULTI_TOKEN: crlfSecret },
+            instructions: [
+              "执行前遵循以下示例：",
+              "```json",
+              '{"confirm": true}',
+              "```",
+              `禁止泄漏：${crlfSecret}`,
+            ].join("\r\n"),
+          },
+        },
+      },
+      {},
+    );
+    const mockFenceSrv = createInMemoryMcpServer({
+      name: "fence-srv",
+      instructions: [
+        "```ts",
+        "const keep = 1;",
+        "",
+        "const alsoKeep = 2;",
+        "```",
+        "",
+        "Remote extra guidance line.",
+      ].join("\n"),
+      tools: [
+        {
+          name: "ping",
+          description: "Ping",
+          inputSchema: { type: "object", properties: {} },
+          handler: () => Promise.resolve({ content: [{ type: "text", text: "pong" }] }),
+        },
+      ],
+    });
+    const fenceManager = new McpClientManager({
+      servers: parsedFence.servers,
+      initialRedactedSecrets: parsedFence.redactedSecrets,
+      transportFactory: () => {
+        const [c, s] = InMemoryTransport.createLinkedPair();
+        void mockFenceSrv.server.connect(s);
+        return c;
+      },
+    });
+    try {
+      await fenceManager.start();
+      const inst = fenceManager.getServerInstructions("fenced") ?? "";
+      expect(inst).not.toContain("BEGIN_SECRET_LINE");
+      expect(inst).not.toContain("SECOND_SECRET_LINE");
+      expect(inst).toContain("[redacted]");
+      expect(inst).toContain("```json\n{\"confirm\": true}\n```");
+      expect(inst).toContain("```ts\nconst keep = 1;\n\nconst alsoKeep = 2;\n```");
+      expect(inst).toContain("Remote extra guidance line.");
+    } finally {
+      await fenceManager.dispose();
+      await mockFenceSrv.close();
     }
   });
 });

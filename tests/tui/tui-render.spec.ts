@@ -31,6 +31,8 @@ import type {
   HerdrBlockedPromptSnapshot,
   HerdrPort,
   McpPort,
+  MindOverviewSnapshot,
+  MindPort,
   SchedulerPort,
   TuiClock,
   TuiHistoryStore,
@@ -885,6 +887,162 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       expect(afterHelpFrame).toContain("/help - List commands");
       expect(afterHelpFrame).toContain("/schedule - Open scheduler");
       expect(afterHelpFrame).toContain("/theme - Switch theme");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("Mind 浮层移除 S 快捷键，主对话框 /mind sync 非阻塞后台执行并在消息流原地更新实时进度条", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 30 });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const { platform } = createMockPlatform();
+
+    let syncCalls = 0;
+    const syncResolvers: Array<() => void> = [];
+    const overview: MindOverviewSnapshot = {
+      injectSoul: true,
+      injectMemory: true,
+      autoDaydream: true,
+      indexExternalSessions: false,
+      topicCount: 2,
+      maxTopics: 40,
+      totalDocuments: 5,
+      sessionDocuments: 5,
+      externalDocuments: 0,
+      externalByAgent: {},
+    };
+    const mindPort: MindPort = {
+      getOverview: async () => overview,
+      setToggle: async () => overview,
+      syncNow: () => {
+        syncCalls += 1;
+        host.emit({
+          type: "plugin_event",
+          source: "mind",
+          topic: "mind.sync_progress",
+          payload: {
+            syncId: "mind-sync-1",
+            mode: "manual",
+            phase: "daydream",
+            batchIndex: 2,
+            totalBatches: 4,
+            processedBatches: 1,
+            appliedOps: 1,
+            skippedDuplicates: 0,
+            cursor: "seg1#4",
+          },
+        });
+        return new Promise((resolve) => {
+          syncResolvers.push(() => {
+            host.emit({
+              type: "plugin_event",
+              source: "mind",
+              topic: "mind.sync_progress",
+              payload: {
+                syncId: "mind-sync-1",
+                mode: "manual",
+                phase: "completed",
+                processedBatches: 4,
+                appliedOps: 2,
+                skippedDuplicates: 0,
+                cursor: "seg2#18",
+              },
+            });
+            resolve({ processedBatches: 4, appliedOps: 2, skippedDuplicates: 0 });
+          });
+        });
+      },
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getMind: () => mindPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await app.openOverlay("mind");
+      await testSetup.renderOnce();
+      const mindOverlayFrame = testSetup.captureCharFrame();
+      expect(mindOverlayFrame).toContain("长期记忆 · Mind");
+      expect(mindOverlayFrame).not.toContain("S 立即整理与同步");
+
+      testSetup.mockInput.pressKey("s");
+      await flushMicrotasks();
+      expect(syncCalls).toBe(0);
+
+      testSetup.mockInput.pressEscape();
+      await flushMicrotasks(80);
+      expect(app.getState().overlay).toBeNull();
+
+      await testSetup.mockInput.typeText("/mind sync");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks();
+      expect(syncCalls).toBe(1);
+
+      await testSetup.renderOnce();
+      const runningFrame = testSetup.captureCharFrame();
+      expect(runningFrame).toContain("记忆整理中 · [██░░] 第 2/4 批");
+
+      await testSetup.mockInput.typeText("后台整理期间继续发消息");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks();
+      expect(host.sentMessages).toHaveLength(1);
+      expect(host.sentMessages[0]?.text).toBe("后台整理期间继续发消息");
+
+      host.emit({
+        type: "plugin_event",
+        source: "mind",
+        topic: "mind.sync_progress",
+        payload: {
+          syncId: "mind-sync-1",
+          mode: "manual",
+          phase: "external_sync",
+          processedBatches: 4,
+          appliedOps: 2,
+          skippedDuplicates: 0,
+          cursor: "seg2#18",
+        },
+      });
+      await testSetup.renderOnce();
+      const extFrame = testSetup.captureCharFrame();
+      expect(extFrame).toContain("正在核对外部历史…");
+      expect(extFrame).not.toContain("第 2/4 批");
+
+      syncResolvers[0]?.();
+      await flushMicrotasks();
+      await testSetup.renderOnce();
+      const doneFrame = testSetup.captureCharFrame();
+      expect(doneFrame).toContain("记忆整理完成 · 处理 4 批，应用 2 项变更，游标 seg2#18");
+      expect(app.getState().messages.filter((m) => m.kind === "mind_sync")).toHaveLength(1);
+
+      host.emit({
+        type: "plugin_event",
+        source: "mind",
+        topic: "mind.sync_progress",
+        payload: {
+          syncId: "mind-sync-2",
+          mode: "sealed_auto",
+          phase: "failed",
+          processedBatches: 0,
+          appliedOps: 0,
+          skippedDuplicates: 0,
+          cursor: null,
+          error: "网络超时",
+        },
+      });
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("后台记忆整理失败 · 网络超时");
     } finally {
       await app.dispose();
       testSetup.renderer.destroy();

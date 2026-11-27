@@ -320,6 +320,7 @@ export {
   mcpResourcePolicyName,
   normalizeUrlOriginAndPath,
   publicToolName,
+  sanitizeMcpInstructionText,
   scrubSubprocessEnv,
   SecretRedactor,
   validateServerId,
@@ -355,6 +356,7 @@ export {
   DEFAULT_MAX_RAW_MCP_OUTPUT_CHARS,
 } from "./plugins/mcp/result-adapter.ts";
 export type { AdaptCallToolResultOptions } from "./plugins/mcp/result-adapter.ts";
+export { MAX_CONFIG_INSTRUCTION_CHARS } from "./plugins/mcp/types.ts";
 export type {
   IndexedMcpTool,
   McpConfigFile,
@@ -667,6 +669,7 @@ export {
   MIND_REMOVE_SESSIONS_EVENT,
   MIND_SEARCH_HISTORY_TOOL_NAME,
   MIND_SEARCH_TOPICS_TOOL_NAME,
+  MIND_SYNC_PROGRESS_EVENT,
   MIND_WRITE_TOOL_NAME,
 } from "./plugins/mind/types.ts";
 export type {
@@ -675,6 +678,7 @@ export type {
   CleanedTurn,
   CuratedSearchHit,
   DaydreamBatchOutcome,
+  DaydreamProgressUpdate,
   HistoryDocumentInput,
   HistoryIndexStats,
   HistoryReadDocOptions,
@@ -690,6 +694,9 @@ export type {
   MindPluginHandle,
   MindPluginOptions,
   MindStatusView,
+  MindSyncProgressEvent,
+  MindSyncProgressPhase,
+  MindSyncTriggerMode,
   MindToggles,
   MindWriteActor,
   MindWriteOp,

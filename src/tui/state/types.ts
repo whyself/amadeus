@@ -107,6 +107,21 @@ export type TuiMessageItem =
     }
   | {
       readonly id: string;
+      readonly kind: "mind_sync";
+      readonly syncId: string;
+      readonly mode: "manual" | "sealed_auto";
+      readonly phase: "daydream" | "external_sync" | "completed" | "failed";
+      readonly batchIndex?: number;
+      readonly totalBatches?: number;
+      readonly processedBatches: number;
+      readonly appliedOps: number;
+      readonly skippedDuplicates: number;
+      readonly cursor: string | null;
+      readonly externalIndexed?: number;
+      readonly error?: string;
+    }
+  | {
+      readonly id: string;
       readonly kind: "error";
       readonly summary: string;
       readonly detail?: string;

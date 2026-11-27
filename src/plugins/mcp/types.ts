@@ -36,12 +36,15 @@ export interface McpReconnectConfig {
   readonly maxDelayMs?: number;
 }
 
+export const MAX_CONFIG_INSTRUCTION_CHARS = 4_000;
+
 export interface McpServerBaseConfig {
   readonly id: string;
   readonly enabled?: boolean;
   readonly alwaysLoad?: boolean;
   readonly defaultPolicy?: McpServerDefaultPolicy;
   readonly trustReadOnlyHint?: boolean;
+  readonly instructions?: string;
   readonly includeTools?: readonly string[];
   readonly excludeTools?: readonly string[];
   readonly connectTimeoutMs?: number;

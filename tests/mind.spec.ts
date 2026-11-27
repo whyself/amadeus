@@ -21,6 +21,7 @@ import {
   MIND_REMOVE_SESSIONS_EVENT,
   MIND_SEARCH_HISTORY_TOOL_NAME,
   MIND_SEARCH_TOPICS_TOOL_NAME,
+  MIND_SYNC_PROGRESS_EVENT,
   MIND_WRITE_TOOL_NAME,
   MindDaydreamRunner,
   MindFileLock,
@@ -1474,6 +1475,204 @@ describe("Codex 代码审核回归防线（P0 / P1 / P2）", () => {
       expect(catHits[0]?.anchor).toBe("amadeus:seg10#2");
     } finally {
       idx.close();
+    }
+  });
+
+  test("MindDaydreamRunner 逐批进度回调与 mind.sync_progress 事件（manual / sealed_auto / failed）", async () => {
+    const root = await makeTempDir("amadeus-mind-progress-");
+    const sessionDir = path.join(root, "session");
+    const mindDir = path.join(root, "mind");
+    await ensureMindLayout(mindDir);
+
+    const progressUpdates: Array<{ readonly batchIndex: number; readonly totalBatches: number }> = [];
+    const multiBatchProvider = createScriptedProvider([
+      () => [
+        { type: "text_delta", text: '{"ops":[],"summary":"batch1"}' },
+        { type: "finish", stopReason: "stop" },
+      ],
+      () => [
+        { type: "text_delta", text: '{"ops":[],"summary":"batch2"}' },
+        { type: "finish", stopReason: "stop" },
+      ],
+    ]);
+    const writer = new MindWriter(mindDir, resolveMindBudgets());
+    const runner = new MindDaydreamRunner({
+      dataDir: mindDir,
+      modelProvider: multiBatchProvider.provider,
+      writer,
+      budgets: resolveMindBudgets(),
+      trustedChannels: new Set(["cli"]),
+      maxBatchChars: 120,
+    });
+    const segMulti = makeSegment(1, true, [
+      makeSessionEvent(1, "2026-11-26T01:00:00.000Z", {
+        type: "user_message",
+        channel: "cli",
+        content: "第一段较长对话内容用于触发多批切分测试，确保产生至少两个独立批次。",
+      }),
+      makeSessionEvent(2, "2026-11-26T01:00:05.000Z", {
+        type: "assistant_message",
+        content: "收到第一段对话内容并回复完整确认信息，使该回合超过单批字符上限。",
+        stopReason: "stop",
+      }),
+      makeSessionEvent(3, "2026-11-26T01:01:00.000Z", {
+        type: "user_message",
+        channel: "cli",
+        content: "第二段独立闭合回合内容，用于验证第二批进度回调递增。",
+      }),
+      makeSessionEvent(4, "2026-11-26T01:01:05.000Z", {
+        type: "assistant_message",
+        content: "收到第二段对话内容并回复确认。",
+        stopReason: "stop",
+      }),
+    ]);
+    const runnerOutcome = await runner.runOnSegments([segMulti], new AbortController().signal, {
+      onProgress: (info) => {
+        progressUpdates.push({ batchIndex: info.batchIndex, totalBatches: info.totalBatches });
+      },
+    });
+    expect(runnerOutcome.processedBatches).toBe(2);
+    expect(progressUpdates).toEqual([
+      { batchIndex: 1, totalBatches: 2 },
+      { batchIndex: 2, totalBatches: 2 },
+    ]);
+
+    const hostMindDir = path.join(root, "host-mind");
+    const mainProvider = createScriptedProvider([
+      () => [
+        { type: "text_delta", text: "好的，已记住。" },
+        {
+          type: "usage",
+          usage: { uncachedInputTokens: 60, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 12 },
+        },
+        { type: "finish", stopReason: "stop" },
+      ],
+      () => [
+        { type: "text_delta", text: "第二轮回复。" },
+        {
+          type: "usage",
+          usage: { uncachedInputTokens: 60, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 12 },
+        },
+        { type: "finish", stopReason: "stop" },
+      ],
+    ]);
+
+    let failNextDaydream = false;
+    const daydreamProvider: ModelProvider = {
+      modelId: "daydream-progress-model",
+      async *stream(): AsyncIterable<LlmStreamChunk> {
+        if (failNextDaydream) {
+          throw new Error("simulated daydream failure token sk-ant-secret1234567890abcdef");
+        }
+        yield {
+          type: "text_delta",
+          text: JSON.stringify({
+            ops: [
+              {
+                op: "add",
+                target: "MEMORY",
+                section: "用户画像与偏好",
+                text: "喜欢非阻塞进度条展示",
+                source: "amadeus:seg1#2",
+              },
+            ],
+            summary: "记录进度条偏好",
+          }),
+        };
+        yield { type: "finish", stopReason: "stop" };
+      },
+    };
+
+    const mindHandle = createMindPluginWithHandle({
+      dataDir: hostMindDir,
+      modelProvider: daydreamProvider,
+      initialToggles: { indexExternalSessions: false },
+    });
+
+    const host = createDefaultSessionHost({
+      sessionId: "mind-progress-host",
+      sessionDir,
+      workspaceDir: root,
+      provider: mainProvider.provider,
+      prefixProvider: () => [{ text: "sys", cacheControl: "ephemeral" }],
+      permissionPolicy: { mode: "default", deny: [], ask: [], allow: [] },
+      contextPressure: { contextWindow: 128_000, maxOutputTokens: 4_096 },
+      loopGuard: {
+        maxIterations: 4,
+        maxTotalTokens: 100_000,
+        maxConsecutiveDuplicates: 3,
+        turnTimeoutMs: 10_000,
+      },
+      plugins: [mindHandle.plugin],
+    });
+
+    const progressEvents: Array<Record<string, unknown>> = [];
+    const finishedTurns = new Set<string>();
+    const sub = host.subscribe((event: HostEvent) => {
+      if (event.type === "turn_finished") {
+        finishedTurns.add(event.turnId);
+      }
+      if (event.type === "plugin_event" && event.topic === MIND_SYNC_PROGRESS_EVENT && event.payload) {
+        progressEvents.push(event.payload as Record<string, unknown>);
+      }
+    });
+
+    try {
+      await host.start();
+      const schemas = host.listPluginEvents();
+      const progressSchema = schemas.find((s) => s.topic === MIND_SYNC_PROGRESS_EVENT);
+      expect(progressSchema).toBeDefined();
+      expect(progressSchema?.subscribable).toBe(false);
+      expect(progressEvents).toHaveLength(0);
+
+      const t1 = await host.sendMessage({ text: "我喜欢非阻塞进度条展示", channel: "cli" });
+      await waitUntil(() => finishedTurns.has(t1.turnId));
+
+      const manualOutcome = await mindHandle.syncNow();
+      expect(manualOutcome.processedBatches).toBe(1);
+      expect(manualOutcome.appliedOps).toBe(1);
+
+      const manualPhases = progressEvents
+        .filter((e) => e["mode"] === "manual")
+        .map((e) => e["phase"]);
+      expect(manualPhases[0]).toBe("daydream");
+      expect(manualPhases[manualPhases.length - 1]).toBe("completed");
+      const batchEv = progressEvents.find(
+        (e) => e["mode"] === "manual" && e["phase"] === "daydream" && e["totalBatches"] === 1,
+      );
+      expect(batchEv?.["batchIndex"]).toBe(1);
+      const doneEv = progressEvents.find(
+        (e) => e["mode"] === "manual" && e["phase"] === "completed",
+      );
+      expect(doneEv?.["processedBatches"]).toBe(1);
+      expect(doneEv?.["appliedOps"]).toBe(1);
+      expect(doneEv?.["cursor"]).toMatch(/^seg1#\d+$/);
+
+      const t2 = await host.sendMessage({ text: "再聊一句触发失败测试", channel: "cli" });
+      await waitUntil(() => finishedTurns.has(t2.turnId));
+      failNextDaydream = true;
+      await expectRejected(mindHandle.syncNow(), /simulated daydream failure/);
+      const failedEv = progressEvents.find((e) => e["phase"] === "failed");
+      expect(failedEv).toBeDefined();
+      expect(failedEv?.["error"]).toContain("simulated daydream failure");
+      expect(failedEv?.["error"]).not.toContain("sk-ant-secret1234567890abcdef");
+      expect(failedEv?.["error"]).toContain("[REDACTED:");
+
+      const prevSyncIds = new Set(
+        progressEvents.flatMap((e) => (typeof e["syncId"] === "string" ? [e["syncId"]] : [])),
+      );
+      failNextDaydream = false;
+      await host.setPluginEnabled("mind", false, { channel: "cli" });
+      await host.setPluginEnabled("mind", true, { channel: "cli" });
+      await mindHandle.syncNow();
+      const postReloadEv = progressEvents[progressEvents.length - 1];
+      expect(postReloadEv?.["phase"]).toBe("completed");
+      const postSyncId = typeof postReloadEv?.["syncId"] === "string" ? postReloadEv["syncId"] : "";
+      expect(postSyncId.length).toBeGreaterThan(0);
+      expect(prevSyncIds.has(postSyncId)).toBe(false);
+    } finally {
+      sub.unsubscribe();
+      await host.stop();
     }
   });
 });

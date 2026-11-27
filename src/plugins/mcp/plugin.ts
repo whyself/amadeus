@@ -186,13 +186,99 @@ function sliceUtf16Safe(text: string, maxChars: number): string {
   return text.slice(0, cut);
 }
 
+interface DeliveredInstructionState {
+  readonly full: string;
+  readonly emittedLength: number;
+}
+
+function formatServerInstructionSection(params: {
+  readonly serverViews: readonly McpServerView[];
+  readonly relevantServerIds: ReadonlySet<string>;
+  readonly deliveredInstructions: Map<string, DeliveredInstructionState>;
+  readonly forceInstructions: boolean;
+  readonly maxInstructionAggregateChars: number;
+}): string | null {
+  const {
+    serverViews,
+    relevantServerIds,
+    deliveredInstructions,
+    forceInstructions,
+    maxInstructionAggregateChars,
+  } = params;
+  if (relevantServerIds.size === 0) return null;
+
+  const instructionBlocks: string[] = [];
+  const capSuffix = "... [aggregate budget capped]";
+  let aggregateChars = 0;
+  for (const view of serverViews) {
+    if (view.status !== "connected" || view.defaultPolicy === "deny" || !view.instructions) {
+      continue;
+    }
+    if (!relevantServerIds.has(view.id)) continue;
+    const sourceLabel = `mcp:${view.id}:instructions`;
+    const separatorOverhead = instructionBlocks.length > 0 ? 2 : 0;
+    const maxBlockChars = maxInstructionAggregateChars - aggregateChars - separatorOverhead;
+    const wrapperOverhead = wrapUntrustedMcpContent(sourceLabel, "").length;
+    if (maxBlockChars <= wrapperOverhead) break;
+
+    let rawBudget = maxBlockChars - wrapperOverhead;
+    let emittedText: string;
+    if (view.instructions.length <= rawBudget) {
+      emittedText = view.instructions;
+    } else if (rawBudget > capSuffix.length) {
+      emittedText = `${sliceUtf16Safe(view.instructions, rawBudget - capSuffix.length)}${capSuffix}`;
+    } else {
+      break;
+    }
+
+    let wrapped = wrapUntrustedMcpContent(sourceLabel, emittedText);
+    for (let attempt = 0; attempt < 6 && wrapped.length > maxBlockChars; attempt++) {
+      rawBudget -= wrapped.length - maxBlockChars;
+      if (rawBudget <= capSuffix.length) {
+        emittedText = "";
+        break;
+      }
+      emittedText = `${sliceUtf16Safe(view.instructions, rawBudget - capSuffix.length)}${capSuffix}`;
+      wrapped = wrapUntrustedMcpContent(sourceLabel, emittedText);
+    }
+    if (emittedText.length === 0 || wrapped.length > maxBlockChars) {
+      break;
+    }
+
+    const emittedLength =
+      emittedText === view.instructions
+        ? view.instructions.length
+        : Math.max(0, emittedText.length - capSuffix.length);
+    const prev = deliveredInstructions.get(view.id);
+    if (
+      !forceInstructions &&
+      prev &&
+      prev.full === view.instructions &&
+      prev.emittedLength >= emittedLength
+    ) {
+      continue;
+    }
+    deliveredInstructions.set(view.id, {
+      full: view.instructions,
+      emittedLength:
+        prev && prev.full === view.instructions
+          ? Math.max(prev.emittedLength, emittedLength)
+          : emittedLength,
+    });
+    aggregateChars += separatorOverhead + wrapped.length;
+    instructionBlocks.push(wrapped);
+  }
+  if (instructionBlocks.length === 0) return null;
+  return `Server Instructions:\n${instructionBlocks.join("\n\n")}`;
+}
+
 function formatToolCatalogResults(params: {
   readonly tools: readonly IndexedMcpTool[];
   readonly totalToolsInScope: number;
   readonly query: string;
   readonly serverViews: readonly McpServerView[];
   readonly requestedServer?: string;
-  readonly deliveredInstructions: Map<string, string>;
+  readonly deliveredInstructions: Map<string, DeliveredInstructionState>;
   readonly forceInstructions: boolean;
   readonly maxInstructionAggregateChars: number;
 }): string {
@@ -228,55 +314,15 @@ function formatToolCatalogResults(params: {
     relevantServerIds.add(tool.serverId);
   }
 
-  if (relevantServerIds.size > 0) {
-    const instructionBlocks: string[] = [];
-    const capSuffix = "... [aggregate budget capped]";
-    let aggregateChars = 0;
-    for (const view of serverViews) {
-      if (view.status !== "connected" || view.defaultPolicy === "deny" || !view.instructions) {
-        continue;
-      }
-      if (!relevantServerIds.has(view.id)) continue;
-      const sourceLabel = `mcp:${view.id}:instructions`;
-      const separatorOverhead = instructionBlocks.length > 0 ? 2 : 0;
-      const maxBlockChars = maxInstructionAggregateChars - aggregateChars - separatorOverhead;
-      const wrapperOverhead = wrapUntrustedMcpContent(sourceLabel, "").length;
-      if (maxBlockChars <= wrapperOverhead) break;
-
-      let rawBudget = maxBlockChars - wrapperOverhead;
-      let emittedText: string;
-      if (view.instructions.length <= rawBudget) {
-        emittedText = view.instructions;
-      } else if (rawBudget > capSuffix.length) {
-        emittedText = `${sliceUtf16Safe(view.instructions, rawBudget - capSuffix.length)}${capSuffix}`;
-      } else {
-        break;
-      }
-
-      let wrapped = wrapUntrustedMcpContent(sourceLabel, emittedText);
-      for (let attempt = 0; attempt < 6 && wrapped.length > maxBlockChars; attempt++) {
-        rawBudget -= wrapped.length - maxBlockChars;
-        if (rawBudget <= capSuffix.length) {
-          emittedText = "";
-          break;
-        }
-        emittedText = `${sliceUtf16Safe(view.instructions, rawBudget - capSuffix.length)}${capSuffix}`;
-        wrapped = wrapUntrustedMcpContent(sourceLabel, emittedText);
-      }
-      if (emittedText.length === 0 || wrapped.length > maxBlockChars) {
-        break;
-      }
-
-      if (!forceInstructions && deliveredInstructions.get(view.id) === emittedText) {
-        continue;
-      }
-      deliveredInstructions.set(view.id, emittedText);
-      aggregateChars += separatorOverhead + wrapped.length;
-      instructionBlocks.push(wrapped);
-    }
-    if (instructionBlocks.length > 0) {
-      sections.push(`Server Instructions:\n${instructionBlocks.join("\n\n")}`);
-    }
+  const instructionSection = formatServerInstructionSection({
+    serverViews,
+    relevantServerIds,
+    deliveredInstructions,
+    forceInstructions,
+    maxInstructionAggregateChars,
+  });
+  if (instructionSection) {
+    sections.push(instructionSection);
   }
 
   if (tools.length === 0) {
@@ -306,10 +352,20 @@ function formatToolCatalogResults(params: {
   return sections.join("\n\n");
 }
 
-function formatToolSchemaResults(
-  requestedNames: readonly string[],
-  manager: McpClientManager,
-): string {
+function formatToolSchemaResults(params: {
+  readonly requestedNames: readonly string[];
+  readonly manager: McpClientManager;
+  readonly deliveredInstructions: Map<string, DeliveredInstructionState>;
+  readonly forceInstructions: boolean;
+  readonly maxInstructionAggregateChars: number;
+}): string {
+  const {
+    requestedNames,
+    manager,
+    deliveredInstructions,
+    forceInstructions,
+    maxInstructionAggregateChars,
+  } = params;
   const uniqueNames = [...new Set(requestedNames)].slice(0, MAX_SCHEMA_FETCH_BATCH);
   const resolved: IndexedMcpTool[] = [];
   const missing: string[] = [];
@@ -325,6 +381,21 @@ function formatToolSchemaResults(
 
   const sections: string[] = [];
   if (resolved.length > 0) {
+    const relevantServerIds = new Set<string>();
+    for (const tool of resolved) {
+      relevantServerIds.add(tool.serverId);
+    }
+    const instructionSection = formatServerInstructionSection({
+      serverViews: manager.listServers(),
+      relevantServerIds,
+      deliveredInstructions,
+      forceInstructions,
+      maxInstructionAggregateChars,
+    });
+    if (instructionSection) {
+      sections.push(instructionSection);
+    }
+
     const formattedTools = resolved.map((tool) =>
       wrapUntrustedMcpContent(
         `mcp:${tool.serverId}:schema`,
@@ -370,7 +441,7 @@ export function createMcpPluginWithHandle(options: McpPluginOptions): McpPluginH
     async setup(api) {
       let hostApi: HostExtensionApi | null = api;
       let notifiedInitial = false;
-      const deliveredInstructions = new Map<string, string>();
+      const deliveredInstructions = new Map<string, DeliveredInstructionState>();
 
       const manager = new McpClientManager({
         ...options,
@@ -511,7 +582,16 @@ export function createMcpPluginWithHandle(options: McpPluginOptions): McpPluginH
               .filter((item): item is string => typeof item === "string")
               .map((item) => item.trim())
               .filter((item) => item.length > 0);
-            return Promise.resolve(formatToolSchemaResults(requestedNames, manager));
+            const forceInstructions = args["includeInstructions"] === true;
+            return Promise.resolve(
+              formatToolSchemaResults({
+                requestedNames,
+                manager,
+                deliveredInstructions,
+                forceInstructions,
+                maxInstructionAggregateChars,
+              }),
+            );
           }
 
           const query = typeof args["query"] === "string" ? args["query"].trim() : "";

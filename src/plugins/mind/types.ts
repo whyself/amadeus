@@ -16,6 +16,34 @@ export const MIND_WRITE_TOOL_NAME = "mind_write";
 
 export const MIND_INDEX_SESSIONS_EVENT = "mind.index_sessions";
 export const MIND_REMOVE_SESSIONS_EVENT = "mind.remove_sessions";
+export const MIND_SYNC_PROGRESS_EVENT = "mind.sync_progress";
+
+export type MindSyncTriggerMode = "manual" | "sealed_auto";
+
+export type MindSyncProgressPhase = "daydream" | "external_sync" | "completed" | "failed";
+
+export interface MindSyncProgressEvent {
+  readonly syncId: string;
+  readonly mode: MindSyncTriggerMode;
+  readonly phase: MindSyncProgressPhase;
+  readonly batchIndex?: number;
+  readonly totalBatches?: number;
+  readonly processedBatches: number;
+  readonly appliedOps: number;
+  readonly skippedDuplicates: number;
+  readonly cursor: string | null;
+  readonly externalIndexed?: number;
+  readonly error?: string;
+}
+
+export interface DaydreamProgressUpdate {
+  readonly batchIndex: number;
+  readonly totalBatches: number;
+  readonly processedBatches: number;
+  readonly appliedOps: number;
+  readonly skippedDuplicates: number;
+  readonly cursor: MindCursor | null;
+}
 
 export const MEMORY_SECTIONS = [
   "用户画像与偏好",

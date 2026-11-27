@@ -129,6 +129,59 @@ export function assertSafeHttpEndpoint(
   return parsed;
 }
 
+const BIDI_AND_BOM_RE = /[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
+export function sanitizeMcpInstructionText(raw: string): string {
+  const normalized = raw.replace(/\r\n?/g, "\n");
+  let out = "";
+  let i = 0;
+  while (i < normalized.length) {
+    const code = normalized.charCodeAt(i);
+    if (code === 0x1b) {
+      const next = normalized.charCodeAt(i + 1);
+      if (next === 0x5b) {
+        i += 2;
+        while (i < normalized.length) {
+          const c = normalized.charCodeAt(i);
+          i += 1;
+          if (c >= 0x40 && c <= 0x7e) break;
+        }
+        continue;
+      }
+      if (next === 0x5d) {
+        i += 2;
+        while (i < normalized.length) {
+          const c = normalized.charCodeAt(i);
+          if (c === 0x07) {
+            i += 1;
+            break;
+          }
+          if (c === 0x1b && normalized.charCodeAt(i + 1) === 0x5c) {
+            i += 2;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      i += next >= 0x40 && next <= 0x5f ? 2 : 1;
+      continue;
+    }
+    if (code === 9 || code === 10) {
+      out += normalized[i];
+      i += 1;
+      continue;
+    }
+    if (code < 32 || code === 127 || (code >= 0x80 && code <= 0x9f)) {
+      i += 1;
+      continue;
+    }
+    out += normalized[i];
+    i += 1;
+  }
+  return out.replace(BIDI_AND_BOM_RE, "").trim();
+}
+
 export function wrapUntrustedMcpContent(source: string, content: string): string {
   const safeSource = source.replace(/[^A-Za-z0-9:._-]/g, "_");
   const escaped = content.replace(CLOSING_UNTRUSTED_TAG_RE, "<\\/untrusted_content");
@@ -171,6 +224,10 @@ export class SecretRedactor {
     const trimmed = secret.trim();
     if (trimmed.length < 4) return;
     this.secrets.add(trimmed);
+    const sanitized = sanitizeMcpInstructionText(trimmed);
+    if (sanitized !== trimmed && sanitized.length >= 4) {
+      this.secrets.add(sanitized);
+    }
     const encoded = encodeURIComponent(trimmed);
     if (encoded !== trimmed && encoded.length >= 4) {
       this.secrets.add(encoded);

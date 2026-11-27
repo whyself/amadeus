@@ -14,6 +14,7 @@ import {
   formatMcpError,
   isLoopbackHost,
   publicToolName,
+  sanitizeMcpInstructionText,
   scrubSubprocessEnv,
   SecretRedactor,
   validateServerId,
@@ -21,6 +22,7 @@ import {
 } from "./naming.ts";
 import { McpAuthRequiredError, McpOAuthController, MemoryMcpTokenStore } from "./oauth.ts";
 import { adaptCallToolResult, DEFAULT_MAX_RAW_MCP_OUTPUT_CHARS } from "./result-adapter.ts";
+import { MAX_CONFIG_INSTRUCTION_CHARS } from "./types.ts";
 import type {
   IndexedMcpTool,
   McpManagerOptions,
@@ -70,6 +72,7 @@ interface IndexedSearchDoc {
 
 interface ManagedServerEntry {
   readonly config: McpServerConfig;
+  readonly configuredInstructionsRaw: string | undefined;
   enabled: boolean;
   status: McpServerStatus;
   client: Client | null;
@@ -285,21 +288,121 @@ function computeToolSchemaDigest(params: {
     .slice(0, 16);
 }
 
-function normalizeServerInstructions(
-  raw: string | undefined,
-  maxChars: number,
-  redactor: SecretRedactor,
-): string | undefined {
-  if (!raw) return undefined;
-  const cleaned = redactor.redact(raw.replaceAll("\r\n", "\n").trim());
-  if (cleaned.length === 0) return undefined;
-  if (cleaned.length <= maxChars) return cleaned;
+function truncateInstructionText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
   let cut = maxChars;
-  const code = cleaned.charCodeAt(cut - 1);
+  const code = text.charCodeAt(cut - 1);
   if (code >= 0xd800 && code <= 0xdbff) {
     cut--;
   }
-  return `${cleaned.slice(0, cut)}\n...[instructions truncated at ${maxChars} chars]`;
+  return `${text.slice(0, cut)}\n...[instructions truncated at ${maxChars} chars]`;
+}
+
+function normalizeInstructionSource(
+  raw: string | undefined,
+  redactor: SecretRedactor,
+): string | undefined {
+  if (!raw) return undefined;
+  const redactedRaw = redactor.redact(raw);
+  const sanitized = sanitizeMcpInstructionText(redactedRaw);
+  const cleaned = sanitizeMcpInstructionText(redactor.redact(sanitized));
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function normalizeInstructionKey(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function splitInstructionParagraphs(text: string): string[] {
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let activeFenceChar: "`" | "~" | null = null;
+  let activeFenceLen = 0;
+
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const ch = marker[0] as "`" | "~";
+      if (activeFenceChar === null) {
+        activeFenceChar = ch;
+        activeFenceLen = marker.length;
+      } else if (ch === activeFenceChar && marker.length >= activeFenceLen && trimmed === marker) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+      }
+      current.push(line);
+      continue;
+    }
+
+    if (activeFenceChar === null && trimmed.length === 0) {
+      if (current.length > 0) {
+        blocks.push(current.join("\n").trim());
+        current = [];
+      }
+      continue;
+    }
+    current.push(line);
+  }
+  if (current.length > 0) {
+    blocks.push(current.join("\n").trim());
+  }
+  return blocks.filter((b) => b.length > 0);
+}
+
+function isFenceMarkerLine(line: string): boolean {
+  return /^(?:```|~~~)/.test(line.trim());
+}
+
+function filterDuplicateRemoteParagraphs(configured: string, remote: string): string {
+  const configuredParagraphKeys = new Set<string>();
+  const configuredLineKeys = new Set<string>();
+  for (const para of splitInstructionParagraphs(configured)) {
+    configuredParagraphKeys.add(normalizeInstructionKey(para));
+  }
+  for (const line of configured.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0 || isFenceMarkerLine(trimmed)) continue;
+    configuredLineKeys.add(normalizeInstructionKey(trimmed));
+  }
+
+  const keptRemote: string[] = [];
+  for (const para of splitInstructionParagraphs(remote)) {
+    const paraKey = normalizeInstructionKey(para);
+    if (configuredParagraphKeys.has(paraKey)) {
+      continue;
+    }
+    const isSingleNonFenceLine = !para.includes("\n") && !isFenceMarkerLine(para);
+    if (isSingleNonFenceLine && configuredLineKeys.has(paraKey)) {
+      continue;
+    }
+    keptRemote.push(para);
+  }
+  return keptRemote.join("\n\n");
+}
+
+function combineServerInstructions(
+  configuredRaw: string | undefined,
+  remoteRaw: string | undefined,
+  maxChars: number,
+  redactor: SecretRedactor,
+): string | undefined {
+  const configured = normalizeInstructionSource(configuredRaw, redactor);
+  const remote = normalizeInstructionSource(remoteRaw, redactor);
+  if (!configured && !remote) return undefined;
+  if (configured && !remote) return truncateInstructionText(configured, maxChars);
+  if (!configured && remote) return truncateInstructionText(remote, maxChars);
+
+  const dedupedRemote = filterDuplicateRemoteParagraphs(configured!, remote!);
+  if (dedupedRemote.length === 0) {
+    return truncateInstructionText(configured!, maxChars);
+  }
+  const merged = sanitizeMcpInstructionText(redactor.redact(`${configured!}\n\n${dedupedRemote}`));
+  if (merged.length <= maxChars) {
+    return merged;
+  }
+  return truncateInstructionText(merged, maxChars);
 }
 
 function capTextBounded(text: string, maxChars: number): string {
@@ -521,6 +624,22 @@ export class McpClientManager {
       }
       seen.add(spec.id);
 
+      let configuredInstructionsRaw: string | undefined;
+      if (spec.instructions !== undefined) {
+        if (typeof spec.instructions !== "string") {
+          throw new Error(`MCP server "${spec.id}" instructions must be a string.`);
+        }
+        const cleaned = sanitizeMcpInstructionText(spec.instructions);
+        if (cleaned.length > MAX_CONFIG_INSTRUCTION_CHARS) {
+          throw new Error(
+            `MCP server "${spec.id}" instructions length (${cleaned.length}) exceeds maximum (${MAX_CONFIG_INSTRUCTION_CHARS} chars).`,
+          );
+        }
+        if (cleaned.length > 0) {
+          configuredInstructionsRaw = cleaned;
+        }
+      }
+
       if (spec.transport === "streamable-http") {
         const parsedUrl = new URL(spec.url);
         const hasSensitiveHeader =
@@ -571,6 +690,7 @@ export class McpClientManager {
       const enabled = spec.enabled !== false;
       this.servers.set(spec.id, {
         config: spec,
+        configuredInstructionsRaw,
         enabled,
         status: enabled ? "disconnected" : "disabled",
         client: null,
@@ -1280,7 +1400,8 @@ export class McpClientManager {
           entry.serverVersion = serverInfo
             ? this.redactor.redact(`${serverInfo.name}@${serverInfo.version}`)
             : undefined;
-          entry.instructions = normalizeServerInstructions(
+          entry.instructions = combineServerInstructions(
+            entry.configuredInstructionsRaw,
             client.getInstructions(),
             this.options.maxInstructionChars ?? DEFAULT_MAX_INSTRUCTION_CHARS,
             this.redactor,

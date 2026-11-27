@@ -1,5 +1,5 @@
 ---
-date: 2026-11-25
+date: 2026-11-27
 code:
   - src/plugins/mcp/types.ts
   - src/plugins/mcp/naming.ts
@@ -55,7 +55,7 @@ flowchart TB
 - `src/plugins/mcp/result-adapter.ts`：`CallToolResult` 到 Amadeus `ToolReturnValue` 的规范转换（base64 解码前字节与总量预检、复用 [image-validation.ts](../../src/runtime/image-validation.ts) 的图片校验、按块流式截断上限、密钥脱敏与 `<untrusted_content>` 包裹）。
 - `src/plugins/mcp/manager.ts`：`McpClientManager` 单 Server 串行状态机、每代独立 `AbortController`、握手瞬态快速重试、跨 Server 全局工具唯一性与分页预算校验、版本化 `refreshTools`、有界超时关闭、按目录版本缓存的 BM25 检索与派发前目标快照强核验。
 - `src/plugins/mcp/plugin.ts`：`createMcpPlugin` / `createMcpPluginWithHandle` 标准 `HostPlugin` 适配层，每次 `setup` 创建独立运行实例支持热开关重激活，通过 `resolvePolicyTarget` 将工具调用与资源访问统一交由宿主 `PermissionGate` 裁决。
-- `src/plugins/mcp/config.ts`：声明式配置解析、显式拒绝未开放的 `alwaysLoad: true`、带凭据端点 HTTPS 约束与精细化 `${env:VAR}` 模板脱敏展开。
+- `src/plugins/mcp/config.ts`：声明式配置解析、显式拒绝未开放的 `alwaysLoad: true`、单服务自定义 `instructions` 合法性与长度上限校验、带凭据端点 HTTPS 约束与精细化 `${env:VAR}` 模板脱敏展开。
 
 ### 组装在提示词中的内容
 
@@ -86,8 +86,32 @@ mcp_servers: <id> (connected, <toolCount> tools[, resources]); <id2> (connected,
      - **按名精准取 Schema 模式**（传入 `tools: string[]`）：仅对模型显式选中的 1～N 个限定工具名批量返回完整描述与 `inputSchema`，零陪跑、零冗余；未命中、所属 Server 离线或被 `deny` 时明确回报缺失原因。
    - 抽屉 3 通过 [Session Host](../architecture/session-host.md) 的 `registerPrefixProvider` 注入一段完全静态、不设 `cacheControl`、不含具体 Server 名的通用使用规程，并提醒模型将 `<untrusted_content>` 视为外部不可信数据。
    - 抽屉 4 通过 `registerTurnMetaProvider` 落盘当前 MCP Server 动态目录：仅在首轮、Compaction 切段后首轮或 Server 状态与工具数变化当轮，于该轮 `user_message.turnMetaLines` 写入一行极简状态，保证前置历史 KV-Cache 全命中且 100% 请求可重建。
-   - 握手阶段从各 Server 采集的可选 `instructions` 经单 Server 裁剪（`maxInstructionChars`）、多 Server 聚合预算裁剪（`maxInstructionAggregateChars`）与密钥脱敏后，随 `mcp_tool_search` 目录模式按需披露。同进程会话内的去重状态仅作为运行期尽力降噪优化（仅登记实际输出版本，监听 `context_relieved` 或指令变更后重发，无匹配且未指定 Server 时不回退附带全部在线指令；不承诺跨冷重启去重）。
+   - **单服务指令与自定义提示词按需披露**：每条 MCP Server 配置支持可选 `instructions?: string`（配置解析与管理器构造双层校验类型与 `4,000` 字符上限，不展开 `${env:...}` 模板）。配置 `instructions` 与握手期远端返回的 `instructions` 均经过控制字符与双向隔离符清洗（`sanitizeMcpInstructionText`）、`SecretRedactor` 密钥脱敏，按段落去重合并（优先保留用户配置内容，再分配剩余预算给远端说明）并受单 Server 上限（`maxInstructionChars`，默认 `2,000` 字符）与多 Server 聚合预算（`maxInstructionAggregateChars`，默认 `4,000` 字符）约束；仅在模型调用 `mcp_tool_search` 查询该服务工具目录或按名拉取工具 Schema 详情时，以 `<untrusted_content>` 包裹按需披露，绝不注入抽屉 3 静态前缀以维持零 KV-Cache 击穿。同进程会话内的去重状态作为运行期尽力降噪优化（仅登记实际输出版本，目录与详情模式共用同一去重表，监听 `context_relieved` 或指令变更后重发，无匹配且未指定 Server 时不回退附带全部在线指令；不承诺跨冷重启去重）。
    - `alwaysLoad: true` 当前在配置解析与管理器构造阶段均显式拒绝，待 `SessionHost` 支持版本化动态工具表后再开放（`TODO`）。
+
+### 配置示例：接入官方 `@playwright/mcp`
+
+在 `mcp.json` 中以 `stdio` 接入本地安装的官方 `@playwright/mcp`（Windows 下推荐直接由 `node` 执行已安装包的 `cli.js`，避免经由 `npx.CMD` 间接拉起 `cmd.exe`），结合持久化浏览器数据目录、`vision` 能力组与单服务自定义 `instructions` 为模型提供高风险外部操作指引（实际调用授权仍由宿主统一权限策略裁决）：
+
+```json
+{
+  "servers": {
+    "playwright": {
+      "transport": "stdio",
+      "command": "node",
+      "args": [
+        "C:\\Users\\<you>\\AppData\\Roaming\\npm\\node_modules\\@playwright\\mcp\\cli.js",
+        "--user-data-dir",
+        "C:\\Users\\<you>\\.amadeus\\playwright-profile",
+        "--caps",
+        "vision"
+      ],
+      "defaultPolicy": "ask",
+      "instructions": "涉及上传、发送、下载、提交表单或付费等会产生外部副作用的操作前，必须先向用户确认后再执行。"
+    }
+  }
+}
+```
 
 2. **无歧义三段命名空间与全局唯一性**
    - `serverId` 仅允许 1～32 位小写 `[a-z0-9_-]`，且禁止包含 `__` 或以 `_` 结尾，确保未截断的 `mcp__<serverId>__<rawName>` 在分隔符上严格无歧义；绝不使用不可信的远端 `serverInfo.name` 派生命名空间。

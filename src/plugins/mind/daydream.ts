@@ -23,6 +23,7 @@ import {
 import type {
   CleanedBatch,
   DaydreamBatchOutcome,
+  DaydreamProgressUpdate,
   MindBudgets,
   MindCursor,
   MindWriteOp,
@@ -261,7 +262,10 @@ export class MindDaydreamRunner {
   async runOnSegments(
     segments: readonly SessionSegmentEvents[],
     signal: AbortSignal,
-    options?: { readonly maxTurnStartSegment?: number },
+    options?: {
+      readonly maxTurnStartSegment?: number;
+      readonly onProgress?: (progress: DaydreamProgressUpdate) => void;
+    },
   ): Promise<DaydreamBatchOutcome> {
     if (signal.aborted) {
       throw new DOMException("Aborted", "AbortError");
@@ -283,9 +287,24 @@ export class MindDaydreamRunner {
     let skippedDuplicates = 0;
     let totalUsage: LlmUsage = emptyUsage();
 
-    for (const batch of batches) {
+    for (let i = 0; i < batches.length; i++) {
+      const batch = batches[i];
+      if (!batch) continue;
       if (signal.aborted) {
         throw new DOMException("Aborted", "AbortError");
+      }
+
+      try {
+        options?.onProgress?.({
+          batchIndex: i + 1,
+          totalBatches: batches.length,
+          processedBatches,
+          appliedOps,
+          skippedDuplicates,
+          cursor,
+        });
+      } catch {
+        void 0;
       }
 
       if (!batch.hasTrustedUserMessage) {

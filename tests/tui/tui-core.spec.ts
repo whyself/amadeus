@@ -21,8 +21,12 @@ import {
   createFilePreferencesStore,
 } from "../../src/tui/platform/storage.ts";
 import {
+  buildMindSyncProgressBar,
   createInitialTuiState,
+  formatMindSyncMessageText,
+  hasRunningMindSync,
   hydrateHistoryIntoState,
+  isHostBusy,
   reduceHostEvent,
   reduceLocalAction,
   selectFooterViewModel,
@@ -439,5 +443,155 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     const port = bindHerdrPort(() => mockHandle as HerdrPluginHandle);
     const overview = port?.getOverview();
     expect(overview?.terminals.map((t) => t.address)).toEqual(["t5v"]);
+  });
+
+  test("mind.sync_progress 原地更新进度行、不阻断主会话且覆盖 manual / sealed_auto / failed", () => {
+    expect(buildMindSyncProgressBar(2, 4)).toBe("██░░");
+    expect(buildMindSyncProgressBar(4, 4)).toBe("████");
+
+    let state = createInitialTuiState({ hostState: makeHostState() });
+    state = reduceHostEvent(
+      state,
+      {
+        type: "plugin_event",
+        source: "mind",
+        topic: "mind.sync_progress",
+        payload: {
+          syncId: "mind-sync-1",
+          mode: "manual",
+          phase: "daydream",
+          batchIndex: 2,
+          totalBatches: 4,
+          processedBatches: 1,
+          appliedOps: 1,
+          skippedDuplicates: 0,
+          cursor: "seg1#4",
+        },
+      },
+      1000,
+    );
+    expect(state.messages).toHaveLength(1);
+    expect(hasRunningMindSync(state)).toBe(true);
+    expect(isHostBusy(state)).toBe(false);
+    const msg1 = state.messages[0];
+    expect(msg1?.kind).toBe("mind_sync");
+    if (msg1?.kind === "mind_sync") {
+      expect(formatMindSyncMessageText(msg1)).toBe("记忆整理中 · [██░░] 第 2/4 批");
+    }
+
+    state = reduceHostEvent(
+      state,
+      {
+        type: "plugin_event",
+        source: "mind",
+        topic: "mind.sync_progress",
+        payload: {
+          syncId: "mind-sync-1",
+          mode: "manual",
+          phase: "external_sync",
+          processedBatches: 4,
+          appliedOps: 3,
+          skippedDuplicates: 1,
+          cursor: "seg2#12",
+        },
+      },
+      1500,
+    );
+    expect(state.messages).toHaveLength(1);
+    if (state.messages[0]?.kind === "mind_sync") {
+      expect(formatMindSyncMessageText(state.messages[0])).toBe("正在核对外部历史…");
+    }
+
+    state = reduceHostEvent(
+      state,
+      {
+        type: "plugin_event",
+        source: "mind",
+        topic: "mind.sync_progress",
+        payload: {
+          syncId: "mind-sync-1",
+          mode: "manual",
+          phase: "completed",
+          processedBatches: 4,
+          appliedOps: 3,
+          skippedDuplicates: 1,
+          cursor: "seg2#12",
+          externalIndexed: 5,
+        },
+      },
+      2000,
+    );
+    expect(state.messages).toHaveLength(1);
+    expect(hasRunningMindSync(state)).toBe(false);
+    if (state.messages[0]?.kind === "mind_sync") {
+      expect(formatMindSyncMessageText(state.messages[0])).toBe(
+        "记忆整理完成 · 处理 4 批，应用 3 项变更，游标 seg2#12，外部同步 5 篇",
+      );
+    }
+
+    state = reduceHostEvent(
+      state,
+      {
+        type: "plugin_event",
+        source: "mind",
+        topic: "mind.sync_progress",
+        payload: {
+          syncId: "mind-sync-2",
+          mode: "sealed_auto",
+          phase: "failed",
+          processedBatches: 0,
+          appliedOps: 0,
+          skippedDuplicates: 0,
+          cursor: null,
+          error: "\u001b[31m模型超时\u001b[0m",
+        },
+      },
+      2500,
+    );
+    expect(state.messages).toHaveLength(2);
+    if (state.messages[1]?.kind === "mind_sync") {
+      expect(formatMindSyncMessageText(state.messages[1])).toBe("后台记忆整理失败 · 模型超时");
+    }
+
+    state = reduceHostEvent(
+      state,
+      {
+        type: "plugin_event",
+        source: "mind",
+        topic: "mind.sync_progress",
+        payload: {
+          syncId: "mind-sync-3",
+          mode: "manual",
+          phase: "daydream",
+          batchIndex: 1,
+          totalBatches: 3,
+          processedBatches: 0,
+          appliedOps: 0,
+          skippedDuplicates: 0,
+          cursor: null,
+        },
+      },
+      3000,
+    );
+    expect(hasRunningMindSync(state)).toBe(true);
+    state = reduceHostEvent(
+      state,
+      {
+        type: "plugin_changed",
+        pluginName: "mind",
+        action: "disabled",
+      },
+      3100,
+    );
+    expect(hasRunningMindSync(state)).toBe(false);
+    const disabledItem = state.messages[2];
+    expect(disabledItem?.kind).toBe("mind_sync");
+    if (disabledItem?.kind === "mind_sync") {
+      expect(disabledItem.phase).toBe("failed");
+      expect(formatMindSyncMessageText(disabledItem)).toBe("记忆整理失败 · Mind 插件已停用");
+    }
+
+    const hydratedWithLive = hydrateHistoryIntoState(state, []);
+    expect(hydratedWithLive.messages.filter((m) => m.kind === "mind_sync")).toHaveLength(3);
   });
 });

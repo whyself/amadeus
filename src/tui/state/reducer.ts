@@ -178,10 +178,13 @@ export function hydrateHistoryIntoState(
     }
   }
 
+  const liveMindSync = state.messages.filter((item) => item.kind === "mind_sync");
+  const combinedMessages = liveMindSync.length > 0 ? [...messages, ...liveMindSync] : messages;
+
   return {
     ...state,
-    messages,
-    splashDismissed: messages.length > 0,
+    messages: combinedMessages,
+    splashDismissed: combinedMessages.length > 0,
   };
 }
 
@@ -217,6 +220,109 @@ function finalizeStreamingMessages(
 
 function markUnreadIfScrolled(state: TuiState): boolean {
   return state.scrollPinnedBottom ? state.hasUnreadBelow : true;
+}
+
+type MindSyncMessageItem = Extract<TuiMessageItem, { readonly kind: "mind_sync" }>;
+
+function parseNonNegativeIntField(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  return Math.floor(value);
+}
+
+function parseMindSyncProgressPayload(
+  payload: Readonly<Record<string, unknown>> | undefined,
+): Omit<MindSyncMessageItem, "id" | "kind"> | null {
+  if (!payload) return null;
+  const rawSyncId = payload["syncId"];
+  const rawMode = payload["mode"];
+  const rawPhase = payload["phase"];
+  if (typeof rawSyncId !== "string" || rawSyncId.trim().length === 0) return null;
+  if (rawMode !== "manual" && rawMode !== "sealed_auto") return null;
+  if (
+    rawPhase !== "daydream" &&
+    rawPhase !== "external_sync" &&
+    rawPhase !== "completed" &&
+    rawPhase !== "failed"
+  ) {
+    return null;
+  }
+  const processedBatches = parseNonNegativeIntField(payload["processedBatches"]) ?? 0;
+  const appliedOps = parseNonNegativeIntField(payload["appliedOps"]) ?? 0;
+  const skippedDuplicates = parseNonNegativeIntField(payload["skippedDuplicates"]) ?? 0;
+  const batchIndex = parseNonNegativeIntField(payload["batchIndex"]);
+  const totalBatches = parseNonNegativeIntField(payload["totalBatches"]);
+  const externalIndexed = parseNonNegativeIntField(payload["externalIndexed"]);
+  const rawCursor = payload["cursor"];
+  const cursor =
+    typeof rawCursor === "string" && rawCursor.trim().length > 0
+      ? sanitizeSingleLine(rawCursor, 48)
+      : null;
+  const rawError = payload["error"];
+  const error =
+    typeof rawError === "string" && rawError.trim().length > 0
+      ? sanitizeSingleLine(rawError, 120)
+      : undefined;
+  return {
+    syncId: sanitizeSingleLine(rawSyncId, 64),
+    mode: rawMode,
+    phase: rawPhase,
+    ...(batchIndex !== undefined ? { batchIndex } : {}),
+    ...(totalBatches !== undefined ? { totalBatches } : {}),
+    processedBatches,
+    appliedOps,
+    skippedDuplicates,
+    cursor,
+    ...(externalIndexed !== undefined ? { externalIndexed } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
+export function buildMindSyncProgressBar(
+  batchIndex: number,
+  totalBatches: number,
+  width = 4,
+): string {
+  const safeWidth = Math.max(1, width);
+  if (totalBatches <= 0) return "░".repeat(safeWidth);
+  const clamped = Math.max(0, Math.min(totalBatches, batchIndex));
+  const filled = Math.max(0, Math.min(safeWidth, Math.round((clamped / totalBatches) * safeWidth)));
+  return `${"█".repeat(filled)}${"░".repeat(safeWidth - filled)}`;
+}
+
+export function formatMindSyncMessageText(item: MindSyncMessageItem): string {
+  const prefix = item.mode === "sealed_auto" ? "后台记忆整理" : "记忆整理";
+  if (item.phase === "daydream") {
+    if (
+      item.totalBatches !== undefined &&
+      item.totalBatches > 0 &&
+      item.batchIndex !== undefined &&
+      item.batchIndex > 0
+    ) {
+      const bar = buildMindSyncProgressBar(item.batchIndex, item.totalBatches);
+      return `${prefix}中 · [${bar}] 第 ${item.batchIndex}/${item.totalBatches} 批`;
+    }
+    return `${prefix}中…`;
+  }
+  if (item.phase === "external_sync") {
+    return item.mode === "sealed_auto" ? "后台正在核对外部历史…" : "正在核对外部历史…";
+  }
+  if (item.phase === "completed") {
+    const cursorPart = item.cursor ? `，游标 ${item.cursor}` : "";
+    const externalPart =
+      item.externalIndexed !== undefined ? `，外部同步 ${item.externalIndexed} 篇` : "";
+    return `${prefix}完成 · 处理 ${item.processedBatches} 批，应用 ${item.appliedOps} 项变更${cursorPart}${externalPart}`;
+  }
+  return `${prefix}失败 · ${item.error ?? "未知错误"}`;
+}
+
+export function hasRunningMindSync(state: TuiState): boolean {
+  return state.messages.some(
+    (item) =>
+      item.kind === "mind_sync" &&
+      (item.phase === "daydream" || item.phase === "external_sync"),
+  );
 }
 
 export function reduceHostEvent(
@@ -558,8 +664,61 @@ export function reduceHostEvent(
       };
     }
 
-    case "plugin_changed":
-    case "plugin_event":
+    case "plugin_event": {
+      if (event.topic !== "mind.sync_progress") {
+        return base;
+      }
+      const parsed = parseMindSyncProgressPayload(event.payload);
+      if (!parsed) return base;
+      let updated = false;
+      const nextMessages: TuiMessageItem[] = base.messages.map((item) => {
+        if (item.kind === "mind_sync" && item.syncId === parsed.syncId) {
+          updated = true;
+          return { id: item.id, kind: "mind_sync", ...parsed };
+        }
+        return item;
+      });
+      if (!updated) {
+        nextMessages.push({
+          id: makeId("mind-sync"),
+          kind: "mind_sync",
+          ...parsed,
+        });
+      }
+      return {
+        ...base,
+        messages: nextMessages,
+        hasUnreadBelow: updated ? base.hasUnreadBelow : markUnreadIfScrolled(base),
+        splashDismissed: true,
+        splashDismissedAtMs: base.splashDismissedAtMs ?? nowMs,
+      };
+    }
+
+    case "plugin_changed": {
+      if (
+        event.pluginName !== "mind" ||
+        (event.action !== "disabled" && event.action !== "unloaded")
+      ) {
+        return base;
+      }
+      let settledAny = false;
+      const nextMessages = base.messages.map((item) => {
+        if (
+          item.kind === "mind_sync" &&
+          (item.phase === "daydream" || item.phase === "external_sync")
+        ) {
+          settledAny = true;
+          return {
+            ...item,
+            phase: "failed" as const,
+            error: "Mind 插件已停用",
+          };
+        }
+        return item;
+      });
+      return settledAny ? { ...base, messages: nextMessages } : base;
+    }
+
     case "prefix_refreshed":
       return base;
   }

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { formatIsoDate } from "../../context/prefix.ts";
 import { emptyUsage } from "../../core/types.ts";
@@ -6,6 +7,7 @@ import type { HostEvent, HostExtensionApi, HostPlugin } from "../../host/types.t
 import type { ToolDefinition } from "../../runtime/types.ts";
 import { extractHistoryWindow, formatAnchor, parseAnchor } from "./cleaner.ts";
 import { getNextSegmentQueryStart, MindDaydreamRunner, parseMindWriteOp } from "./daydream.ts";
+import { redactSecrets } from "./external/sanitize.ts";
 import { ExternalSessionsSynchronizer } from "./external/sync.ts";
 import {
   DEFAULT_EXTERNAL_READ_PAGE_CHARS,
@@ -45,15 +47,20 @@ import {
   MIND_REMOVE_SESSIONS_EVENT,
   MIND_SEARCH_HISTORY_TOOL_NAME,
   MIND_SEARCH_TOPICS_TOOL_NAME,
+  MIND_SYNC_PROGRESS_EVENT,
   MIND_WRITE_TOOL_NAME,
 } from "./types.ts";
 import type {
   DaydreamBatchOutcome,
+  DaydreamProgressUpdate,
   HistoryDocumentInput,
   HistorySourceType,
+  MindCursor,
   MindPluginHandle,
   MindPluginOptions,
   MindStatusView,
+  MindSyncProgressEvent,
+  MindSyncTriggerMode,
   MindToggles,
 } from "./types.ts";
 import { MindWriter } from "./writer.ts";
@@ -69,6 +76,7 @@ export const MIND_STATIC_GUIDANCE_TEXT = [
 ].join("\n");
 
 interface ActiveMindRuntime {
+  readonly runtimeId: string;
   readonly api: HostExtensionApi;
   readonly controller: AbortController;
   readonly writer: MindWriter;
@@ -78,7 +86,24 @@ interface ActiveMindRuntime {
   bgQueue: Promise<void>;
   active: boolean;
   initialCatchupQueued: boolean;
+  syncSeq: number;
   toggles: MindToggles;
+}
+
+function formatCursorLabel(cursor: MindCursor | null): string | null {
+  return cursor ? `seg${cursor.segment}#${cursor.lastSeq}` : null;
+}
+
+function formatShortSyncError(error: unknown): string {
+  const raw = isAbortError(error)
+    ? "已取消"
+    : error instanceof Error
+      ? error.message
+      : String(error);
+  const redacted = redactSecrets(raw);
+  const single = redacted.replace(/\s+/g, " ").trim();
+  if (single.length === 0) return "未知错误";
+  return single.length > 160 ? `${single.slice(0, 159)}…` : single;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -272,14 +297,153 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
     return wrapped;
   };
 
+  const emitSyncProgress = (rt: ActiveMindRuntime, payload: MindSyncProgressEvent): void => {
+    try {
+      rt.api.emitPluginEvent(MIND_SYNC_PROGRESS_EVENT, {
+        syncId: payload.syncId,
+        mode: payload.mode,
+        phase: payload.phase,
+        ...(payload.batchIndex !== undefined ? { batchIndex: payload.batchIndex } : {}),
+        ...(payload.totalBatches !== undefined ? { totalBatches: payload.totalBatches } : {}),
+        processedBatches: payload.processedBatches,
+        appliedOps: payload.appliedOps,
+        skippedDuplicates: payload.skippedDuplicates,
+        cursor: payload.cursor,
+        ...(payload.externalIndexed !== undefined
+          ? { externalIndexed: payload.externalIndexed }
+          : {}),
+        ...(payload.error !== undefined ? { error: payload.error } : {}),
+      });
+    } catch {
+      void 0;
+    }
+  };
+
   const runHistorySyncAndDaydream = async (
     rt: ActiveMindRuntime,
     mode: "sealed_auto" | "manual_all",
     callerSignal?: AbortSignal,
+    progressHooks?: {
+      readonly onBatchProgress?: (update: DaydreamProgressUpdate) => void;
+    },
   ): Promise<DaydreamBatchOutcome> => {
     const runSignal = callerSignal
       ? AbortSignal.any([rt.controller.signal, callerSignal])
       : rt.controller.signal;
+
+    if (mode === "sealed_auto") {
+      const syncId = `mind-sync-${rt.runtimeId}-${++rt.syncSeq}`;
+      let emittedProgress = false;
+      let latestProgress: {
+        processedBatches: number;
+        appliedOps: number;
+        skippedDuplicates: number;
+        cursor: string | null;
+      } = {
+        processedBatches: 0,
+        appliedOps: 0,
+        skippedDuplicates: 0,
+        cursor: null,
+      };
+      try {
+        const sealedSegments = await rt.api.readSegments({ sealedOnly: true });
+        if (!rt.active || runSignal.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        if (rt.historyIndex.isOpen) {
+          rt.historyIndex.syncSealedSegments(sealedSegments, trustedChannels);
+        }
+        if (!rt.toggles.autoDaydream) {
+          return {
+            processedBatches: 0,
+            appliedOps: 0,
+            skippedDuplicates: 0,
+            usage: emptyUsage(),
+            cursor: await readCursor(dataDir),
+          };
+        }
+        const cursor = await readCursor(dataDir);
+        latestProgress = { ...latestProgress, cursor: formatCursorLabel(cursor) };
+        const maxSealedSeg = sealedSegments.reduce(
+          (max, seg) => (seg.segment > max ? seg.segment : max),
+          0,
+        );
+        if (maxSealedSeg === 0) {
+          return {
+            processedBatches: 0,
+            appliedOps: 0,
+            skippedDuplicates: 0,
+            usage: emptyUsage(),
+            cursor,
+          };
+        }
+        if (cursor && cursor.segment > maxSealedSeg) {
+          return {
+            processedBatches: 0,
+            appliedOps: 0,
+            skippedDuplicates: 0,
+            usage: emptyUsage(),
+            cursor,
+          };
+        }
+        const afterSegment = getNextSegmentQueryStart(cursor);
+        const segmentsForDaydream = await rt.api.readSegments(
+          afterSegment !== undefined ? { afterSegment } : undefined,
+        );
+        const outcome = await rt.daydream.runOnSegments(segmentsForDaydream, runSignal, {
+          maxTurnStartSegment: maxSealedSeg,
+          onProgress: (update) => {
+            emittedProgress = true;
+            latestProgress = {
+              processedBatches: update.processedBatches,
+              appliedOps: update.appliedOps,
+              skippedDuplicates: update.skippedDuplicates,
+              cursor: formatCursorLabel(update.cursor),
+            };
+            emitSyncProgress(rt, {
+              syncId,
+              mode: "sealed_auto",
+              phase: "daydream",
+              batchIndex: update.batchIndex,
+              totalBatches: update.totalBatches,
+              ...latestProgress,
+            });
+          },
+        });
+        if (emittedProgress) {
+          emitSyncProgress(rt, {
+            syncId,
+            mode: "sealed_auto",
+            phase: "completed",
+            processedBatches: outcome.processedBatches,
+            appliedOps: outcome.appliedOps,
+            skippedDuplicates: outcome.skippedDuplicates,
+            cursor: formatCursorLabel(outcome.cursor),
+          });
+        }
+        if (outcome.processedBatches > 0 || outcome.appliedOps > 0) {
+          rt.api.emitPluginEvent("mind.daydream_completed", {
+            mode,
+            processedBatches: outcome.processedBatches,
+            appliedOps: outcome.appliedOps,
+            skippedDuplicates: outcome.skippedDuplicates,
+          });
+        }
+        return outcome;
+      } catch (error) {
+        if (emittedProgress || !isAbortError(error)) {
+          emitSyncProgress(rt, {
+            syncId,
+            mode: "sealed_auto",
+            phase: "failed",
+            ...latestProgress,
+            error: formatShortSyncError(error),
+          });
+        }
+        throw error;
+      }
+    }
+
     const sealedSegments = await rt.api.readSegments({ sealedOnly: true });
     if (!rt.active || runSignal.aborted) {
       throw new DOMException("Aborted", "AbortError");
@@ -288,63 +452,14 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
       rt.historyIndex.syncSealedSegments(sealedSegments, trustedChannels);
     }
 
-    if (mode === "sealed_auto") {
-      if (!rt.toggles.autoDaydream) {
-        return {
-          processedBatches: 0,
-          appliedOps: 0,
-          skippedDuplicates: 0,
-          usage: emptyUsage(),
-          cursor: await readCursor(dataDir),
-        };
-      }
-      const cursor = await readCursor(dataDir);
-      const maxSealedSeg = sealedSegments.reduce(
-        (max, seg) => (seg.segment > max ? seg.segment : max),
-        0,
-      );
-      if (maxSealedSeg === 0) {
-        return {
-          processedBatches: 0,
-          appliedOps: 0,
-          skippedDuplicates: 0,
-          usage: emptyUsage(),
-          cursor,
-        };
-      }
-      if (cursor && cursor.segment > maxSealedSeg) {
-        return {
-          processedBatches: 0,
-          appliedOps: 0,
-          skippedDuplicates: 0,
-          usage: emptyUsage(),
-          cursor,
-        };
-      }
-      const afterSegment = getNextSegmentQueryStart(cursor);
-      const segmentsForDaydream = await rt.api.readSegments(
-        afterSegment !== undefined ? { afterSegment } : undefined,
-      );
-      const outcome = await rt.daydream.runOnSegments(segmentsForDaydream, runSignal, {
-        maxTurnStartSegment: maxSealedSeg,
-      });
-      if (outcome.processedBatches > 0 || outcome.appliedOps > 0) {
-        rt.api.emitPluginEvent("mind.daydream_completed", {
-          mode,
-          processedBatches: outcome.processedBatches,
-          appliedOps: outcome.appliedOps,
-          skippedDuplicates: outcome.skippedDuplicates,
-        });
-      }
-      return outcome;
-    }
-
     const cursor = await readCursor(dataDir);
     const afterSegment = getNextSegmentQueryStart(cursor);
     const segments = await rt.api.readSegments(
       afterSegment !== undefined ? { afterSegment } : undefined,
     );
-    const outcome = await rt.daydream.runOnSegments(segments, runSignal);
+    const outcome = await rt.daydream.runOnSegments(segments, runSignal, {
+      ...(progressHooks?.onBatchProgress ? { onProgress: progressHooks.onBatchProgress } : {}),
+    });
     if (outcome.processedBatches > 0 || outcome.appliedOps > 0) {
       rt.api.emitPluginEvent("mind.daydream_completed", {
         mode,
@@ -354,6 +469,114 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
       });
     }
     return outcome;
+  };
+
+  const runManualSync = async (
+    rt: ActiveMindRuntime,
+    label: string,
+    callerSignal?: AbortSignal,
+  ): Promise<DaydreamBatchOutcome> => {
+    const syncId = `mind-sync-${rt.runtimeId}-${++rt.syncSeq}`;
+    const mode: MindSyncTriggerMode = "manual";
+    let latestState: {
+      processedBatches: number;
+      appliedOps: number;
+      skippedDuplicates: number;
+      cursor: string | null;
+    } = {
+      processedBatches: 0,
+      appliedOps: 0,
+      skippedDuplicates: 0,
+      cursor: null,
+    };
+
+    emitSyncProgress(rt, {
+      syncId,
+      mode,
+      phase: "daydream",
+      batchIndex: 0,
+      totalBatches: 0,
+      ...latestState,
+    });
+
+    const taskPromise = enqueueBackground(rt, label, () =>
+      runHistorySyncAndDaydream(rt, "manual_all", callerSignal, {
+        onBatchProgress: (update) => {
+          latestState = {
+            processedBatches: update.processedBatches,
+            appliedOps: update.appliedOps,
+            skippedDuplicates: update.skippedDuplicates,
+            cursor: formatCursorLabel(update.cursor),
+          };
+          emitSyncProgress(rt, {
+            syncId,
+            mode,
+            phase: "daydream",
+            batchIndex: update.batchIndex,
+            totalBatches: update.totalBatches,
+            ...latestState,
+          });
+        },
+      }),
+    );
+
+    const externalEnabled = rt.toggles.indexExternalSessions;
+    let externalSettled = !externalEnabled;
+    const externalPromise = externalEnabled
+      ? rt.externalSync.syncAllNow(callerSignal).finally(() => {
+          externalSettled = true;
+        })
+      : Promise.resolve(undefined);
+    void externalPromise.catch(() => undefined);
+
+    try {
+      const outcome = callerSignal
+        ? await raceWithSignal(taskPromise, callerSignal)
+        : await taskPromise;
+      latestState = {
+        processedBatches: outcome.processedBatches,
+        appliedOps: outcome.appliedOps,
+        skippedDuplicates: outcome.skippedDuplicates,
+        cursor: formatCursorLabel(outcome.cursor),
+      };
+
+      let externalSync: DaydreamBatchOutcome["externalSync"];
+      if (externalEnabled) {
+        if (!externalSettled) {
+          emitSyncProgress(rt, {
+            syncId,
+            mode,
+            phase: "external_sync",
+            ...latestState,
+          });
+        }
+        externalSync = callerSignal
+          ? await raceWithSignal(externalPromise, callerSignal)
+          : await externalPromise;
+      }
+
+      emitSyncProgress(rt, {
+        syncId,
+        mode,
+        phase: "completed",
+        ...latestState,
+        ...(externalSync ? { externalIndexed: externalSync.indexedSessions } : {}),
+      });
+
+      return {
+        ...outcome,
+        ...(externalSync ? { externalSync } : {}),
+      };
+    } catch (error) {
+      emitSyncProgress(rt, {
+        syncId,
+        mode,
+        phase: "failed",
+        ...latestState,
+        error: formatShortSyncError(error),
+      });
+      throw error;
+    }
   };
 
   const scheduleInitialCatchup = (rt: ActiveMindRuntime): void => {
@@ -534,6 +757,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
       });
 
       const rt: ActiveMindRuntime = {
+        runtimeId: randomBytes(4).toString("hex"),
         api,
         controller,
         writer,
@@ -543,6 +767,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
         bgQueue: Promise.resolve(),
         active: true,
         initialCatchupQueued: false,
+        syncSeq: 0,
         toggles: { ...currentToggles },
       };
       runtimeRef = rt;
@@ -555,12 +780,42 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
         payloadSchema: {
           type: "object",
           properties: {
-            mode: { type: "string", enum: ["sealed_auto", "manual"] },
+            mode: { type: "string", enum: ["sealed_auto", "manual_all"] },
             processedBatches: { type: "number" },
             appliedOps: { type: "number" },
             skippedDuplicates: { type: "number" },
           },
           required: ["mode", "processedBatches", "appliedOps"],
+        },
+      });
+      api.registerPluginEventSchema({
+        topic: MIND_SYNC_PROGRESS_EVENT,
+        description: "Emitted silently to report Mind daydream and external history sync progress.",
+        subscribable: false,
+        payloadSchema: {
+          type: "object",
+          properties: {
+            syncId: { type: "string" },
+            mode: { type: "string", enum: ["manual", "sealed_auto"] },
+            phase: { type: "string", enum: ["daydream", "external_sync", "completed", "failed"] },
+            batchIndex: { type: "number" },
+            totalBatches: { type: "number" },
+            processedBatches: { type: "number" },
+            appliedOps: { type: "number" },
+            skippedDuplicates: { type: "number" },
+            cursor: { type: ["string", "null"] },
+            externalIndexed: { type: "number" },
+            error: { type: "string" },
+          },
+          required: [
+            "syncId",
+            "mode",
+            "phase",
+            "processedBatches",
+            "appliedOps",
+            "skippedDuplicates",
+            "cursor",
+          ],
         },
       });
 
@@ -984,21 +1239,12 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
               return { kind: "reply", ok: true, output: formatStatusReply(status) };
             }
             case "sync": {
-              const taskPromise = enqueueBackground(rt, "mind:sync", () =>
-                runHistorySyncAndDaydream(rt, "manual_all", ctx.signal),
-              );
-              const externalPromise = rt.toggles.indexExternalSessions
-                ? rt.externalSync.syncAllNow(ctx.signal)
-                : Promise.resolve(undefined);
-              const [outcome, externalSync] = await raceWithSignal(
-                Promise.all([taskPromise, externalPromise]),
-                ctx.signal,
-              );
+              const outcome = await runManualSync(rt, "mind:sync", ctx.signal);
               const cursorText = outcome.cursor
                 ? `seg${outcome.cursor.segment}#${outcome.cursor.lastSeq}`
                 : "(无新闭合回合)";
-              const externalSuffix = externalSync
-                ? `\n外部会话同步完成：新增/更新 ${externalSync.indexedSessions} 篇，跳过未变 ${externalSync.skippedUnchanged} 篇，清理 ${externalSync.removedSessions} 篇。`
+              const externalSuffix = outcome.externalSync
+                ? `\n外部会话同步完成：新增/更新 ${outcome.externalSync.indexedSessions} 篇，跳过未变 ${outcome.externalSync.skippedUnchanged} 篇，清理 ${outcome.externalSync.removedSessions} 篇。`
                 : "";
               return {
                 kind: "reply",
@@ -1133,17 +1379,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
       if (!rt || !rt.active) {
         throw new Error("Mind 插件当前未激活。");
       }
-      const taskPromise = enqueueBackground(rt, "mind:syncNow", () =>
-        runHistorySyncAndDaydream(rt, "manual_all", signal),
-      );
-      const externalPromise = rt.toggles.indexExternalSessions
-        ? rt.externalSync.syncAllNow(signal)
-        : Promise.resolve(undefined);
-      const combined = Promise.all([taskPromise, externalPromise]).then(([outcome, externalSync]) => ({
-        ...outcome,
-        ...(externalSync ? { externalSync } : {}),
-      }));
-      return signal ? raceWithSignal(combined, signal) : combined;
+      return runManualSync(rt, "mind:syncNow", signal);
     },
     setToggles: applyToggles,
   };

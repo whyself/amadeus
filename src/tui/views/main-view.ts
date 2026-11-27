@@ -28,7 +28,7 @@ import {
   TUI_LAYOUT,
 } from "../design/tokens.ts";
 import type { TuiThemeId, TuiThemeTokens } from "../design/tokens.ts";
-import { selectFooterViewModel } from "../state/reducer.ts";
+import { formatMindSyncMessageText, selectFooterViewModel } from "../state/reducer.ts";
 import type { TuiMessageItem, TuiState } from "../state/types.ts";
 import {
   createApprovalCardBlock,
@@ -85,6 +85,7 @@ export class TuiMainView {
       readonly kind: TuiMessageItem["kind"];
       readonly node: BoxRenderable | MarkdownRenderable;
       toolSignature?: string;
+      mindSyncSignature?: string;
     }
   >();
   private renderedOrder: string[] = [];
@@ -577,6 +578,22 @@ export class TuiMainView {
         return box;
       }
 
+      case "mind_sync": {
+        const box = new BoxRenderable(this.ctx, {
+          id: item.id,
+          maxWidth,
+          flexDirection: "column",
+        });
+        box.add(
+          new TextRenderable(this.ctx, {
+            id: `${item.id}-ms`,
+            content: this.buildMindSyncStyledLine(item, theme, elapsedMs, reducedMotion),
+            wrapMode: "word",
+          }),
+        );
+        return box;
+      }
+
       case "error": {
         const box = new BoxRenderable(this.ctx, {
           id: item.id,
@@ -646,6 +663,47 @@ export class TuiMainView {
     this.syncOverlay(state, theme, nowMs);
   }
 
+  private buildMindSyncStyledLine(
+    item: Extract<TuiMessageItem, { readonly kind: "mind_sync" }>,
+    theme: TuiThemeTokens,
+    elapsedMs: number,
+    reducedMotion: boolean,
+  ): ReturnType<typeof styledLine> {
+    const running = item.phase === "daydream" || item.phase === "external_sync";
+    const glyph = running
+      ? TUI_GLYPHS.running
+      : item.phase === "completed"
+        ? TUI_GLYPHS.success
+        : TUI_GLYPHS.failure;
+    const glyphColor = running
+      ? computeRunningToolGlyphColor(theme, elapsedMs, reducedMotion)
+      : item.phase === "completed"
+        ? theme.success
+        : theme.danger;
+    const textColor =
+      item.phase === "failed"
+        ? theme.danger
+        : item.mode === "sealed_auto"
+          ? theme.inkMuted
+          : theme.inkSecondary;
+    return styledLine([
+      fg(glyphColor)(glyph),
+      plainChunk(" "),
+      fg(textColor)(formatMindSyncMessageText(item)),
+    ]);
+  }
+
+  private getMindSyncSignature(
+    item: Extract<TuiMessageItem, { readonly kind: "mind_sync" }>,
+    theme: TuiThemeTokens,
+    elapsedMs: number,
+    reducedMotion: boolean,
+  ): string {
+    const running = item.phase === "daydream" || item.phase === "external_sync";
+    const runningColor = running ? computeRunningToolGlyphColor(theme, elapsedMs, reducedMotion) : "";
+    return `${item.mode}|${item.phase}|${formatMindSyncMessageText(item)}|${runningColor}`;
+  }
+
   renderAnimationTick(state: TuiState, nowMs: number, elapsedMs: number): void {
     const theme = getTuiTheme(state.themeId);
     const showSplash =
@@ -658,6 +716,27 @@ export class TuiMainView {
         elapsedMs,
         state.reducedMotion,
       );
+    }
+    for (const item of state.messages) {
+      if (item.kind !== "mind_sync") continue;
+      if (item.phase !== "daydream" && item.phase !== "external_sync") continue;
+      const existing = this.messageNodeMap.get(item.id);
+      if (!existing || existing.kind !== "mind_sync") continue;
+      const signature = this.getMindSyncSignature(item, theme, elapsedMs, state.reducedMotion);
+      if (existing.mindSyncSignature !== signature) {
+        const textNode = (existing.node as BoxRenderable)
+          .getChildren()
+          .find((child) => child.id === `${item.id}-ms`);
+        if (textNode instanceof TextRenderable) {
+          textNode.content = this.buildMindSyncStyledLine(
+            item,
+            theme,
+            elapsedMs,
+            state.reducedMotion,
+          );
+        }
+        existing.mindSyncSignature = signature;
+      }
     }
     this.syncFooter(state, theme, nowMs, elapsedMs);
     if (state.overlay && state.overlay.kind === "mcp" && state.overlay.mcpAuthPrompt) {
@@ -749,6 +828,27 @@ export class TuiMainView {
         }
         continue;
       }
+      if (existing && existing.kind === "mind_sync" && item.kind === "mind_sync") {
+        if (existing.node.marginTop !== topGap) {
+          existing.node.marginTop = topGap;
+        }
+        const signature = this.getMindSyncSignature(item, theme, elapsedMs, state.reducedMotion);
+        if (existing.mindSyncSignature !== signature) {
+          const textNode = (existing.node as BoxRenderable)
+            .getChildren()
+            .find((child) => child.id === `${item.id}-ms`);
+          if (textNode instanceof TextRenderable) {
+            textNode.content = this.buildMindSyncStyledLine(
+              item,
+              theme,
+              elapsedMs,
+              state.reducedMotion,
+            );
+          }
+          existing.mindSyncSignature = signature;
+        }
+        continue;
+      }
       if (existing) {
         if (existing.node.marginTop !== topGap) {
           existing.node.marginTop = topGap;
@@ -761,10 +861,18 @@ export class TuiMainView {
         readonly kind: TuiMessageItem["kind"];
         readonly node: BoxRenderable | MarkdownRenderable;
         toolSignature?: string;
+        mindSyncSignature?: string;
       } = { kind: item.kind, node };
       if (item.kind === "tool") {
         const runningColor = computeRunningToolGlyphColor(theme, elapsedMs, state.reducedMotion);
         entry.toolSignature = `${item.status}|${item.name}|${item.errorLine ?? ""}|${item.status === "running" ? runningColor : ""}`;
+      } else if (item.kind === "mind_sync") {
+        entry.mindSyncSignature = this.getMindSyncSignature(
+          item,
+          theme,
+          elapsedMs,
+          state.reducedMotion,
+        );
       }
       this.messageNodeMap.set(item.id, entry);
       this.scrollBox.add(node);

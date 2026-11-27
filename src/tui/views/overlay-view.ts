@@ -205,7 +205,7 @@ function getOverlayHintLine(
     case "plugins":
       return "↑↓ 选择  Space 启停  R 重载配置  Esc 关闭";
     case "mind":
-      return "↑↓ 选择  Space 切换开关  S 立即整理与同步  Esc 关闭";
+      return "↑↓ 选择  Space 切换开关  Esc 关闭";
     case "mcp":
       return "↑↓ 选择  L 登录  O 登出  R 重连  Space 连接/断开  Esc 关闭";
     case "herdr": {

@@ -19,6 +19,7 @@ import type {
 } from "../ports/types.ts";
 import {
   createInitialTuiState,
+  hasRunningMindSync,
   hydrateHistoryIntoState,
   isHostBusy,
   reduceHostEvent,
@@ -103,6 +104,7 @@ export class TuiController {
   private stopRenderTimer: (() => void) | null = null;
   private stopAnimTimer: (() => void) | null = null;
   private drainingQueue = false;
+  private mindSyncEventCount = 0;
   private readonly keyHandler: (key: KeyEvent) => void;
 
   constructor(config: TuiControllerConfig) {
@@ -279,7 +281,7 @@ export class TuiController {
     const hasAuthTimer = Boolean(
       this.state.overlay && this.state.overlay.kind === "mcp" && this.state.overlay.mcpAuthPrompt,
     );
-    const needsBreath = isHostBusy(this.state);
+    const needsBreath = isHostBusy(this.state) || hasRunningMindSync(this.state);
 
     if (!showSplash && !needsBreath && !hasAuthTimer) {
       return;
@@ -312,12 +314,17 @@ export class TuiController {
     if (this.disposed) return;
     const now = this.clock.now();
     const prevBusy = isHostBusy(this.state);
+    const prevMindRunning = hasRunningMindSync(this.state);
 
     if (event.type === "approval_requested") {
       if (shouldAutoAllowApproval(this.state, event.request)) {
         this.subscription?.resolveApproval?.(event.approvalId, { decision: "allow" });
         return;
       }
+    }
+
+    if (event.type === "plugin_event" && event.topic === "mind.sync_progress") {
+      this.mindSyncEventCount += 1;
     }
 
     this.state = reduceHostEvent(this.state, event, now, {
@@ -337,7 +344,8 @@ export class TuiController {
     }
 
     const nextBusy = isHostBusy(this.state);
-    if (prevBusy !== nextBusy) {
+    const nextMindRunning = hasRunningMindSync(this.state);
+    if (prevBusy !== nextBusy || prevMindRunning !== nextMindRunning) {
       this.restartAnimationLoop();
     }
 
@@ -367,6 +375,10 @@ export class TuiController {
       this.refreshHerdrAlerts();
       if (this.state.overlay?.kind === "herdr") {
         void this.refreshOverlayData("herdr");
+      }
+    } else if (topic === "mind.sync_progress" || topic === "mind.daydream_completed") {
+      if (this.state.overlay?.kind === "mind") {
+        void this.refreshOverlayData("mind");
       }
     } else if (topic.startsWith("scheduler.") || source === "scheduler") {
       void this.refreshSchedulerAlerts();
@@ -958,6 +970,11 @@ export class TuiController {
       return;
     }
 
+    if (rawName === "mind" && rawArgs.toLowerCase() === "sync") {
+      this.triggerMindSyncInBackground();
+      return;
+    }
+
     const matchedHostCmd = this.host.listCommands().find((c) => c.name === rawName);
     if (matchedHostCmd && matchedHostCmd.mode === "inline_expand") {
       try {
@@ -994,6 +1011,53 @@ export class TuiController {
         nowMs: this.clock.now(),
       });
     }
+  }
+
+  private triggerMindSyncInBackground(): void {
+    const mind = this.ports.getMind();
+    if (mind) {
+      const eventCountBefore = this.mindSyncEventCount;
+      void mind.syncNow().then(
+        () => {
+          if (!this.disposed && this.state.overlay?.kind === "mind") {
+            void this.refreshOverlayData("mind");
+          }
+        },
+        (error: unknown) => {
+          if (this.disposed) return;
+          if (this.mindSyncEventCount > eventCountBefore) return;
+          const msg = error instanceof Error ? error.message : String(error);
+          this.dispatchLocal({
+            type: "append_error",
+            summary: msg,
+            detail: msg,
+            nowMs: this.clock.now(),
+          });
+        },
+      );
+      return;
+    }
+
+    const hasMindCmd = this.host.listCommands().some((c) => c.name === "mind");
+    if (!hasMindCmd) {
+      this.dispatchLocal({
+        type: "append_error",
+        summary: "长期记忆插件未装配或已停用",
+        nowMs: this.clock.now(),
+      });
+      return;
+    }
+
+    void this.host.runCommand("mind", "sync", { channel: "cli" }).catch((error: unknown) => {
+      if (this.disposed) return;
+      const msg = error instanceof Error ? error.message : String(error);
+      this.dispatchLocal({
+        type: "append_error",
+        summary: msg,
+        detail: msg,
+        nowMs: this.clock.now(),
+      });
+    });
   }
 
   private async switchTheme(themeId: TuiThemeId): Promise<void> {
@@ -1506,20 +1570,6 @@ export class TuiController {
             this.dispatchLocal({
               type: "patch_overlay",
               patch: { mindOverview: nextOverview, statusLine: `已切换 ${key}` },
-            });
-          } else if (action === "s") {
-            this.dispatchLocal({
-              type: "patch_overlay",
-              patch: { statusLine: "正在执行记忆整理与外部历史同步…" },
-            });
-            const outcome = await mind.syncNow();
-            const nextOverview = await mind.getOverview();
-            this.dispatchLocal({
-              type: "patch_overlay",
-              patch: {
-                mindOverview: nextOverview,
-                statusLine: `同步完成：处理 ${outcome.processedBatches} 批，更新 ${outcome.appliedOps} 条${outcome.externalIndexed !== undefined ? `，外部同步 ${outcome.externalIndexed} 篇` : ""}`,
-              },
             });
           }
           break;

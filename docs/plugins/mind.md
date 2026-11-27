@@ -1,5 +1,5 @@
 ---
-date: 2026-11-26
+date: 2026-11-27
 code:
   - src/plugins/mind/types.ts
   - src/plugins/mind/storage.ts
@@ -60,8 +60,8 @@ flowchart TB
 - `src/plugins/mind/writer.ts`：主脑 `mind_write` 与 Daydream 共用的串行写入器 `MindWriter`，执行锁内全批内存预演、全库去重、两级确定性匹配、硬预算校验、单文件临时替换与 `journal.jsonl` 审计追加。
 - `src/plugins/mind/cleaner.ts`：跨物理分段原始 `(segment, seq)` 去重与逻辑回合拼接、可信通道过滤、工具与思维链剥离、已闭合回合有界切批及历史分段原文窗口提取。
 - `src/plugins/mind/history-index.ts`：基于 `bun:sqlite`（WAL + `busy_timeout = 3000`）的历史会话 FTS5 索引 `MindHistoryIndex`，独立按已封存段幂等补齐、维护内置外部源单库增量水位表、支持按来源/`agent`/`project` 参数化查询、`(-bm25()) × time_decay` 排序、关键词窗口摘录与按 `docId` 展开外部会话原文。
-- `src/plugins/mind/daydream.ts`：Daydream 系统提示词、只读查重工具 `read_topic`、单批受限循环与 `MindDaydreamRunner` 编排器。
-- `src/plugins/mind/plugin.ts`：`createMindPlugin` / `createMindPluginWithHandle` 标准 `HostPlugin` 工厂，每次激活独立实例化，挂载抽屉 2 工具、抽屉 3 前缀、`/mind` 可信指令、事件订阅、内置外部源实时监听同步与确定性资源回收。
+- `src/plugins/mind/daydream.ts`：Daydream 系统提示词、只读查重工具 `read_topic`、单批受限循环与支持逐批进度回调的 `MindDaydreamRunner` 编排器。
+- `src/plugins/mind/plugin.ts`：`createMindPlugin` / `createMindPluginWithHandle` 标准 `HostPlugin` 工厂，每次激活独立实例化，挂载抽屉 2 工具、抽屉 3 前缀、`/mind` 可信指令、事件订阅、`mind.daydream_completed` / `mind.sync_progress` 插件事件声明与发射、内置外部源实时监听同步与确定性资源回收。
 - `src/plugins/mind/external/`：内置外部源会话采集、清洗与实时监听同步模块：
   - `types.ts`：外部源配置 `ExternalSessionsConfig`、逻辑会话模型 `NormalizedExternalSession` 与同步结果统计类型。
   - `sanitize.ts`：确定性清洗管道（安全只读流式解析、先脱敏后裁剪、框架脚手架剥离与单会话正文格式化）。
@@ -111,7 +111,8 @@ flowchart TB
 
 4. **确定性清洗、跨段回合拼接与阶段 B 触发 Daydream**
    - 清洗器按原始 `(segment, seq)` 去重并利用 `carriedFrom` 拼接跨物理切段的完整逻辑回合，仅保留 `trustedChannels` 的已闭合回合（暂缓尚未闭合的活跃尾轮），整块剥离 `reasoning`、`toolCalls` 与 `tool_result`，日常对话原文不裁（仅对超 `12,000` 字符异常单条与超 `16,000` 字符单回合做头尾防爆裁剪）。
-   - 后台 Daydream 不设 Idle 轮询定时器，仅由阶段 B 压缩 `context_relieved(action === "compacted")`、启动 `ready` / 热启用后的已封存旧段补账、以及手动 `/mind sync` 触发并进入单飞队列。游标续读使用 `afterSegment: segment - 1` 再按 `seq > lastSeq` 过滤。
+   - 后台 Daydream 不设 Idle 轮询定时器，仅由阶段 B 压缩 `context_relieved(action === "compacted")`、启动 `ready` / 热启用后的已封存旧段补账、以及手动 `/mind sync` / `syncNow()` 触发并进入单飞队列，不阻塞主会话对话。游标续读使用 `afterSegment: segment - 1` 再按 `seq > lastSeq` 过滤。
+   - **静默进度事件 `mind.sync_progress`**：插件激活时经 `registerPluginEventSchema` 以 `subscribable: false` 声明 `mind.sync_progress`（完整载荷定义见 [types.ts](../../src/plugins/mind/types.ts) 的 `MindSyncProgressEvent`），用于向界面通道实时汇报手动整理与后台自动整理的批次进度、外部历史核对及完成/失败摘要（失败原因经确定性凭据脱敏后输出）；`manual` 模式启动即发射初始进度，`sealed_auto` 模式仅在存在待处理批次或发生异常时上报，避免空闲会话刷屏。每次激活分配独立实例标识拼入同步 ID，防止热启停复用旧进度行。
    - 每次 `setup()` 创建独立 `AbortController` 与 SQLite 句柄并先行注册 `onDispose`；`state_changed("stopping")` 立即中止后台队列，`/mind sync` 同时监听命令 `ctx.signal` 避免卸载互等死锁，卸载等待在途提交收尾后关闭 SQLite。由应用入口显式注入 Daydream `modelProvider`。
 
 5. **FTS5 历史会话索引与白名单插件事件扩展**
