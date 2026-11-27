@@ -3,6 +3,7 @@ date: 2026-11-27
 code:
   - src/plugins/mind/types.ts
   - src/plugins/mind/storage.ts
+  - src/plugins/mind/documents.ts
   - src/plugins/mind/writer.ts
   - src/plugins/mind/cleaner.ts
   - src/plugins/mind/history-index.ts
@@ -57,6 +58,7 @@ flowchart TB
 
 - `src/plugins/mind/types.ts`：插件装配配置 `MindPluginOptions`（含外部会话源配置与开关）、默认硬预算常量、记忆文件解析模型、增量补丁操作契约、历史会话 FTS5 文档与检索契约、外部会话同步统计、审计日志与运行态句柄类型。
 - `src/plugins/mind/storage.ts`：数据根目录解析（默认 `%USERPROFILE%\.amadeus\`，支持 `AMADEUS_DATA_DIR` 或显式参数覆盖）、受管路径与符号链接/junction 校验、`SOUL.md` 独占初始化、`MEMORY.md`/`topics/*.md` 解析渲染、中文 `Intl.Segmenter` 预分词、沉淀记忆实时直读搜索、`## Topics` 自动核对修复与跨进程锁 `MindFileLock`。
+- `src/plugins/mind/documents.ts`：面向人类控制面的受控文档读写模块，严格校验 `SOUL.md`、`MEMORY.md` 与单层 `topics/<slug>.md` 白名单路径与符号链接安全，提供文档摘要列举、全文读取、基于内容指纹的乐观并发校验、硬预算与控制字符检验、跨进程文件锁保护下的原子落盘以及 `MEMORY.md` 的 `## Topics` 索引自动同步。
 - `src/plugins/mind/writer.ts`：主脑 `mind_write` 与 Daydream 共用的串行写入器 `MindWriter`，执行锁内全批内存预演、全库去重、两级确定性匹配、硬预算校验、单文件临时替换与 `journal.jsonl` 审计追加。
 - `src/plugins/mind/cleaner.ts`：跨物理分段原始 `(segment, seq)` 去重与逻辑回合拼接、可信通道过滤、工具与思维链剥离、已闭合回合有界切批及历史分段原文窗口提取。
 - `src/plugins/mind/history-index.ts`：基于 `bun:sqlite`（WAL + `busy_timeout = 3000`）的历史会话 FTS5 索引 `MindHistoryIndex`，独立按已封存段幂等补齐、维护内置外部源单库增量水位表、支持按来源/`agent`/`project` 参数化查询、`(-bm25()) × time_decay` 排序、关键词窗口摘录与按 `docId` 展开外部会话原文。
@@ -93,7 +95,8 @@ flowchart TB
 
 1. **目录结构、容量预算与只读隔离**
    - 默认数据根目录位于 `%USERPROFILE%\.amadeus\`，由应用入口解析绝对路径后注入 `createMindPlugin`，并将受管路径（`SOUL.md`、`MEMORY.md`、`topics/`、`runtime/`）注入宿主 `pathPolicy.protectedWritePaths`（写保护与插件启停解耦，且不误伤 `~/.amadeus/` 下同级插件目录如 `downloads/`）；受管目录读写拒绝符号链接与 Windows junction。
-   - `SOUL.md` 仅在缺失时独占创建留白模板（`wx`），永久排除在 `mind_write` 与 Daydream 的合法写目标之外。
+   - `SOUL.md` 仅在缺失时独占创建留白模板（`wx`），永久排除在 `mind_write` 与 Daydream 的合法写目标之外；人类可通过受控文档句柄（如 TUI 全屏编辑）直接读写 `SOUL.md`、`MEMORY.md` 与 `topics/<slug>.md`。
+   - 受控人类文档写入复用 `MindFileLock` 跨进程锁、实例内串行队列与原子临时替换：路径白名单严格限定 `SOUL.md`、`MEMORY.md` 及单层合法 `topics/<slug>.md` 并经受管路径防穿越与重解析点校验；拒绝非法控制字符与超总预算写入（`SOUL.md` 字符上限 `32,000`，`MEMORY.md` 校验总行数/总字符硬预算与代码围栏闭合完整性，`topics/*.md` 校验非空、单篇总字符预算与专题总数上限，单条 300 字与固定区块由自动写入器 `MindWriter` 约束）；版本指纹将文件存在性与内容一并纳入 SHA-256 校验，传入 `expectedVersion` 时可在锁内检测协作写入与读取后外部变更防止静默覆盖（TUI 编辑始终传入，省略时直接覆盖）；保存 `MEMORY.md` 或 `topics/*.md` 时在同锁内同步核对 `## Topics` 索引一致性（索引写盘失败时按磁盘原始正文回滚专题文件，回滚若仍失败显式报错），并在内容发生实际变化时调用 `invalidatePrefix("next_turn")` 使新内容在下一轮生效。
    - `MEMORY.md` 固定包含 `用户画像与偏好`、`长期背景与关系`、`近期动态与待跟进` 与代码自动维护的 `Topics` 四个二级区块，硬预算 `<= 120` 行且 `<= 6,000` Unicode code points，单条 `<= 300` 字符；新写入与更新的条目格式为 `- <正文> [YYYY-MM-DD]`（Daydream 取本批最后一条有效消息日期，`mind_write` 取最新可信用户消息或当日日期，不写入 `src:` 来源锚点；若模型顺手携带任意 `source` 字段则完全静默忽略），解析器向后兼容磁盘存量带 `[YYYY-MM-DD | src: ...]` 的旧条目及无后缀人工手写条目。
    - `topics/<slug>.md` 含 `title` / `summary` / `updated` 三字段 Frontmatter 与自由二级小节，单篇 `<= 16,000` 字符，最多 `40` 篇，`slug` 匹配 `^[a-z0-9][a-z0-9-]{1,48}$`；插件激活时自动核对修复 `MEMORY.md` 的 `## Topics` 目录。
    - `runtime/` 存放 `history.sqlite`、`cursor.json`（单主会话 `{ segment, lastSeq }`）、Append-Only `journal.jsonl` 与跨进程独占锁 `mind.lock`。
@@ -149,7 +152,6 @@ flowchart TB
 
 - `TODO`：按需评估是否扩展 Cursor 等其余桌面 IDE 外部会话源（需解决版本 schema 漂移与 IDE SQLite 锁竞争）。
 - `TODO`：视长期使用规模，评估是否按需提供面向外部客户端的只读 Memory MCP Service。
-- `TODO`：为 `/mind` 补充面向桌面端 / TUI 的结构化只读面板查询视图。
 
 ## 与其他架构的关系
 

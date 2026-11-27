@@ -7,6 +7,7 @@ import type { HostEvent, HostExtensionApi, HostPlugin } from "../../host/types.t
 import type { ToolDefinition } from "../../runtime/types.ts";
 import { extractHistoryWindow, parseAnchor } from "./cleaner.ts";
 import { getNextSegmentQueryStart, MindDaydreamRunner, parseMindWriteOp } from "./daydream.ts";
+import { listMindDocuments, readMindDocument, saveMindDocument } from "./documents.ts";
 import { redactSecrets } from "./external/sanitize.ts";
 import { ExternalSessionsSynchronizer } from "./external/sync.ts";
 import {
@@ -57,6 +58,10 @@ import type {
   HistoryDocumentInput,
   HistorySourceType,
   MindCursor,
+  MindDocumentContent,
+  MindDocumentSaveInput,
+  MindDocumentSaveResult,
+  MindDocumentSummary,
   MindPluginHandle,
   MindPluginOptions,
   MindStatusView,
@@ -274,6 +279,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
   };
 
   let activeRuntime: ActiveMindRuntime | null = null;
+  let documentWriteQueue: Promise<unknown> = Promise.resolve();
 
   const reportError = (source: string, error: unknown): void => {
     if (isAbortError(error)) return;
@@ -1378,6 +1384,34 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
       return runManualSync(rt, "mind:syncNow", signal);
     },
     setToggles: applyToggles,
+    listDocuments: (): Promise<readonly MindDocumentSummary[]> =>
+      listMindDocuments(dataDir, budgets, undefined, now),
+    readDocument: (docId: string): Promise<MindDocumentContent> =>
+      readMindDocument(dataDir, budgets, docId, undefined, now),
+    saveDocument: (input: MindDocumentSaveInput): Promise<MindDocumentSaveResult> => {
+      const task = documentWriteQueue.then(async () => {
+        const result = await saveMindDocument({
+          dataDir,
+          budgets,
+          lockTimeoutMs,
+          now,
+          docId: input.docId,
+          content: input.content,
+          ...(input.expectedVersion !== undefined
+            ? { expectedVersion: input.expectedVersion }
+            : {}),
+        });
+        if (result.changed && activeRuntime?.active) {
+          activeRuntime.api.invalidatePrefix("next_turn");
+        }
+        return result;
+      });
+      documentWriteQueue = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      return task;
+    },
   };
 }
 

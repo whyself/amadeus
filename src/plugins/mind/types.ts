@@ -324,12 +324,47 @@ export interface MindStatusView {
   readonly historyStats: HistoryIndexStats;
 }
 
+export type MindDocumentKind = "soul" | "memory" | "topic";
+
+export interface MindDocumentSummary {
+  readonly id: string;
+  readonly kind: MindDocumentKind;
+  readonly title: string;
+  readonly exists: boolean;
+  readonly bytes: number;
+  readonly lines: number;
+  readonly chars: number;
+  readonly summary: string;
+  readonly version: string;
+  readonly maxChars: number;
+  readonly maxLines?: number;
+}
+
+export interface MindDocumentContent extends MindDocumentSummary {
+  readonly content: string;
+}
+
+export interface MindDocumentSaveInput {
+  readonly docId: string;
+  readonly content: string;
+  readonly expectedVersion?: string;
+}
+
+export interface MindDocumentSaveResult {
+  readonly document: MindDocumentContent;
+  readonly changed: boolean;
+  readonly memoryIndexSynced: boolean;
+}
+
 export interface MindPluginHandle {
   readonly plugin: HostPlugin;
   readonly dataDir: string;
   getStatus(): Promise<MindStatusView>;
   syncNow(signal?: AbortSignal): Promise<DaydreamBatchOutcome>;
   setToggles(patch: Partial<MindToggles>): MindToggles;
+  listDocuments(): Promise<readonly MindDocumentSummary[]>;
+  readDocument(docId: string): Promise<MindDocumentContent>;
+  saveDocument(input: MindDocumentSaveInput): Promise<MindDocumentSaveResult>;
 }
 
 export class MindValidationError extends Error {

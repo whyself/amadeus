@@ -50,6 +50,7 @@ import {
 } from "../ui/primitives.ts";
 import type { ToolGroupItemView } from "../ui/primitives.ts";
 import { HerdrSessionView } from "./herdr-session-view.ts";
+import { MindDocView } from "./mind-doc-view.ts";
 import { buildOverlayRenderable } from "./overlay-view.ts";
 
 export interface MainViewCallbacks {
@@ -69,6 +70,7 @@ export interface MainViewCallbacks {
   readonly onAutoscrollStart?: (target: "main" | "herdr", anchorY: number) => void;
   readonly onAutoscrollMove?: (currentY: number) => void;
   readonly onAutoscrollStop?: () => void;
+  readonly onMindDocEditorContentChange?: () => void;
   readonly onSyncTerminalThemeColors?: (fgHex: string, bgHex: string) => void;
   readonly onResetTerminalThemeColors?: () => void;
 }
@@ -151,6 +153,7 @@ export class TuiMainView {
   readonly rootContainer: BoxRenderable;
   readonly scrollBox: ScrollBoxRenderable;
   readonly herdrView: HerdrSessionView;
+  readonly mindDocView: MindDocView;
   readonly splashContainer: BoxRenderable;
   readonly splashLogoText: TextRenderable;
   readonly splashWordmarkText: TextRenderable;
@@ -287,6 +290,13 @@ export class TuiMainView {
       onScrollPinnedChange: this.callbacks.onHerdrScrollPinnedChange,
       onRequestLoadOlder: this.callbacks.onHerdrRequestLoadOlder,
       onRequestFocusWindow: this.callbacks.onHerdrRequestFocusWindow,
+    });
+
+    this.mindDocView = new MindDocView(this.ctx, theme, this.syntaxStyle, {
+      onCtrlClickLink: this.callbacks.onCtrlClickLink,
+      onEditorContentChange: () => {
+        this.callbacks.onMindDocEditorContentChange?.();
+      },
     });
 
     this.splashContainer = new BoxRenderable(this.ctx, {
@@ -466,6 +476,7 @@ export class TuiMainView {
     this.rootContainer.add(this.splashContainer);
     this.rootContainer.add(this.scrollBox);
     this.rootContainer.add(this.herdrView.scrollBox);
+    this.rootContainer.add(this.mindDocView.container);
     this.rootContainer.add(this.unreadHintText);
     this.rootContainer.add(this.queuePreviewText);
     this.rootContainer.add(this.attachmentsRow);
@@ -588,6 +599,7 @@ export class TuiMainView {
     prevStyle.destroy();
     this.clearMessageNodes();
     this.herdrView.applyTheme(theme, this.syntaxStyle);
+    this.mindDocView.applyTheme(theme, this.syntaxStyle);
     return theme;
   }
 
@@ -990,6 +1002,7 @@ export class TuiMainView {
       this.splashContainer.visible = true;
       this.scrollBox.visible = false;
       this.herdrView.scrollBox.visible = false;
+      this.mindDocView.container.visible = false;
       this.unreadHintText.visible = false;
       this.queuePreviewText.visible = false;
       this.attachmentsRow.visible = false;
@@ -1014,10 +1027,10 @@ export class TuiMainView {
       return;
     }
 
-    this.composerRow.visible = true;
     this.footerRow.visible = true;
 
-    const inHerdr = state.herdrSession !== null;
+    const inMindDoc = state.mindDoc !== null;
+    const inHerdr = !inMindDoc && state.herdrSession !== null;
     if (maxWidth !== this.lastProseWidth) {
       this.lastProseWidth = maxWidth;
       for (const entry of this.messageNodeMap.values()) {
@@ -1025,6 +1038,7 @@ export class TuiMainView {
       }
     }
     const showSplash =
+      !inMindDoc &&
       !inHerdr &&
       !state.splashDismissed &&
       state.messages.length === 0 &&
@@ -1032,8 +1046,27 @@ export class TuiMainView {
 
     const wasMainHidden = !this.scrollBox.visible;
     this.splashContainer.visible = showSplash;
-    this.scrollBox.visible = !inHerdr && !showSplash;
+    this.scrollBox.visible = !inMindDoc && !inHerdr && !showSplash;
     this.herdrView.scrollBox.visible = inHerdr;
+    this.mindDocView.container.visible = inMindDoc;
+
+    if (inMindDoc && state.mindDoc) {
+      this.mindDocView.renderDoc({
+        doc: state.mindDoc,
+        theme,
+        maxWidth,
+      });
+      this.unreadHintText.visible = false;
+      this.queuePreviewText.visible = false;
+      this.attachmentsRow.visible = false;
+      this.suggestBox.visible = false;
+      this.composerRow.visible = false;
+      this.syncFooter(state, theme, nowMs);
+      this.syncOverlay(state, theme, nowMs);
+      return;
+    }
+
+    this.composerRow.visible = true;
 
     if (inHerdr && state.herdrSession) {
       this.herdrView.renderSession({
@@ -1047,7 +1080,7 @@ export class TuiMainView {
         terminalHeight: this.renderer.height || this.renderer.terminalHeight,
       });
       const nextPlaceholder = state.herdrSession.exited
-        ? "外部助手已退出，输入 /back 返回主会话…"
+        ? "外部助手已退出，按 Esc 返回主会话…"
         : `向 ${state.herdrSession.name} 发送消息…`;
       if (this.editor.placeholder !== nextPlaceholder) {
         this.editor.placeholder = nextPlaceholder;
@@ -1223,6 +1256,7 @@ export class TuiMainView {
     }
 
     const showSplash =
+      state.mindDoc === null &&
       state.herdrSession === null &&
       !state.splashDismissed &&
       state.messages.length === 0 &&
@@ -1665,10 +1699,11 @@ export class TuiMainView {
 
     const rightWidth = estimateDisplayWidth(rightPlainText);
     const leftBudget = Math.max(8, footerInnerWidth - rightWidth - 2);
+    const modeBannerLabel = vm.mindDocLabel ?? vm.herdrSessionLabel;
     const effortSuffix = vm.effortLabel ? ` · ${vm.effortLabel}` : "";
-    const baseLeftLabel = vm.herdrSessionLabel ?? `amadeus · ${vm.modelLabel}${effortSuffix}`;
-    const baseLeftColor = vm.herdrSessionLabel ? theme.accent : theme.inkMuted;
-    const statusSuffix = vm.herdrSessionLabel ? null : vm.statusSuffix;
+    const baseLeftLabel = modeBannerLabel ?? `amadeus · ${vm.modelLabel}${effortSuffix}`;
+    const baseLeftColor = modeBannerLabel ? theme.accent : theme.inkMuted;
+    const statusSuffix = modeBannerLabel ? null : vm.statusSuffix;
     const suffixText = statusSuffix ? ` · ${statusSuffix}` : "";
 
     const leftChunks: TextChunk[] = [];
@@ -1767,6 +1802,7 @@ export class TuiMainView {
     }
     this.clearMessageNodes();
     this.herdrView.destroy();
+    this.mindDocView.destroy();
     this.syntaxStyle.destroy();
   }
 }

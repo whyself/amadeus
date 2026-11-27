@@ -584,6 +584,18 @@ export {
   parseMindWriteOp,
 } from "./plugins/mind/daydream.ts";
 export type { DaydreamRunnerConfig } from "./plugins/mind/daydream.ts";
+export {
+  computeMindDocumentVersion,
+  DEFAULT_MAX_SOUL_CHARS,
+  listMindDocuments,
+  readMindDocument,
+  resolveMindDocumentTarget,
+  saveMindDocument,
+} from "./plugins/mind/documents.ts";
+export type {
+  ResolvedMindDocumentTarget,
+  SaveMindDocumentParams,
+} from "./plugins/mind/documents.ts";
 export { MindHistoryIndex } from "./plugins/mind/history-index.ts";
 export {
   discoverAgyCandidates,
@@ -733,6 +745,11 @@ export type {
   MemorySectionName,
   MindBudgets,
   MindCursor,
+  MindDocumentContent,
+  MindDocumentKind,
+  MindDocumentSaveInput,
+  MindDocumentSaveResult,
+  MindDocumentSummary,
   MindEntry,
   MindJournalRecord,
   MindPluginHandle,

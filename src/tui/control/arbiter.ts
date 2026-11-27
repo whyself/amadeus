@@ -3,6 +3,8 @@ import { isHerdrSessionWorking } from "../state/herdr-session.ts";
 import { isHostBusy } from "../state/reducer.ts";
 import type { TuiOverlayKind, TuiState } from "../state/types.ts";
 import { arbitrateHerdrSessionKeyPress } from "./herdr-arbiter.ts";
+import { arbitrateMindDocKeyPress } from "./mind-doc.ts";
+import type { MindDocKeyIntent } from "./mind-doc.ts";
 
 export interface ArbiterKeyInput {
   readonly name: string;
@@ -79,7 +81,8 @@ export type TuiKeyIntent =
   | { readonly kind: "herdr_blocked_reply_backspace" }
   | { readonly kind: "herdr_blocked_reply_clear" }
   | { readonly kind: "herdr_blocked_reply_cancel" }
-  | { readonly kind: "herdr_blocked_reply_submit" };
+  | { readonly kind: "herdr_blocked_reply_submit" }
+  | MindDocKeyIntent;
 
 function isPrintableSequence(key: ArbiterKeyInput): boolean {
   if (key.ctrl || key.meta) return false;
@@ -116,6 +119,16 @@ export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): Tu
 
   if (state.autoscroll !== null && name === "escape") {
     return { kind: "cancel_autoscroll" };
+  }
+
+  if (state.overlay === null && state.mindDoc !== null) {
+    return arbitrateMindDocKeyPress(key, {
+      doc: state.mindDoc,
+      exitArmedUntilMs: state.exitArmedUntilMs,
+      nowMs: ctx.nowMs,
+      hasSelection,
+      hostBusy: isHostBusy(state),
+    });
   }
 
   if (key.ctrl && name === "c") {

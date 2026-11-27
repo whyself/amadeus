@@ -14,6 +14,7 @@ import type {
   HerdrOverviewSnapshot,
   McpAuthPromptView,
   McpServerSummary,
+  MindDocumentSummarySnapshot,
   MindOverviewSnapshot,
   SchedulerRuleSummary,
   SchedulerRunSummary,
@@ -24,6 +25,7 @@ import type {
   HerdrSessionAction,
   HerdrSessionState,
 } from "./herdr-session.ts";
+import type { MindDocAction, MindDocViewState } from "./mind-doc.ts";
 
 export type TuiOverlayKind = "models" | "plugins" | "mind" | "mcp" | "herdr" | "scheduler";
 
@@ -162,6 +164,7 @@ export interface TuiOverlayState {
   readonly modelProfiles: readonly ModelProfileSummary[];
   readonly selectedModelEffort: string | null;
   readonly mindOverview: MindOverviewSnapshot | null;
+  readonly mindDocuments: readonly MindDocumentSummarySnapshot[];
   readonly mcpServers: readonly McpServerSummary[];
   readonly mcpAuthPrompt: McpAuthPromptView | null;
   readonly herdrOverview: HerdrOverviewSnapshot | null;
@@ -199,6 +202,7 @@ export interface TuiState {
   readonly suggestSelectedIndex: number;
   readonly focusLayer: TuiFocusLayer;
   readonly overlay: TuiOverlayState | null;
+  readonly mindDoc: MindDocViewState | null;
   readonly herdrSession: HerdrSessionState | null;
   readonly herdrQueues: Readonly<Record<string, readonly HerdrQueuedMessage[]>>;
   readonly savedMainComposer: HerdrSavedMainComposer | null;
@@ -230,6 +234,7 @@ export interface TuiFooterViewModel {
   readonly modelLabel: string;
   readonly effortLabel: string | null;
   readonly statusSuffix: string | null;
+  readonly mindDocLabel: string | null;
   readonly herdrSessionLabel: string | null;
   readonly alertItems: readonly { readonly text: string; readonly tone: "warning" | "danger" }[];
   readonly permissionLabel: string;
@@ -273,6 +278,7 @@ export type TuiLocalAction =
   | { readonly type: "arm_exit"; readonly untilMs: number | null }
   | { readonly type: "set_link_confirm"; readonly confirm: TuiPendingLinkConfirm | null }
   | { readonly type: "set_transient_note"; readonly text: string | null; readonly untilMs: number | null }
+  | { readonly type: "mind_doc"; readonly action: MindDocAction }
   | { readonly type: "herdr_session"; readonly action: HerdrSessionAction; readonly composerEmpty?: boolean }
   | { readonly type: "toggle_message_expand"; readonly id: string }
   | { readonly type: "toggle_tool_details" }

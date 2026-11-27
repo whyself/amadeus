@@ -50,6 +50,7 @@ import type {
 import { TuiMainView } from "../views/main-view.ts";
 import { arbitrateKeyPress } from "./arbiter.ts";
 import { HerdrSessionController } from "./herdr-session-controller.ts";
+import { MindDocController } from "./mind-doc.ts";
 
 export interface TuiControllerConfig {
   readonly renderer: CliRenderer;
@@ -104,7 +105,6 @@ const TUI_SLASH_COMMANDS: readonly TuiSlashCommandSpec[] = [
     group: "core",
   },
   { name: "compact", description: "手动压缩当前上下文", group: "core" },
-  { name: "back", description: "从外部助手全屏会话返回 Amadeus 主会话", group: "core" },
   { name: "model", description: "切换模型档案与思考档位", overlay: "models", group: "panel" },
   { name: "effort", description: "切换当前模型的思考档位", overlay: "models", group: "panel" },
   { name: "plugins", description: "打开插件管理面板", overlay: "plugins", group: "panel" },
@@ -119,7 +119,6 @@ const HERDR_SESSION_SLASH_COMMANDS: readonly {
   readonly name: string;
   readonly description: string;
 }[] = [
-  { name: "back", description: "返回 Amadeus 主会话" },
   { name: "herdr", description: "打开外部编程助手选择器" },
   { name: "focus", description: "切换桌面焦点到当前外部助手原窗口" },
   { name: "theme", description: "切换界面主题 (paper | cobalt | obsidian)" },
@@ -271,6 +270,7 @@ export class TuiController {
   private state: TuiState;
   private readonly view: TuiMainView;
   private readonly herdrController: HerdrSessionController;
+  private readonly mindDocController: MindDocController;
   private subscription: HostSubscription | null = null;
   private disposed = false;
   private startEpochMs: number;
@@ -287,6 +287,7 @@ export class TuiController {
   private lastAttentionAtMs = -10_000;
   private drainingQueue = false;
   private mindSyncEventCount = 0;
+  private mindOverlayRefreshSeq = 0;
   private readonly keyHandler: (key: KeyEvent) => void;
   private readonly selectionHandler: (selection: Selection) => void;
   private readonly resizeHandler: () => void;
@@ -391,6 +392,9 @@ export class TuiController {
           this.dispatchLocal({ type: "set_autoscroll", autoscroll: null });
         }
       },
+      onMindDocEditorContentChange: () => {
+        this.mindDocController.handleEditorContentChange();
+      },
       onSyncTerminalThemeColors: (fgHex, bgHex) => {
         this.platform.syncTerminalThemeColors?.(fgHex, bgHex);
       },
@@ -418,6 +422,24 @@ export class TuiController {
         height: this.renderer.height || this.renderer.terminalHeight,
       }),
       isBlockedCardVisible: (expected) => this.view.isHerdrBlockedCardVisible(expected),
+      isDisposed: () => this.disposed,
+    });
+
+    this.mindDocController = new MindDocController({
+      ports: this.ports,
+      getState: () => this.state,
+      dispatchLocal: (action) => this.dispatchLocal(action),
+      setTransientNote: (text, durationMs) => this.setTransientNote(text, durationMs),
+      enterEditBuffer: (content) => this.view.mindDocView.enterEditBuffer(content),
+      getEditDraftText: () => this.view.mindDocView.getDraftText(),
+      scrollByLines: (delta) => this.view.mindDocView.scrollByLines(delta),
+      scrollByPage: (direction) => this.view.mindDocView.scrollByPage(direction),
+      scrollToEdge: (edge) => this.view.mindDocView.scrollToEdge(edge),
+      exitHerdrIfActive: () => {
+        if (this.state.herdrSession) {
+          this.herdrController.exitSession();
+        }
+      },
       isDisposed: () => this.disposed,
     });
 
@@ -631,11 +653,19 @@ export class TuiController {
     this.renderScheduled = false;
     const now = this.clock.now();
     this.view.renderState(this.state, now, now - this.startEpochMs);
-    this.view.focusEditor(
-      this.state.lifecycleStage === "ready" &&
-        this.state.overlay === null &&
-        (this.state.focusLayer === "composer" || this.state.focusLayer === "suggest"),
-    );
+    if (this.state.lifecycleStage === "ready" && this.state.overlay === null && this.state.mindDoc !== null) {
+      this.view.focusEditor(false);
+      this.view.mindDocView.focusEditor(
+        this.state.mindDoc.mode === "editing" && !this.state.mindDoc.saving,
+      );
+    } else {
+      this.view.mindDocView.focusEditor(false);
+      this.view.focusEditor(
+        this.state.lifecycleStage === "ready" &&
+          this.state.overlay === null &&
+          (this.state.focusLayer === "composer" || this.state.focusLayer === "suggest"),
+      );
+    }
     this.renderer.requestRender();
   }
 
@@ -658,6 +688,7 @@ export class TuiController {
     }
     if (state.reducedMotion) return "none";
     const showSplash =
+      state.mindDoc === null &&
       state.herdrSession === null &&
       !state.splashDismissed &&
       state.messages.length === 0 &&
@@ -672,7 +703,12 @@ export class TuiController {
     const hasAuthTimer = Boolean(
       state.overlay && state.overlay.kind === "mcp" && state.overlay.mcpAuthPrompt,
     );
-    if (isHostBusy(state) || isHerdrSessionWorking(state.herdrSession) || hasAuthTimer) {
+    if (
+      isHostBusy(state) ||
+      Boolean(state.mindDoc && (state.mindDoc.loading || state.mindDoc.saving)) ||
+      isHerdrSessionWorking(state.herdrSession) ||
+      hasAuthTimer
+    ) {
       return "footer";
     }
     return "none";
@@ -908,6 +944,9 @@ export class TuiController {
   private getActiveSelectionText(): string {
     const rendererText = this.renderer.getSelection()?.getSelectedText() ?? "";
     if (rendererText.length > 0) return rendererText;
+    if (this.state.mindDoc?.mode === "editing" && this.view.mindDocView.hasSelection()) {
+      return this.view.mindDocView.getSelectedText();
+    }
     if (this.view.editor.hasSelection()) {
       return this.view.editor.getSelectedText();
     }
@@ -918,6 +957,7 @@ export class TuiController {
     if (this.renderer.hasSelection) {
       this.renderer.clearSelection();
     }
+    this.view.mindDocView.clearSelection();
     if (this.view.editor.hasSelection()) {
       this.view.editor.clearSelection();
     }
@@ -1001,7 +1041,7 @@ export class TuiController {
       this.state = reduceLocalAction(this.state, { type: "arm_exit", untilMs: null });
     }
 
-    if (intent.kind === "pass_to_editor") {
+    if (intent.kind === "pass_to_editor" || intent.kind === "pass_to_mind_editor") {
       return;
     }
 
@@ -1311,6 +1351,38 @@ export class TuiController {
       case "herdr_blocked_reply_submit":
         void this.herdrController.submitBlockedReply();
         return;
+
+      case "mind_doc_close":
+        this.mindDocController.closeDocument();
+        return;
+
+      case "mind_doc_enter_edit":
+        this.mindDocController.enterEditMode();
+        return;
+
+      case "mind_doc_cancel_edit":
+        this.mindDocController.cancelEditMode();
+        return;
+
+      case "mind_doc_save":
+        void this.mindDocController.saveCurrentDocument();
+        return;
+
+      case "mind_doc_reload":
+        void this.mindDocController.reloadCurrentDocument();
+        return;
+
+      case "mind_doc_scroll_line":
+        this.mindDocController.scrollByLines(intent.delta);
+        return;
+
+      case "mind_doc_scroll_page":
+        this.mindDocController.scrollByPage(intent.direction);
+        return;
+
+      case "mind_doc_scroll_edge":
+        this.mindDocController.scrollToEdge(intent.edge);
+        return;
     }
   }
 
@@ -1412,7 +1484,6 @@ export class TuiController {
         const rawName = (spaceIdx === -1 ? expandedText.slice(1) : expandedText.slice(1, spaceIdx)).toLowerCase();
         const rawArgs = spaceIdx === -1 ? "" : expandedText.slice(spaceIdx + 1).trim();
         if (
-          rawName === "back" ||
           rawName === "focus" ||
           rawName === "exit" ||
           rawName === "quit" ||
@@ -1423,9 +1494,7 @@ export class TuiController {
           this.dispatchLocal({ type: "close_suggest" });
           this.dispatchLocal({ type: "clear_folded_pastes" });
           this.recordHistory(expandedText);
-          if (rawName === "back") {
-            this.herdrController.exitSession();
-          } else if (rawName === "focus") {
+          if (rawName === "focus") {
             await this.herdrController.focusCurrentWindow();
           } else {
             await this.executeSlashLine(expandedText);
@@ -1618,15 +1687,6 @@ export class TuiController {
 
     if (rawName === "exit" || rawName === "quit") {
       await this.requestExit();
-      return;
-    }
-
-    if (rawName === "back") {
-      if (this.state.herdrSession) {
-        this.herdrController.exitSession();
-      } else {
-        this.setTransientNote("当前已处于 Amadeus 主会话", 2000);
-      }
       return;
     }
 
@@ -2393,7 +2453,18 @@ export class TuiController {
   }
 
   private handleClickFooterAlert(): void {
+    if (this.state.mindDoc?.saving) {
+      this.setTransientNote("正在保存文档，请稍候…", 2000);
+      return;
+    }
+    if (this.state.mindDoc?.mode === "editing" && this.state.mindDoc.dirty) {
+      this.setTransientNote("文档有未保存修改，请先 Ctrl+S 保存或 Esc 退出编辑", 2500);
+      return;
+    }
     if (this.state.pendingApprovals.length > 0) {
+      if (this.state.mindDoc) {
+        this.mindDocController.closeDocument();
+      }
       if (this.state.herdrSession) {
         this.herdrController.exitSession();
       }
@@ -2438,6 +2509,7 @@ export class TuiController {
 
   private async refreshOverlayData(kind: TuiOverlayKind): Promise<void> {
     if (this.disposed || this.state.overlay?.kind !== kind) return;
+    const mindReqSeq = kind === "mind" ? ++this.mindOverlayRefreshSeq : this.mindOverlayRefreshSeq;
     try {
       switch (kind) {
         case "models": {
@@ -2464,8 +2536,61 @@ export class TuiController {
 
         case "mind": {
           const mind = this.ports.getMind();
-          const mindOverview = mind ? await mind.getOverview() : null;
-          this.dispatchLocal({ type: "patch_overlay", patch: { mindOverview } });
+          if (!mind) {
+            this.dispatchLocal({
+              type: "patch_overlay",
+              patch: { mindOverview: null, mindDocuments: [], selectedIndex: 0 },
+            });
+            break;
+          }
+          const [mindOverview, docsResult] = await Promise.all([
+            mind.getOverview(),
+            mind.listDocuments
+              ? mind.listDocuments().then(
+                  (docs) => ({ ok: true as const, docs }),
+                  (err: unknown) => ({
+                    ok: false as const,
+                    error: err instanceof Error ? err.message : String(err),
+                  }),
+                )
+              : Promise.resolve({ ok: true as const, docs: [] as const }),
+          ]);
+          if (
+            this.disposed ||
+            mindReqSeq !== this.mindOverlayRefreshSeq ||
+            this.state.overlay?.kind !== "mind"
+          ) {
+            return;
+          }
+          const latestOverlay = this.state.overlay;
+          const currentSelected = latestOverlay.selectedIndex;
+          const currentSelectedDocId =
+            currentSelected >= 4
+              ? latestOverlay.mindDocuments[currentSelected - 4]?.id ?? null
+              : null;
+          const mindDocuments = docsResult.ok ? docsResult.docs : [];
+          const maxIndex = Math.max(0, 4 + mindDocuments.length - 1);
+          let nextSelected = Math.min(currentSelected, maxIndex);
+          if (currentSelected >= 4 && currentSelectedDocId) {
+            const matchedIdx = mindDocuments.findIndex((d) => d.id === currentSelectedDocId);
+            if (matchedIdx >= 0) {
+              nextSelected = 4 + matchedIdx;
+            }
+          }
+          const nextStatusLine = !docsResult.ok
+            ? `读取文档清单失败：${docsResult.error}`
+            : latestOverlay.statusLine?.startsWith("读取文档清单失败：")
+              ? null
+              : latestOverlay.statusLine;
+          this.dispatchLocal({
+            type: "patch_overlay",
+            patch: {
+              mindOverview,
+              mindDocuments,
+              selectedIndex: nextSelected,
+              statusLine: nextStatusLine,
+            },
+          });
           break;
         }
 
@@ -2505,6 +2630,8 @@ export class TuiController {
         }
       }
     } catch (error) {
+      if (this.disposed || this.state.overlay?.kind !== kind) return;
+      if (kind === "mind" && mindReqSeq !== this.mindOverlayRefreshSeq) return;
       this.dispatchLocal({
         type: "patch_overlay",
         patch: { statusLine: error instanceof Error ? error.message : String(error) },
@@ -2528,7 +2655,7 @@ export class TuiController {
     let count = 0;
     if (ov.kind === "models") count = ov.modelProfiles.length;
     else if (ov.kind === "plugins") count = this.state.plugins.length;
-    else if (ov.kind === "mind") count = 4;
+    else if (ov.kind === "mind") count = ov.mindOverview ? 4 + ov.mindDocuments.length : 0;
     else if (ov.kind === "mcp") count = ov.mcpServers.length;
     else if (ov.kind === "herdr") count = ov.herdrOverview?.terminals.length ?? 0;
     else if (ov.kind === "scheduler") count = ov.schedulerRules.length;
@@ -2659,10 +2786,6 @@ export class TuiController {
               type: "patch_overlay",
               patch: { statusLine: `${plugin.name} 已${nextEnabled ? "启用" : "停用"}` },
             });
-          } else if (action === "r" && control) {
-            const msg = await control.reloadPlugins();
-            this.state = { ...this.state, plugins: this.host.listPlugins() };
-            this.dispatchLocal({ type: "patch_overlay", patch: { statusLine: msg } });
           }
           break;
         }
@@ -2670,7 +2793,7 @@ export class TuiController {
         case "mind": {
           const mind = this.ports.getMind();
           if (!mind || !ov.mindOverview) return;
-          if (action === "space") {
+          if (action === "space" && ov.selectedIndex < 4) {
             const keys = [
               "injectSoul",
               "injectMemory",
@@ -2685,6 +2808,10 @@ export class TuiController {
               type: "patch_overlay",
               patch: { mindOverview: nextOverview, statusLine: `已切换 ${key}` },
             });
+          } else if (action === "enter" && ov.selectedIndex >= 4) {
+            const doc = ov.mindDocuments[ov.selectedIndex - 4];
+            if (!doc) return;
+            await this.mindDocController.openDocument(doc.id, doc.title);
           }
           break;
         }
@@ -2720,14 +2847,6 @@ export class TuiController {
         case "scheduler": {
           const scheduler = this.ports.getScheduler();
           if (!scheduler) return;
-          if (action === "r") {
-            const rules = await scheduler.reloadFromDisk();
-            this.dispatchLocal({
-              type: "patch_overlay",
-              patch: { schedulerRules: rules, statusLine: "已从磁盘重载规则" },
-            });
-            return;
-          }
           const target = ov.schedulerDetailRule ?? ov.schedulerRules[ov.selectedIndex];
           if (!target) return;
           if (action === "enter" && !ov.schedulerDetailRule) {
@@ -2746,6 +2865,7 @@ export class TuiController {
         }
       }
     } catch (error) {
+      if (this.disposed || this.state.overlay?.kind !== ov.kind) return;
       this.dispatchLocal({
         type: "patch_overlay",
         patch: { statusLine: error instanceof Error ? error.message : String(error) },
@@ -2772,6 +2892,7 @@ export class TuiController {
         await this.refreshOverlayData("scheduler");
       }
     } catch (error) {
+      if (this.disposed || this.state.overlay?.kind !== ov.kind) return;
       this.dispatchLocal({
         type: "patch_overlay",
         patch: { statusLine: error instanceof Error ? error.message : String(error) },

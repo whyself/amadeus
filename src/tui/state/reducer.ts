@@ -4,6 +4,7 @@ import type { BrandRunTone } from "../brand/logo.ts";
 import { DEFAULT_TUI_THEME_ID, TUI_LAYOUT } from "../design/tokens.ts";
 import type { TuiThemeId } from "../design/tokens.ts";
 import { getHerdrStatusMeta, reduceHerdrSessionSlice } from "./herdr-session.ts";
+import { reduceMindDocState, selectMindDocFooterLabel } from "./mind-doc.ts";
 import {
   buildApprovalMemoryKey,
   extractApprovalMemoryDirectory,
@@ -39,6 +40,7 @@ export function createOverlayState(kind: TuiOverlayKind, state: TuiState): TuiOv
     modelProfiles: [],
     selectedModelEffort: state.activeModel.reasoningEffort ?? null,
     mindOverview: null,
+    mindDocuments: [],
     mcpServers: [],
     mcpAuthPrompt: state.mcpAuthPrompt,
     herdrOverview: null,
@@ -91,6 +93,7 @@ export function createInitialTuiState(params: {
     suggestSelectedIndex: 0,
     focusLayer: params.hostState.pendingApprovals.length > 0 ? "approval" : "composer",
     overlay: null,
+    mindDoc: null,
     herdrSession: null,
     herdrQueues: {},
     savedMainComposer: null,
@@ -1158,6 +1161,19 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
         transientFooterUntilMs: action.untilMs,
       };
 
+    case "mind_doc": {
+      const nextMindDoc = reduceMindDocState(state.mindDoc, action.action);
+      let nextFocus: TuiFocusLayer = state.focusLayer;
+      if (action.action.type === "close" && state.overlay === null) {
+        nextFocus = state.pendingApprovals.length > 0 ? "approval" : "composer";
+      }
+      return {
+        ...state,
+        mindDoc: nextMindDoc,
+        focusLayer: nextFocus,
+      };
+    }
+
     case "herdr_session": {
       const reduced = reduceHerdrSessionSlice(
         {
@@ -1235,6 +1251,7 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
 
       return {
         ...state,
+        mindDoc: action.action.type === "enter_session" ? null : state.mindDoc,
         herdrSession: reduced.herdrSession,
         herdrQueues: reduced.herdrQueues,
         savedMainComposer: reduced.savedMainComposer,
@@ -1333,19 +1350,36 @@ export function selectFooterViewModel(state: TuiState, nowMs: number): TuiFooter
     transientText = state.transientFooterNote;
   }
 
+  const mindDocLabel = state.mindDoc ? selectMindDocFooterLabel(state.mindDoc) : null;
+  const mindDocTone: BrandRunTone | null = state.mindDoc
+    ? state.mindDoc.error
+      ? "error"
+      : state.mindDoc.discardConfirmArmed
+        ? "approval"
+        : state.mindDoc.loading || state.mindDoc.saving
+          ? "running"
+          : "idle"
+    : null;
   const herdrMeta = state.herdrSession
     ? getHerdrStatusMeta(state.herdrSession.status, state.herdrSession.exited)
     : null;
+  const herdrWorking =
+    state.herdrSession !== null &&
+    !state.herdrSession.exited &&
+    state.herdrSession.status === "working";
   const herdrSessionLabel =
     state.herdrSession && herdrMeta
-      ? `herdr · ${state.herdrSession.name} · ${herdrMeta.label} · /back 返回主会话`
+      ? herdrWorking
+        ? `herdr · ${state.herdrSession.name} · ${herdrMeta.label} · Esc 打断 · Alt+B 返回`
+        : `herdr · ${state.herdrSession.name} · ${herdrMeta.label} · Esc 返回`
       : null;
 
   return {
-    brandTone: herdrMeta ? herdrMeta.brandTone : selectBrandRunTone(state),
+    brandTone: mindDocTone ?? (herdrMeta ? herdrMeta.brandTone : selectBrandRunTone(state)),
     modelLabel: state.activeModel.label || state.modelId,
     effortLabel: state.activeModel.reasoningEffort ?? null,
     statusSuffix,
+    mindDocLabel,
     herdrSessionLabel,
     alertItems,
     permissionLabel: state.permissionMode === "full_access" ? "full access" : "ask",

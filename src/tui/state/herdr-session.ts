@@ -134,12 +134,43 @@ export function getHerdrStatusPriority(status: string): number {
   return STATUS_PRIORITY[status.toLowerCase()] ?? 5;
 }
 
+interface HerdrSpaceTaggedTerminal {
+  readonly spaceId?: string;
+  readonly spaceName?: string;
+  readonly inActiveSpace?: boolean;
+}
+
+export function isHerdrTerminalInActiveSpace(
+  terminal: HerdrTerminalItem,
+  activeSpaceIds?: ReadonlySet<string>,
+): boolean {
+  const tagged = terminal as HerdrTerminalItem & HerdrSpaceTaggedTerminal;
+  if (typeof tagged.inActiveSpace === "boolean") {
+    return tagged.inActiveSpace;
+  }
+  const spaceName = typeof tagged.spaceName === "string" ? tagged.spaceName.trim() : "";
+  if (spaceName.length > 0) {
+    return true;
+  }
+  const spaceId = typeof tagged.spaceId === "string" ? tagged.spaceId.trim() : "";
+  if (spaceId.length > 0 && activeSpaceIds) {
+    return activeSpaceIds.has(spaceId);
+  }
+  return false;
+}
+
 export function sortHerdrTerminals(
   terminals: readonly HerdrTerminalItem[],
+  activeSpaceIds?: ReadonlySet<string>,
 ): readonly HerdrTerminalItem[] {
   return terminals
-    .map((item, idx) => ({ item, idx }))
+    .map((item, idx) => ({
+      item,
+      idx,
+      inSpace: isHerdrTerminalInActiveSpace(item, activeSpaceIds),
+    }))
     .sort((a, b) => {
+      if (a.inSpace !== b.inSpace) return a.inSpace ? -1 : 1;
       const pa = getHerdrStatusPriority(a.item.status);
       const pb = getHerdrStatusPriority(b.item.status);
       if (pa !== pb) return pa - pb;

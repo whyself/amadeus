@@ -22,6 +22,32 @@ export interface MindSyncSummary {
   readonly externalIndexed?: number;
 }
 
+export type MindDocumentKindSnapshot = "soul" | "memory" | "topic";
+
+export interface MindDocumentSummarySnapshot {
+  readonly id: string;
+  readonly kind: MindDocumentKindSnapshot;
+  readonly title: string;
+  readonly exists: boolean;
+  readonly bytes: number;
+  readonly lines: number;
+  readonly chars: number;
+  readonly summary: string;
+  readonly version: string;
+  readonly maxChars: number;
+  readonly maxLines?: number;
+}
+
+export interface MindDocumentContentSnapshot extends MindDocumentSummarySnapshot {
+  readonly content: string;
+}
+
+export interface MindDocumentSaveResultSnapshot {
+  readonly document: MindDocumentContentSnapshot;
+  readonly changed: boolean;
+  readonly memoryIndexSynced: boolean;
+}
+
 export interface MindPort {
   getOverview(): Promise<MindOverviewSnapshot>;
   setToggle(
@@ -29,6 +55,13 @@ export interface MindPort {
     value: boolean,
   ): Promise<MindOverviewSnapshot>;
   syncNow(signal?: AbortSignal): Promise<MindSyncSummary>;
+  listDocuments?(): Promise<readonly MindDocumentSummarySnapshot[]>;
+  readDocument?(docId: string): Promise<MindDocumentContentSnapshot>;
+  saveDocument?(input: {
+    readonly docId: string;
+    readonly content: string;
+    readonly expectedVersion?: string;
+  }): Promise<MindDocumentSaveResultSnapshot>;
 }
 
 export interface McpServerSummary {

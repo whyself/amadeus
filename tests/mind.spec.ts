@@ -1958,4 +1958,213 @@ describe("Codex 代码审核回归防线（P0 / P1 / P2）", () => {
     expect(memAfterContinuation.rawText).toContain("- 本周完成记忆模块收尾验证 [2026-11-22]");
     expect(await readCursor(mindDir)).toMatchObject({ segment: 2, lastSeq: 2 });
   });
+
+  test("Mind 受控人类文档读写句柄：路径白名单、预算校验、Topics 索引同步、版本防覆盖与下轮前缀刷新", async () => {
+    const root = await makeTempDir();
+    const mindDir = path.join(root, "mind");
+    const sessionDir = path.join(root, "session");
+    const seenPrefixes: string[] = [];
+
+    const mainProvider: ModelProvider = {
+      modelId: "main-doc-test",
+      async *stream(params): AsyncIterable<LlmStreamChunk> {
+        const prefixText = params.system.map((b) => b.text).join("\n");
+        seenPrefixes.push(prefixText);
+        yield { type: "text_delta", text: "ok" };
+        yield { type: "finish", stopReason: "stop" };
+      },
+    };
+
+    const mindHandle = createMindPluginWithHandle({
+      dataDir: mindDir,
+      modelProvider: mainProvider,
+      budgets: {
+        maxMemoryLines: 24,
+        maxMemoryChars: 2_000,
+        maxTopicChars: 400,
+        maxTopics: 3,
+      },
+      initialToggles: {
+        injectSoul: true,
+        injectMemory: true,
+        autoDaydream: false,
+        indexExternalSessions: false,
+      },
+    });
+
+    const host = createDefaultSessionHost({
+      sessionId: "mind-doc-host",
+      sessionDir,
+      workspaceDir: root,
+      provider: mainProvider,
+      prefixProvider: () => [{ text: "base-sys", cacheControl: "ephemeral" }],
+      permissionPolicy: { mode: "default", deny: [], ask: [], allow: [] },
+      contextPressure: { contextWindow: 128_000, maxOutputTokens: 4_096 },
+      loopGuard: {
+        maxIterations: 4,
+        maxTotalTokens: 100_000,
+        maxConsecutiveDuplicates: 3,
+        turnTimeoutMs: 10_000,
+      },
+      plugins: [mindHandle.plugin],
+    });
+
+    const finishedTurns = new Set<string>();
+    const sub = host.subscribe((event: HostEvent) => {
+      if (event.type === "turn_finished") {
+        finishedTurns.add(event.turnId);
+      }
+    });
+
+    try {
+      await host.start();
+
+      const initialDocs = await mindHandle.listDocuments();
+      expect(initialDocs.map((d) => d.id)).toEqual(["SOUL.md", "MEMORY.md"]);
+      expect(initialDocs[0]?.kind).toBe("soul");
+      expect(initialDocs[1]?.kind).toBe("memory");
+
+      await expectRejected(mindHandle.readDocument("../escape.md"), /不允许访问/);
+      await expectRejected(mindHandle.readDocument("topics/sub/nested.md"), /不允许访问/);
+      await expectRejected(mindHandle.readDocument("runtime/cursor.json"), /不允许访问/);
+      await expectRejected(mindHandle.readDocument("soul.md"), /不允许访问/);
+
+      const t1 = await host.sendMessage({ text: "第一轮", channel: "cli" });
+      await waitUntil(() => finishedTurns.has(t1.turnId));
+      expect(seenPrefixes[0]).not.toContain("SOUL_CUSTOM_PERSONA_V1");
+
+      const soulBefore = await mindHandle.readDocument("SOUL.md");
+      const soulSaved = await mindHandle.saveDocument({
+        docId: "SOUL.md",
+        content: "# 人格设定\n\nSOUL_CUSTOM_PERSONA_V1\n",
+        expectedVersion: soulBefore.version,
+      });
+      expect(soulSaved.changed).toBe(true);
+      expect(soulSaved.document.content).toContain("SOUL_CUSTOM_PERSONA_V1");
+
+      const t2 = await host.sendMessage({ text: "第二轮", channel: "cli" });
+      await waitUntil(() => finishedTurns.has(t2.turnId));
+      expect(seenPrefixes[1]).toContain("SOUL_CUSTOM_PERSONA_V1");
+
+      await expectRejected(
+        mindHandle.saveDocument({
+          docId: "SOUL.md",
+          content: "stale overwrite",
+          expectedVersion: soulBefore.version,
+        }),
+        /已被外部或后台记忆整理更新/,
+      );
+
+      await expectRejected(
+        mindHandle.saveDocument({
+          docId: "SOUL.md",
+          content: "bad\u0007bell",
+          expectedVersion: soulSaved.document.version,
+        }),
+        /不允许的控制字符/,
+      );
+
+      const topicSaved = await mindHandle.saveDocument({
+        docId: "topics/work-notes.md",
+        content: [
+          "---",
+          "title: 工作笔记",
+          "summary: 项目关键约定",
+          "updated: 2026-11-27",
+          "---",
+          "",
+          "## 规范",
+          "- 代码不写注释 [2026-11-27]",
+          "",
+        ].join("\n"),
+      });
+      expect(topicSaved.changed).toBe(true);
+      expect(topicSaved.memoryIndexSynced).toBe(true);
+
+      const afterTopicDocs = await mindHandle.listDocuments();
+      expect(afterTopicDocs.map((d) => d.id)).toEqual([
+        "SOUL.md",
+        "MEMORY.md",
+        "topics/work-notes.md",
+      ]);
+
+      const memAfterTopic = await mindHandle.readDocument("MEMORY.md");
+      expect(memAfterTopic.content).toContain("work-notes");
+
+      const memSaved = await mindHandle.saveDocument({
+        docId: "MEMORY.md",
+        content: [
+          "## 用户画像与偏好",
+          "- 喜欢极简界面 [2026-11-27]",
+          "",
+          "## 长期背景与关系",
+          "",
+          "## 近期动态与待跟进",
+          "",
+          "## Topics",
+          "- 故意写错的旧索引",
+          "",
+        ].join("\n"),
+        expectedVersion: memAfterTopic.version,
+      });
+      expect(memSaved.changed).toBe(true);
+      expect(memSaved.memoryIndexSynced).toBe(true);
+      expect(memSaved.document.content).toContain("work-notes");
+      expect(memSaved.document.content).not.toContain("故意写错的旧索引");
+
+      await expectRejected(
+        mindHandle.saveDocument({
+          docId: "MEMORY.md",
+          content: Array.from({ length: 35 }, (_, i) => `- 行 ${i + 1}`).join("\n"),
+          expectedVersion: memSaved.document.version,
+        }),
+        /超出行数预算/,
+      );
+
+      await expectRejected(
+        mindHandle.saveDocument({
+          docId: "topics/work-notes.md",
+          content: "a".repeat(500),
+          expectedVersion: topicSaved.document.version,
+        }),
+        /超出字符预算/,
+      );
+
+      await expectRejected(
+        mindHandle.saveDocument({
+          docId: "MEMORY.md",
+          content: "# Memory\n\n```md\nunclosed fence",
+          expectedVersion: memSaved.document.version,
+        }),
+        /未闭合的代码块围栏/,
+      );
+
+      const escapedDir = path.join(root, "other-mind");
+      const extraPayload = {
+        docId: "SOUL.md",
+        content: "# 安全边界\n",
+        expectedVersion: soulSaved.document.version,
+        dataDir: escapedDir,
+      };
+      const boundedSave = await mindHandle.saveDocument(extraPayload);
+      expect(boundedSave.changed).toBe(true);
+      expect(await readFile(path.join(mindDir, "SOUL.md"), "utf8")).toBe("# 安全边界\n");
+      let escapedExists = true;
+      try {
+        await readFile(path.join(escapedDir, "SOUL.md"), "utf8");
+      } catch {
+        escapedExists = false;
+      }
+      expect(escapedExists).toBe(false);
+
+      const missingTopic = await mindHandle.readDocument("topics/fresh-one.md");
+      expect(missingTopic.exists).toBe(false);
+      expect(missingTopic.version).not.toBe(
+        (await mindHandle.readDocument("SOUL.md")).version,
+      );
+    } finally {
+      sub.unsubscribe();
+      await host.stop();
+    }
+  });
 });

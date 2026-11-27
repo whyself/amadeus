@@ -71,6 +71,9 @@ export function bindMindPort(
           : {}),
       };
     },
+    listDocuments: () => handle.listDocuments(),
+    readDocument: (docId) => handle.readDocument(docId),
+    saveDocument: (input) => handle.saveDocument(input),
   };
 }
 

@@ -409,8 +409,22 @@ describe("Herdr 全屏会话纯函数与按键仲裁", () => {
     });
 
     const footer = selectFooterViewModel(state, 1000);
-    expect(footer.herdrSessionLabel).toBe("herdr · codex-a · 运行中 · /back 返回主会话");
+    expect(footer.herdrSessionLabel).toBe("herdr · codex-a · 运行中 · Esc 打断 · Alt+B 返回");
     expect(footer.brandTone).toBe("running");
+
+    expect(
+      arbitrateKeyPress(
+        { name: "b", ctrl: false, meta: true, shift: false },
+        {
+          state,
+          composerText: "",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "herdr_exit_session" });
 
     expect(
       arbitrateKeyPress(
@@ -662,7 +676,9 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
       expect(app.getState().overlay).toBeNull();
       expect(app.getState().herdrSession?.address).toBe("block-1");
       expect(sessionFrame).toContain("herdr · blocked-worker");
-      expect(sessionFrame).toContain("/back 返回主会话");
+      expect(sessionFrame).toContain("Esc 返回");
+      expect(sessionFrame).not.toContain("/back");
+      expect(sessionFrame).not.toContain("▲ herdr");
       expect(sessionFrame).toContain(longMarkdownTail);
       expect(sessionFrame).toContain("read_file");
       expect(sessionFrame).toContain("src/tui/control/controller.ts");
@@ -850,13 +866,11 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
 
       testSetup.mockInput.pressKey("c", { ctrl: true });
       await flush();
-      await testSetup.mockInput.typeText("/back");
-      await flush();
-      expect(app.getState().suggestMode).toBe("slash");
-      testSetup.mockInput.pressEnter();
-      await flush();
-      testSetup.mockInput.pressEnter();
+      terminalStatus = "done";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
       await flush(40);
+      testSetup.mockInput.pressEscape();
+      await flush(120);
       await testSetup.renderOnce();
       expect(app.getState().herdrSession).toBeNull();
       const restoredFrame = testSetup.captureCharFrame();

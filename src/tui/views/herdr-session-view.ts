@@ -644,7 +644,11 @@ export class HerdrSessionView {
           id: "herdr-unavail-action",
           content: styledLine([
             fg(theme.accent)("按 Alt+G / 输入 /focus 或点击此处切回原窗口查看"),
-            fg(theme.inkMuted)(" · /back 或 Esc 返回主会话"),
+            fg(theme.inkMuted)(
+              session.status === "working" && !session.exited
+                ? " · Esc 打断 · Alt+B 返回主会话"
+                : " · Esc 返回主会话",
+            ),
           ]),
           wrapMode: "word",
           onMouseDown: (event: MouseEvent) => {
@@ -720,7 +724,7 @@ export class HerdrSessionView {
         id: "herdr-exited-note",
         marginTop: 1,
         content: styledLine([
-          fg(theme.danger)(`${TUI_GLYPHS.failure} 该外部助手已退出 · 输入 /back 或按 Esc 返回 Amadeus 主会话`),
+          fg(theme.danger)(`${TUI_GLYPHS.failure} 该外部助手已退出 · 按 Esc 返回 Amadeus 主会话`),
         ]),
         wrapMode: "word",
       });

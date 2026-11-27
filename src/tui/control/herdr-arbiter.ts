@@ -35,7 +35,7 @@ export function arbitrateHerdrSessionKeyPress(
 
   if (state.focusLayer === "herdr_blocked" && hasBlocked) {
     if (name === "tab") return { kind: "herdr_focus_toggle_blocked" };
-    if (name === "escape") return { kind: "herdr_exit_session" };
+    if (name === "escape" || (key.meta && name === "b")) return { kind: "herdr_exit_session" };
     if (name === "pageup") return { kind: "scroll_page", direction: "up" };
     if (name === "pagedown") return { kind: "scroll_page", direction: "down" };
     if (key.ctrl && name === "home") return { kind: "scroll_edge", edge: "top" };
@@ -68,6 +68,10 @@ export function arbitrateHerdrSessionKeyPress(
 
   if (name === "tab" && hasBlocked && state.suggestMode === null) {
     return { kind: "herdr_focus_toggle_blocked" };
+  }
+
+  if (key.meta && name === "b") {
+    return { kind: "herdr_exit_session" };
   }
 
   if (key.meta && name === "g") {

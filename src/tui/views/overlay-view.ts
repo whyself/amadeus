@@ -10,6 +10,7 @@ import type { TuiThemeTokens } from "../design/tokens.ts";
 import {
   formatHerdrCompactName,
   getHerdrStatusMeta,
+  isHerdrTerminalInActiveSpace,
 } from "../state/herdr-session.ts";
 import { sanitizeSingleLine } from "../state/sanitize.ts";
 import type { TuiOverlayKind, TuiOverlayState, TuiState } from "../state/types.ts";
@@ -63,19 +64,19 @@ function getOverlayHintLine(overlay: TuiOverlayState): string {
   }
   switch (overlay.kind) {
     case "models":
-      return "↑↓ 选择档案  ←→/Tab 选档位  Enter 切换  R 重载配置  Esc 关闭";
+      return "←→/Tab 选档位  Enter 切换  R 重载配置";
     case "plugins":
-      return "↑↓ 选择  Space 启停  R 重载配置  Esc 关闭";
+      return "Space 启停";
     case "mind":
-      return "↑↓ 选择  Space 切换开关  Esc 关闭";
+      return overlay.selectedIndex >= 4 && overlay.mindDocuments.length > 0
+        ? "Enter 全屏阅读"
+        : "Space 切换开关";
     case "mcp":
-      return "↑↓ 选择  L 登录  O 登出  R 重连  Space 连接/断开  Esc 关闭";
+      return "L 登录  O 登出  R 重连  Space 连接/断开";
     case "herdr":
-      return "↑↓ 选择  Enter 进入全屏会话  G 切焦点  D 关闭  R 重连  Esc 关闭";
+      return "Enter 进入全屏会话  G 切焦点  D 关闭  R 重连";
     case "scheduler":
-      return overlay.schedulerDetailRule
-        ? "D 删除  Esc 返回列表"
-        : "↑↓ 选择  Enter 详情  D 删除  R 重载  Esc 关闭";
+      return overlay.schedulerDetailRule ? "D 删除" : "Enter 查看  D 删除";
   }
 }
 
@@ -101,6 +102,7 @@ function addSelectableRow(
   right: string,
   rightColor: string,
   unselectedBg?: string,
+  leftColor?: string,
 ): void {
   const row = new BoxRenderable(ctx, {
     id,
@@ -116,10 +118,7 @@ function addSelectableRow(
       id: `${id}-l`,
       flexShrink: 1,
       overflow: "hidden",
-      content: styledLine([
-        fg(selected ? theme.accent : theme.inkMuted)(selected ? "▸ " : "  "),
-        fg(theme.ink)(left),
-      ]),
+      content: styledLine([fg(selected ? theme.ink : (leftColor ?? theme.ink))(left)]),
       wrapMode: "none",
     }),
   );
@@ -132,6 +131,99 @@ function addSelectableRow(
     }),
   );
   parent.add(row);
+}
+
+interface HerdrRichOverviewCompat {
+  readonly localMachineName?: string;
+  readonly machines: readonly {
+    readonly name: string;
+    readonly connected: boolean;
+    readonly isLocal?: boolean;
+  }[];
+  readonly spaces?: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly machine?: string;
+  }[];
+}
+
+interface HerdrRichTerminalCompat {
+  readonly spaceId?: string;
+  readonly spaceName?: string;
+  readonly tabName?: string;
+  readonly inActiveSpace?: boolean;
+}
+
+function formatHerdrMachinesSummary(ov: HerdrRichOverviewCompat): string {
+  const localHint =
+    typeof ov.localMachineName === "string" ? sanitizeSingleLine(ov.localMachineName, 32) : "";
+  let hasLocalEntry = false;
+  const localParts: string[] = [];
+  const remoteParts: string[] = [];
+
+  for (const m of ov.machines) {
+    const safeName = sanitizeSingleLine(m.name, 32);
+    const isLocal =
+      m.isLocal === true ||
+      safeName.toLowerCase() === "local" ||
+      (localHint.length > 0 && safeName === localHint);
+    if (isLocal) {
+      hasLocalEntry = true;
+      const label =
+        safeName.length > 0 && safeName.toLowerCase() !== "local"
+          ? `本机(${safeName})`
+          : "本机";
+      localParts.push(m.connected ? label : `${label}(离线)`);
+    } else if (safeName.length > 0) {
+      remoteParts.push(m.connected ? safeName : `${safeName}(离线)`);
+    }
+  }
+
+  if (!hasLocalEntry) {
+    const label =
+      localHint.length > 0 && localHint.toLowerCase() !== "local"
+        ? `本机(${localHint})`
+        : "本机";
+    localParts.push(label);
+  }
+
+  return [...localParts, ...remoteParts].join(" · ");
+}
+
+function computeOverlayWindow(
+  total: number,
+  selectedIndex: number,
+  maxVisible: number,
+): { readonly startIdx: number; readonly endIdx: number; readonly clampedIdx: number } {
+  if (total <= 0) {
+    return { startIdx: 0, endIdx: 0, clampedIdx: 0 };
+  }
+  const safeMax = Math.max(1, maxVisible);
+  const clampedIdx = Math.max(0, Math.min(selectedIndex, total - 1));
+  const startIdx = Math.max(
+    0,
+    Math.min(clampedIdx - Math.floor(safeMax / 2), Math.max(0, total - safeMax)),
+  );
+  const endIdx = Math.min(total, startIdx + safeMax);
+  return { startIdx, endIdx, clampedIdx };
+}
+
+function getOverlayDimensions(terminalWidth: number, terminalHeight: number): {
+  readonly cols: number;
+  readonly maxHeight: number;
+} {
+  const cols = Math.min(
+    Math.max(
+      TUI_LAYOUT.minOverlayColumns,
+      Math.floor((terminalWidth * TUI_LAYOUT.overlayWidthPercent) / 100),
+    ),
+    Math.max(20, terminalWidth - 4),
+  );
+  const maxHeight = Math.max(
+    10,
+    Math.floor((terminalHeight * TUI_LAYOUT.overlayMaxHeightPercent) / 100),
+  );
+  return { cols, maxHeight };
 }
 
 export function buildOverlayRenderable(params: {
@@ -167,6 +259,9 @@ export function buildOverlayRenderable(params: {
     );
   }
 
+  const dims = getOverlayDimensions(params.terminalWidth, params.terminalHeight);
+  const statusReserve = overlay.statusLine ? 2 : 0;
+
   switch (overlay.kind) {
     case "models": {
       renderModelPanelBody({
@@ -191,7 +286,12 @@ export function buildOverlayRenderable(params: {
         );
         break;
       }
-      for (let i = 0; i < params.state.plugins.length; i++) {
+      const win = computeOverlayWindow(
+        params.state.plugins.length,
+        overlay.selectedIndex,
+        Math.max(1, dims.maxHeight - 6 - statusReserve),
+      );
+      for (let i = win.startIdx; i < win.endIdx; i++) {
         const p = params.state.plugins[i];
         if (!p) continue;
         const left = `${p.name}  (${p.toolNames.length} 工具 · ${p.commandNames.length} 指令)`;
@@ -202,7 +302,7 @@ export function buildOverlayRenderable(params: {
           body,
           `ov-plugin-${i}`,
           theme,
-          i === overlay.selectedIndex,
+          i === win.clampedIdx,
           left,
           right,
           rightColor,
@@ -253,6 +353,59 @@ export function buildOverlayRenderable(params: {
           row.enabled ? theme.success : theme.inkMuted,
         );
       }
+
+      if (overlay.mindDocuments.length > 0) {
+        body.add(
+          new TextRenderable(ctx, {
+            id: "ov-mind-docs-title",
+            marginTop: 1,
+            content: styledLine([fg(theme.inkSecondary)("记忆与人格文档")]),
+            wrapMode: "none",
+          }),
+        );
+
+        const rowInnerCols = Math.max(24, dims.cols - 6);
+        const summaryWrappedLines = Math.max(
+          1,
+          Math.ceil(estimateDisplayWidth(summary) / rowInnerCols),
+        );
+        const maxVisibleDocs = Math.max(
+          1,
+          dims.maxHeight - 12 - summaryWrappedLines - statusReserve,
+        );
+        const docWin = computeOverlayWindow(
+          overlay.mindDocuments.length,
+          Math.max(0, overlay.selectedIndex - 4),
+          maxVisibleDocs,
+        );
+
+        for (let di = docWin.startIdx; di < docWin.endIdx; di++) {
+          const doc = overlay.mindDocuments[di];
+          if (!doc) continue;
+          const rowIdx = 4 + di;
+          const safeId = sanitizeSingleLine(doc.id, 48);
+          const metaParts = doc.exists
+            ? `${doc.lines} 行 · ${doc.bytes}B`
+            : "未创建";
+          const safeSummary = sanitizeSingleLine(doc.summary, 42);
+          const rightText =
+            doc.exists && safeSummary.length > 0 ? `${metaParts} · ${safeSummary}` : metaParts;
+          const maxRightCols = Math.max(10, Math.floor(rowInnerCols * 0.58));
+          const clippedRight = truncateToColumns(rightText, maxRightCols);
+          const maxLeftCols = Math.max(10, rowInnerCols - estimateDisplayWidth(clippedRight) - 2);
+          const clippedLeft = truncateToColumns(safeId, maxLeftCols);
+          addSelectableRow(
+            ctx,
+            body,
+            `ov-mind-doc-${di}`,
+            theme,
+            rowIdx === overlay.selectedIndex,
+            clippedLeft,
+            clippedRight,
+            doc.exists ? theme.inkMuted : theme.inkSecondary,
+          );
+        }
+      }
       break;
     }
 
@@ -266,7 +419,20 @@ export function buildOverlayRenderable(params: {
         );
         break;
       }
-      for (let i = 0; i < overlay.mcpServers.length; i++) {
+      const mcpAuthReserve = overlay.mcpAuthPrompt ? 4 : 0;
+      const selectedServer = overlay.mcpServers[
+        Math.max(0, Math.min(overlay.selectedIndex, Math.max(0, overlay.mcpServers.length - 1)))
+      ];
+      const mcpRowCols = Math.max(24, dims.cols - 6);
+      const selectedErrLines = selectedServer?.lastError
+        ? Math.max(1, Math.ceil((estimateDisplayWidth(selectedServer.lastError) + 4) / mcpRowCols))
+        : 0;
+      const mcpWin = computeOverlayWindow(
+        overlay.mcpServers.length,
+        overlay.selectedIndex,
+        Math.max(1, dims.maxHeight - 7 - statusReserve - mcpAuthReserve - selectedErrLines),
+      );
+      for (let i = mcpWin.startIdx; i < mcpWin.endIdx; i++) {
         const s = overlay.mcpServers[i];
         if (!s) continue;
         const left = `${s.id} · ${s.transport} · ${s.toolCount} 工具`;
@@ -295,12 +461,12 @@ export function buildOverlayRenderable(params: {
           body,
           `ov-mcp-${i}`,
           theme,
-          i === overlay.selectedIndex,
+          i === mcpWin.clampedIdx,
           left,
           statusLabel,
           statusColor,
         );
-        if (i === overlay.selectedIndex && s.lastError) {
+        if (i === mcpWin.clampedIdx && s.lastError) {
           body.add(
             new TextRenderable(ctx, {
               id: `ov-mcp-err-${i}`,
@@ -362,9 +528,8 @@ export function buildOverlayRenderable(params: {
         );
         break;
       }
-      const machineNames = ov.machines
-        .map((m) => `${sanitizeSingleLine(m.name, 32)}${m.connected ? "" : "(离线)"}`)
-        .join(", ");
+      const richOv = ov as typeof ov & HerdrRichOverviewCompat;
+      const machineNames = formatHerdrMachinesSummary(richOv);
       body.add(
         new TextRenderable(ctx, {
           id: "ov-herdr-conn",
@@ -373,7 +538,7 @@ export function buildOverlayRenderable(params: {
               ov.connected ? `${TUI_GLYPHS.notice} 调度核心已连接` : `${TUI_GLYPHS.notice} 调度核心未连接`,
             ),
             plainChunk("  "),
-            fg(theme.inkSecondary)(machineNames || "无机器"),
+            fg(theme.inkSecondary)(machineNames),
           ]),
           wrapMode: "word",
         }),
@@ -390,49 +555,68 @@ export function buildOverlayRenderable(params: {
         break;
       }
 
-      const overlayCols = Math.min(
-        Math.max(
-          TUI_LAYOUT.minOverlayColumns,
-          Math.floor((params.terminalWidth * TUI_LAYOUT.overlayWidthPercent) / 100),
-        ),
-        Math.max(20, params.terminalWidth - 4),
-      );
-      const overlayMaxHeight = Math.max(
-        10,
-        Math.floor((params.terminalHeight * TUI_LAYOUT.overlayMaxHeightPercent) / 100),
-      );
-      const maxVisible = Math.max(3, overlayMaxHeight - 9);
-      const total = ov.terminals.length;
-      const clampedIdx = Math.max(0, Math.min(overlay.selectedIndex, total - 1));
-      const startIdx = Math.max(
-        0,
-        Math.min(clampedIdx - Math.floor(maxVisible / 2), Math.max(0, total - maxVisible)),
-      );
-      const endIdx = Math.min(total, startIdx + maxVisible);
-      const hiddenAbove = startIdx;
-      const hiddenBelow = total - endIdx;
-
-      if (hiddenAbove > 0) {
-        body.add(
-          new TextRenderable(ctx, {
-            id: "ov-herdr-more-above",
-            content: styledLine([fg(theme.inkMuted)(`  ↑ 上方还有 ${hiddenAbove} 个助手`)]),
-            wrapMode: "none",
-          }),
-        );
+      const spaceNameById = new Map<string, string>();
+      if (richOv.spaces) {
+        for (const sp of richOv.spaces) {
+          const safeSpaceName = sanitizeSingleLine(sp.name, 32);
+          if (sp.id && safeSpaceName.length > 0) {
+            spaceNameById.set(sp.id, safeSpaceName);
+          }
+        }
       }
 
-      const rowInnerCols = Math.max(24, overlayCols - 6);
-      const activeAddr = params.state.herdrSession?.address ?? null;
+      const rowInnerCols = Math.max(24, dims.cols - 6);
+      const connLineCols = estimateDisplayWidth(`● 调度核心已连接  ${machineNames}`);
+      const connWrappedLines = Math.max(1, Math.ceil(connLineCols / rowInnerCols));
+      const hasSpaceSessions = ov.terminals.some((t) => isHerdrTerminalInActiveSpace(t));
+      const hasBackgroundTerms = ov.terminals.some((t) => !isHerdrTerminalInActiveSpace(t));
+      const bgHeaderReserve = hasBackgroundTerms ? (hasSpaceSessions ? 2 : 1) : 0;
+      const maxVisible = Math.max(
+        1,
+        dims.maxHeight - 6 - statusReserve - connWrappedLines - bgHeaderReserve,
+      );
+      const herdrWin = computeOverlayWindow(ov.terminals.length, overlay.selectedIndex, maxVisible);
 
-      for (let i = startIdx; i < endIdx; i++) {
+      const activeAddr = params.state.herdrSession?.address ?? null;
+      let renderedBackgroundHeader = false;
+
+      for (let i = herdrWin.startIdx; i < herdrWin.endIdx; i++) {
         const term = ov.terminals[i];
         if (!term) continue;
+        const richTerm = term as typeof term & HerdrRichTerminalCompat;
+        const inSpace = isHerdrTerminalInActiveSpace(term);
+        if (!inSpace && !renderedBackgroundHeader) {
+          renderedBackgroundHeader = true;
+          body.add(
+            new TextRenderable(ctx, {
+              id: "ov-herdr-bg-header",
+              marginTop: hasSpaceSessions && i > herdrWin.startIdx ? 1 : 0,
+              content: styledLine([fg(theme.inkMuted)("后台终端")]),
+              wrapMode: "none",
+            }),
+          );
+        }
         const badge = term.managedByCurrentSession ? "*" : "";
         const safeAddr = sanitizeSingleLine(term.address, 32);
-        const shortName = formatHerdrCompactName(term.name) || safeAddr;
+        const safeTab =
+          typeof richTerm.tabName === "string" ? sanitizeSingleLine(richTerm.tabName, 32) : "";
+        const shortName = safeTab || formatHerdrCompactName(term.name) || safeAddr;
+        const rawSpaceName =
+          typeof richTerm.spaceName === "string" && richTerm.spaceName.trim().length > 0
+            ? sanitizeSingleLine(richTerm.spaceName, 24)
+            : richTerm.spaceId
+              ? (spaceNameById.get(richTerm.spaceId) ?? sanitizeSingleLine(richTerm.spaceId, 24))
+              : "";
+        const spaceTag = inSpace && rawSpaceName.length > 0 ? `[${rawSpaceName}] ` : "";
         const safeMachine = sanitizeSingleLine(term.machine, 24);
-        const machineTag = safeMachine !== "local" ? `@${safeMachine}` : "";
+        const localHint =
+          typeof richOv.localMachineName === "string"
+            ? sanitizeSingleLine(richOv.localMachineName, 24)
+            : "";
+        const isLocalMachine =
+          safeMachine.toLowerCase() === "local" ||
+          (localHint.length > 0 && safeMachine === localHint);
+        const machineTag = safeMachine.length > 0 && !isLocalMachine ? `@${safeMachine}` : "";
         const safeAgent = term.agent ? sanitizeSingleLine(term.agent, 24) : "";
         const agentTag = safeAgent ? ` · ${safeAgent}` : "";
         const turnTag = term.turn > 0 ? ` · T${term.turn}` : "";
@@ -442,8 +626,8 @@ export function buildOverlayRenderable(params: {
           term.status === "blocked"
             ? `${TUI_GLYPHS.approvalBar} ${meta.label}`
             : meta.label;
-        const rawLabel = `${badge}${shortName}${machineTag}${agentTag}${turnTag}${activeTag}`;
-        const maxLabelCols = Math.max(10, rowInnerCols - estimateDisplayWidth(statusText) - 4);
+        const rawLabel = `${spaceTag}${badge}${shortName}${machineTag}${agentTag}${turnTag}${activeTag}`;
+        const maxLabelCols = Math.max(10, rowInnerCols - estimateDisplayWidth(statusText) - 2);
         const label = truncateToColumns(rawLabel, maxLabelCols);
         const stColor =
           term.status === "blocked"
@@ -460,41 +644,12 @@ export function buildOverlayRenderable(params: {
           body,
           `ov-herdr-term-${i}`,
           theme,
-          i === clampedIdx,
+          i === herdrWin.clampedIdx,
           label,
           statusText,
           stColor,
           term.status === "blocked" ? theme.warningSoft : undefined,
-        );
-      }
-
-      if (hiddenBelow > 0) {
-        body.add(
-          new TextRenderable(ctx, {
-            id: "ov-herdr-more-below",
-            content: styledLine([fg(theme.inkMuted)(`  ↓ 下方还有 ${hiddenBelow} 个助手`)]),
-            wrapMode: "none",
-          }),
-        );
-      }
-
-      const selectedTerm = ov.terminals[clampedIdx];
-      if (selectedTerm) {
-        const safeSelectedAddr = sanitizeSingleLine(selectedTerm.address, 32);
-        const capabilityNote = selectedTerm.chatTranscriptSupported
-          ? "按 Enter 进入全屏沉浸式会话流（支持分页、原位确认与排队发送）"
-          : "远端或未适配本机对话流，按 Enter 进入主屏视图或按 G 切回原窗口";
-        body.add(
-          new TextRenderable(ctx, {
-            id: "ov-herdr-meta",
-            marginTop: 1,
-            content: styledLine([
-              fg(selectedTerm.status === "blocked" ? theme.warning : theme.inkSecondary)(
-                `${safeSelectedAddr} · ${capabilityNote}`,
-              ),
-            ]),
-            wrapMode: "word",
-          }),
+          inSpace ? theme.ink : theme.inkSecondary,
         );
       }
       break;
@@ -566,7 +721,13 @@ export function buildOverlayRenderable(params: {
           }),
         );
       } else {
-        for (let i = 0; i < overlay.schedulerRules.length; i++) {
+        const confirmReserve = overlay.inputMode === "scheduler_delete_confirm" ? 2 : 0;
+        const schWin = computeOverlayWindow(
+          overlay.schedulerRules.length,
+          overlay.selectedIndex,
+          Math.max(1, dims.maxHeight - 8 - statusReserve - confirmReserve),
+        );
+        for (let i = schWin.startIdx; i < schWin.endIdx; i++) {
           const r = overlay.schedulerRules[i];
           if (!r) continue;
           const nextStr = formatCountdown(r.nextRunAt, nowMs);
@@ -592,7 +753,7 @@ export function buildOverlayRenderable(params: {
             body,
             `ov-sch-row-${i}`,
             theme,
-            i === overlay.selectedIndex,
+            i === schWin.clampedIdx,
             left,
             right,
             rightColor,
