@@ -1,7 +1,7 @@
 # AGENTS.md
 
-Amadeus 是集长期记忆、连接器（MCP / 浏览器外设等）与外部 harness 共生的插件化的单 session Windows 原生 Personal Agent，使用 TypeScript + Bun 编写。
- 
+Amadeus 是集长期记忆、连接器（MCP 等）与外部 harness 共生的插件化的单 session Windows 原生 Personal Agent，使用 TypeScript + Bun 编写。
+
 ## 工作纪律
 - 讨论与文档使用简体中文；代码、类型标识符与 Git 提交信息使用英文。
 - 向用户解释架构与原理时，非必要不加入代码名词。
@@ -32,5 +32,5 @@ Amadeus 是集长期记忆、连接器（MCP / 浏览器外设等）与外部 ha
 - `src/runtime/` — 工具注册表、Tighten-Only 权限门、路径策略、生命周期 Hook、插件宿主与默认内置工具
 - `src/context/` — 静态前缀冻结、超长输出落盘截断与两段递进上下文减压
 - `src/host/` — 单会话运行基座（`SessionHost`）、统一事件流、审批桥接与扩展插件 API
-- `src/plugins/` — 基于 `SessionHost` 的扩展插件目录，与 `docs/plugins/` 一一对应（含 `mcp/` 通用 MCP 客户端与 `browser/` 本地浏览器外设等）
+- `src/plugins/` — 基于 `SessionHost` 的扩展插件目录，与 `docs/plugins/` 一一对应（含 `mind/` 长期记忆、`mcp/` 通用 MCP 客户端、`herdr/` 外部编程助手管控、`scheduler/` 定时调度与 `ds-web-tools/` 独立联网工具等）
 - `tests/` — 自动化测试
