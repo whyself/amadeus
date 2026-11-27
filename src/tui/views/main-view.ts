@@ -131,6 +131,12 @@ function formatHoveredLinkFooterPreview(link: TuiHoveredLink): {
       tone: "warning",
     };
   }
+  if (validated.kind === "local_file" && validated.localFilePath) {
+    return {
+      text: `Ctrl+点击打开 ${sanitizeSingleLine(validated.localFilePath, 120)}`,
+      tone: "accent",
+    };
+  }
   const mismatch = hasLinkHostMismatch(link.displayText, validated.normalizedUrl);
   if (mismatch.mismatch) {
     return {

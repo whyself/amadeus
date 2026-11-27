@@ -80,15 +80,194 @@ export function isLoopbackHostname(hostname: string): boolean {
   return false;
 }
 
+const SAFE_LOCAL_FILE_EXTENSIONS = new Set<string>([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".bmp",
+  ".svg",
+  ".ico",
+  ".avif",
+  ".tif",
+  ".tiff",
+  ".pdf",
+  ".md",
+  ".markdown",
+  ".txt",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".csv",
+  ".log",
+  ".xml",
+  ".html",
+  ".htm",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".mp4",
+  ".webm",
+  ".mp3",
+  ".wav",
+]);
+
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildFileUriFromWindowsPath(winPath: string): string {
+  const drive = winPath.slice(0, 2).toUpperCase();
+  const rest = winPath
+    .slice(2)
+    .split("\\")
+    .filter((seg) => seg.length > 0)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  return `file:///${drive}/${rest}`;
+}
+
+function buildFileUriFromPosixPath(posixPath: string): string {
+  const rest = posixPath
+    .split("/")
+    .filter((seg) => seg.length > 0)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  return `file:///${rest}`;
+}
+
+function validateLocalFilePath(rawPath: string): {
+  readonly ok: boolean;
+  readonly kind?: "local_file";
+  readonly normalizedUrl?: string;
+  readonly localFilePath?: string;
+  readonly reason?: string;
+} {
+  if (rawPath.length === 0) {
+    return { ok: false, reason: "空本机文件路径" };
+  }
+  if (hasControlChars(rawPath) || hasLoneSurrogate(rawPath)) {
+    return { ok: false, reason: "本机文件路径包含非法字符" };
+  }
+  if (/^[/\\]{2}/.test(rawPath)) {
+    return { ok: false, reason: "拒绝打开网络共享路径" };
+  }
+
+  if (/^[a-zA-Z]:[/\\]/.test(rawPath)) {
+    if (rawPath.slice(2).includes(":")) {
+      return { ok: false, reason: "拒绝含冒号或备用数据流的本机路径" };
+    }
+    const normalized = path.win32.normalize(rawPath);
+    if (!/^[a-zA-Z]:\\/.test(normalized) || /^[/\\]{2}/.test(normalized)) {
+      return { ok: false, reason: "非法 Windows 绝对路径" };
+    }
+    const base = path.win32.basename(normalized);
+    if (base.length === 0 || base.endsWith(".") || base.endsWith(" ")) {
+      return { ok: false, reason: "非法本机文件名" };
+    }
+    const ext = path.win32.extname(base).toLowerCase();
+    if (!SAFE_LOCAL_FILE_EXTENSIONS.has(ext)) {
+      return {
+        ok: false,
+        reason: `仅允许打开常见图片与文档类本机文件（拒绝 ${ext || "无后缀文件"}）`,
+      };
+    }
+    return {
+      ok: true,
+      kind: "local_file",
+      normalizedUrl: buildFileUriFromWindowsPath(normalized),
+      localFilePath: normalized,
+    };
+  }
+
+  if (rawPath.startsWith("/")) {
+    if (rawPath.includes("\\")) {
+      return { ok: false, reason: "非法本机绝对路径" };
+    }
+    const normalized = path.posix.normalize(rawPath);
+    if (!normalized.startsWith("/") || normalized.startsWith("//")) {
+      return { ok: false, reason: "非法本机绝对路径" };
+    }
+    const base = path.posix.basename(normalized);
+    if (base.length === 0 || base.endsWith(".") || base.endsWith(" ")) {
+      return { ok: false, reason: "非法本机文件名" };
+    }
+    const ext = path.posix.extname(base).toLowerCase();
+    if (!SAFE_LOCAL_FILE_EXTENSIONS.has(ext)) {
+      return {
+        ok: false,
+        reason: `仅允许打开常见图片与文档类本机文件（拒绝 ${ext || "无后缀文件"}）`,
+      };
+    }
+    return {
+      ok: true,
+      kind: "local_file",
+      normalizedUrl: buildFileUriFromPosixPath(normalized),
+      localFilePath: normalized,
+    };
+  }
+
+  return { ok: false, reason: "仅允许打开绝对路径的本机安全文件" };
+}
+
 export function validateOpenableUrl(rawUrl: string): {
   readonly ok: boolean;
+  readonly kind?: "web" | "local_file";
   readonly normalizedUrl?: string;
+  readonly localFilePath?: string;
   readonly host?: string;
   readonly reason?: string;
 } {
+  if (rawUrl.length === 0) {
+    return { ok: false, reason: "空链接" };
+  }
+  if (hasControlChars(rawUrl) || hasLoneSurrogate(rawUrl)) {
+    return { ok: false, reason: "链接包含非法控制字符" };
+  }
+  if (/^[/\\]{2}/.test(rawUrl)) {
+    return { ok: false, reason: "拒绝打开网络共享路径" };
+  }
+  if (/^[a-zA-Z]:[/\\]/.test(rawUrl) || rawUrl.startsWith("/")) {
+    return validateLocalFilePath(rawUrl);
+  }
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0) {
     return { ok: false, reason: "空链接" };
+  }
+  if (/^[/\\]{2}/.test(trimmed)) {
+    return { ok: false, reason: "拒绝打开网络共享路径" };
+  }
+  if (/^[a-zA-Z]:[/\\]/.test(trimmed) || trimmed.startsWith("/")) {
+    return validateLocalFilePath(rawUrl.trimStart());
   }
   let parsed: URL;
   try {
@@ -99,13 +278,48 @@ export function validateOpenableUrl(rawUrl: string): {
   if (parsed.username.length > 0 || parsed.password.length > 0) {
     return { ok: false, reason: "拒绝含内嵌凭据的链接" };
   }
+  if (parsed.protocol === "file:") {
+    const fileHost = parsed.hostname.toLowerCase();
+    if (fileHost.length > 0 && fileHost !== "localhost") {
+      return { ok: false, reason: "拒绝打开远程主机 file 链接" };
+    }
+    if (parsed.search.length > 0 || trimmed.includes("?")) {
+      return { ok: false, reason: "拒绝带查询参数的本机文件链接" };
+    }
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(parsed.pathname);
+    } catch {
+      return { ok: false, reason: "本机文件链接编码非法" };
+    }
+    if (/^[/\\]{2}/.test(decodedPath)) {
+      return { ok: false, reason: "拒绝打开网络共享路径" };
+    }
+    if (/^\/[a-zA-Z]:[/\\]/.test(decodedPath)) {
+      return validateLocalFilePath(decodedPath.slice(1));
+    }
+    return validateLocalFilePath(decodedPath);
+  }
   if (parsed.protocol === "https:") {
-    return { ok: true, normalizedUrl: parsed.toString(), host: parsed.hostname.toLowerCase() };
+    return {
+      ok: true,
+      kind: "web",
+      normalizedUrl: parsed.toString(),
+      host: parsed.hostname.toLowerCase(),
+    };
   }
   if (parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname)) {
-    return { ok: true, normalizedUrl: parsed.toString(), host: parsed.hostname.toLowerCase() };
+    return {
+      ok: true,
+      kind: "web",
+      normalizedUrl: parsed.toString(),
+      host: parsed.hostname.toLowerCase(),
+    };
   }
-  return { ok: false, reason: `仅允许 HTTPS 或本机回环 HTTP（拒绝 ${parsed.protocol}）` };
+  return {
+    ok: false,
+    reason: `仅允许 HTTPS、本机回环 HTTP 或安全本机文件（拒绝 ${parsed.protocol}）`,
+  };
 }
 
 const DISPLAY_HOST_COMMON_TLDS = new Set<string>([

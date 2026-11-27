@@ -11,8 +11,9 @@ const MAX_PNG_BYTES = 10 * 1024 * 1024;
 
 export interface ClipboardWorkerRequest {
   readonly id: number;
-  readonly action?: "read" | "write";
+  readonly action?: "read" | "write" | "open_file";
   readonly text?: string;
+  readonly filePath?: string;
 }
 
 export interface ClipboardWorkerResponse {
@@ -20,6 +21,7 @@ export interface ClipboardWorkerResponse {
   readonly imageBase64?: string;
   readonly filePaths?: readonly string[];
   readonly written?: boolean;
+  readonly opened?: boolean;
   readonly error?: string;
 }
 
@@ -323,6 +325,86 @@ function writeClipboardTextSync(text: string): Omit<ClipboardWorkerResponse, "id
   }
 }
 
+const COINIT_APARTMENTTHREADED = 0x00000002;
+const COINIT_DISABLE_OLE1DDE = 0x00000004;
+const RPC_E_CHANGED_MODE = -2147417850;
+const SW_SHOWNORMAL = 1;
+
+function openLocalFileSync(filePath: string): Omit<ClipboardWorkerResponse, "id"> {
+  if (process.platform !== "win32" || filePath.length === 0) {
+    return { opened: false };
+  }
+  let closeOle32: (() => void) | null = null;
+  let closeShell32: (() => void) | null = null;
+  let coUninitializeFn: (() => void) | null = null;
+  let comInitialized = false;
+  try {
+    const ole32 = dlopen("ole32.dll", {
+      CoInitializeEx: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+      CoUninitialize: { args: [], returns: FFIType.void },
+    });
+    closeOle32 = () => ole32.close();
+    coUninitializeFn = () => ole32.symbols.CoUninitialize();
+    const hr = Number(
+      ole32.symbols.CoInitializeEx(null, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE),
+    );
+    if (hr === 0 || hr === 1) {
+      comInitialized = true;
+    } else if (hr !== RPC_E_CHANGED_MODE) {
+      return { opened: false, error: `CoInitializeEx failed: ${hr}` };
+    }
+    const shell32 = dlopen("shell32.dll", {
+      ShellExecuteW: {
+        args: [
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.i32,
+        ],
+        returns: FFIType.i64,
+      },
+    });
+    closeShell32 = () => shell32.close();
+    const verbBuf = encodeUtf16LeNullTerminated("open");
+    const pathBuf = encodeUtf16LeNullTerminated(filePath);
+    const result = shell32.symbols.ShellExecuteW(
+      null,
+      ptr(verbBuf),
+      ptr(pathBuf),
+      null,
+      null,
+      SW_SHOWNORMAL,
+    );
+    const code = typeof result === "bigint" ? result : BigInt(Number(result));
+    return { opened: code > 32n };
+  } catch (error) {
+    return {
+      opened: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    if (comInitialized) {
+      try {
+        coUninitializeFn?.();
+      } catch {
+        void 0;
+      }
+    }
+    try {
+      closeShell32?.();
+    } catch {
+      void 0;
+    }
+    try {
+      closeOle32?.();
+    } catch {
+      void 0;
+    }
+  }
+}
+
 declare const self: Worker;
 
 if (typeof self !== "undefined" && typeof self.postMessage === "function") {
@@ -332,7 +414,9 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
     const result =
       action === "write"
         ? writeClipboardTextSync(event.data?.text ?? "")
-        : readClipboardSync();
+        : action === "open_file"
+          ? openLocalFileSync(event.data?.filePath ?? "")
+          : readClipboardSync();
     const response: ClipboardWorkerResponse = { id, ...result };
     self.postMessage(response);
   };

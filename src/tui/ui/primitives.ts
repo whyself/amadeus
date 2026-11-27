@@ -190,7 +190,11 @@ export function linkifyMarkdownInlineSpans(
       const rawUrl = span.link.url;
       const validated = validateOpenableUrl(rawUrl);
       const mismatch = hasLinkHostMismatch(span.text, rawUrl);
-      const allowNativeOscLink = validated.ok && !mismatch.mismatch && Boolean(validated.normalizedUrl);
+      const allowNativeOscLink =
+        validated.ok &&
+        validated.kind === "web" &&
+        !mismatch.mismatch &&
+        Boolean(validated.normalizedUrl);
       const { link: _removedLink, ...rest } = span;
       out.push({
         ...rest,
@@ -840,7 +844,7 @@ export function updateToolGroupBlock(
           sourceChunks.push(plainChunk("  "));
           prefixCols += 2;
         }
-        if (validated.ok && validated.normalizedUrl) {
+        if (validated.ok && validated.kind === "web" && validated.normalizedUrl) {
           sourceChunks.push(createLinkChunk(params.theme, cleanUrl, validated.normalizedUrl));
           const clickUrl = validated.normalizedUrl;
           const urlStartCol = prefixCols;

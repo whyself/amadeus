@@ -2520,7 +2520,12 @@ export class TuiController {
 
     const ok = await this.platform.openUrl(validated.normalizedUrl);
     if (!ok) {
-      this.setTransientNote("无法调用系统浏览器打开链接", 2500);
+      this.setTransientNote(
+        validated.kind === "local_file"
+          ? "无法打开本机文件（文件不存在或无法调用默认程序）"
+          : "无法调用系统浏览器打开链接",
+        2500,
+      );
     }
   }
 

@@ -1,4 +1,4 @@
-import { lstat, readdir, stat } from "node:fs/promises";
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { CliRenderer } from "@opentui/core";
@@ -7,9 +7,82 @@ import { sanitizeUntrustedText, validateOpenableUrl } from "../state/sanitize.ts
 import type { ClipboardWorkerResponse } from "./clipboard-worker.ts";
 import { listWindowsRecentTargets } from "./lnk.ts";
 
+function openLocalFileViaWorker(
+  filePath: string,
+  timeoutMs = 4000,
+): Promise<"opened" | "failed" | "timeout"> {
+  if (process.platform !== "win32" || filePath.length === 0) {
+    return Promise.resolve("failed");
+  }
+  return new Promise<"opened" | "failed" | "timeout">((resolve) => {
+    const workerUrl = new URL("./clipboard-worker.ts", import.meta.url);
+    let worker: Worker | null = null;
+    let settled = false;
+
+    const finish = (outcome: "opened" | "failed" | "timeout"): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker?.terminate();
+      worker = null;
+      resolve(outcome);
+    };
+
+    const timer = setTimeout(() => {
+      finish("timeout");
+    }, timeoutMs);
+
+    try {
+      worker = new Worker(workerUrl.href);
+      worker.onmessage = (event: MessageEvent<ClipboardWorkerResponse>) => {
+        finish(event.data?.opened === true ? "opened" : "failed");
+      };
+      worker.onerror = () => {
+        finish("failed");
+      };
+      worker.postMessage({ id: 1, action: "open_file", filePath });
+    } catch {
+      finish("failed");
+    }
+  });
+}
+
 export async function openSafeExternalUrl(rawUrl: string): Promise<boolean> {
   const checked = validateOpenableUrl(rawUrl);
   if (!checked.ok || !checked.normalizedUrl) return false;
+
+  if (checked.kind === "local_file" && checked.localFilePath) {
+    let resolvedPath: string;
+    try {
+      resolvedPath = await realpath(checked.localFilePath);
+      const rechecked = validateOpenableUrl(resolvedPath);
+      if (!rechecked.ok || rechecked.kind !== "local_file" || !rechecked.localFilePath) {
+        return false;
+      }
+      const info = await stat(rechecked.localFilePath);
+      if (!info.isFile()) return false;
+      resolvedPath = rechecked.localFilePath;
+    } catch {
+      return false;
+    }
+
+    try {
+      if (process.platform === "win32") {
+        const outcome = await openLocalFileViaWorker(resolvedPath);
+        return outcome === "opened";
+      }
+      const opener = process.platform === "darwin" ? "open" : "xdg-open";
+      const proc = Bun.spawn([opener, resolvedPath], {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      proc.unref();
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   try {
     if (process.platform === "win32") {

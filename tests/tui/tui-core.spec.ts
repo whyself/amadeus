@@ -41,6 +41,7 @@ import {
   buildTerminalAttentionSequence,
   buildTerminalThemeOscSequence,
   classifyHexBackgroundScheme,
+  openSafeExternalUrl,
   resetTerminalThemeOscColors,
   TERMINAL_THEME_OSC_RESET,
   writeTerminalAttentionAlert,
@@ -201,6 +202,83 @@ describe("TUI 文本清洗、URL 安全判定与粘贴折叠", () => {
       false,
     );
     expect(hasLinkHostMismatch("查看文档", "https://example.com/docs").mismatch).toBe(false);
+  });
+
+  test("本机安全图片与文档放行，严格拒绝可执行脚本、UNC 共享、远程 file:// 与不存在文件", async () => {
+    const winPng = validateOpenableUrl("C:\\Users\\11588\\Desktop\\blog_local_moment.png");
+    expect(winPng.ok).toBe(true);
+    expect(winPng.kind).toBe("local_file");
+    expect(winPng.localFilePath).toBe("C:\\Users\\11588\\Desktop\\blog_local_moment.png");
+    expect(winPng.normalizedUrl).toBe("file:///C:/Users/11588/Desktop/blog_local_moment.png");
+    expect(hasLinkHostMismatch("https://example.com", winPng.normalizedUrl!).mismatch).toBe(false);
+
+    const winCnSpace = validateOpenableUrl("D:/资料 目录/产品 说明.pdf");
+    expect(winCnSpace.ok).toBe(true);
+    expect(winCnSpace.kind).toBe("local_file");
+    expect(winCnSpace.localFilePath).toBe("D:\\资料 目录\\产品 说明.pdf");
+
+    const fileUri = validateOpenableUrl("file:///C:/Users/11588/Desktop/%E6%88%AA%E5%9B%BE%201.png");
+    expect(fileUri.ok).toBe(true);
+    expect(fileUri.kind).toBe("local_file");
+    expect(fileUri.localFilePath).toBe("C:\\Users\\11588\\Desktop\\截图 1.png");
+
+    const posixMd = validateOpenableUrl("/tmp/notes/readme.md");
+    expect(posixMd.ok).toBe(true);
+    expect(posixMd.kind).toBe("local_file");
+    expect(posixMd.localFilePath).toBe("/tmp/notes/readme.md");
+
+    for (const bad of [
+      "C:\\Users\\11588\\Desktop\\evil.exe",
+      "C:\\Users\\11588\\Desktop\\run.ps1",
+      "C:\\Users\\11588\\Desktop\\run.bat",
+      "C:\\Users\\11588\\Desktop\\run.cmd",
+      "C:\\Users\\11588\\Desktop\\run.lnk",
+      "C:\\Users\\11588\\Desktop\\script.js",
+      "C:\\Users\\11588\\Desktop\\pic.png:evil.exe",
+      "C:\\Users\\11588\\Desktop\\pic.png.",
+      "C:\\Users\\11588\\Desktop\\pic.png ",
+      "C:\\Users\\11588\\Desktop\\pic.png\n",
+      "C:\\Users\\11588\\Desktop\\pic_\uD800.png",
+      "\\\\evil-server\\share\\shot.png",
+      "//evil-server/share/shot.png",
+      "\\/evil-server\\share\\shot.png",
+      "/\\evil-server\\share\\shot.png",
+      "file://evil-server/share/shot.png",
+      "file:////evil-server/share/shot.png",
+      "file:///C:/Users/11588/Desktop/pic.png?",
+      "file:///C:/Users/11588/Desktop/pic.png?foo=bar",
+      "relative/path/shot.png",
+    ]) {
+      expect(validateOpenableUrl(bad).ok).toBe(false);
+    }
+
+    const paperTheme = getTuiTheme("paper");
+    const localSpans = linkifyMarkdownInlineSpans(
+      [
+        {
+          text: "截图",
+          code: false,
+          link: { url: "C:\\Users\\11588\\Desktop\\blog_local_moment.png" },
+        },
+      ],
+      paperTheme,
+    );
+    expect(localSpans).toHaveLength(1);
+    expect(localSpans[0]?.link).toBeUndefined();
+    expect(localSpans[0]?.target).toBe(
+      JSON.stringify({ text: "截图", url: "C:\\Users\\11588\\Desktop\\blog_local_moment.png" }),
+    );
+    expect(((localSpans[0]?.attributes ?? 0) & TextAttributes.UNDERLINE) !== 0).toBe(true);
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-open-local-"));
+    try {
+      const missingPng = path.join(tmpDir, "missing.png");
+      expect(await openSafeExternalUrl(missingPng)).toBe(false);
+      expect(await openSafeExternalUrl(path.join(tmpDir, "bad.exe"))).toBe(false);
+      expect(await openSafeExternalUrl("\\\\evil-server\\share\\shot.png")).toBe(false);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 
   test("长粘贴折叠与 @ / 触发词提取", () => {

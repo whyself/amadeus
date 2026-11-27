@@ -1554,4 +1554,89 @@ describe("SessionHost 触发基座与 Scheduler 全链路集成", () => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("scheduler_create_trigger 与 scheduler_update 的 filters schema 完整声明 items 与合法 op 枚举", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-sched-schema-"));
+    try {
+      const bundle = createSchedulerPluginWithHandle({
+        dataDir: path.join(tmpDir, "scheduler"),
+      });
+      const registeredTools: ToolDefinition[] = [];
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of textChunks("unused")) yield c;
+          })(),
+      ]);
+      const spyPlugin: HostPlugin = {
+        name: bundle.plugin.name,
+        setup: async (api) => {
+          const origRegisterTool = api.registerTool.bind(api);
+          return await bundle.plugin.setup({
+            ...api,
+            registerTool: (tool) => {
+              registeredTools.push(tool);
+              origRegisterTool(tool);
+            },
+          });
+        },
+      };
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [spyPlugin],
+        }),
+      );
+      await host.start();
+      try {
+        for (const toolName of [SCHEDULER_CREATE_TRIGGER_TOOL_NAME, SCHEDULER_UPDATE_TOOL_NAME]) {
+          const tool = registeredTools.find((t) => t.name === toolName);
+          expect(tool).toBeDefined();
+          const props = tool?.inputSchema?.["properties"] as Record<string, unknown> | undefined;
+          const filters = props?.["filters"] as Record<string, unknown> | undefined;
+          expect(filters?.["type"]).toBe("array");
+          const items = filters?.["items"] as Record<string, unknown> | undefined;
+          expect(items?.["type"]).toBe("object");
+          expect(items?.["required"]).toEqual(["path", "op"]);
+          const itemProps = items?.["properties"] as Record<string, unknown> | undefined;
+          const opSchema = itemProps?.["op"] as Record<string, unknown> | undefined;
+          expect(opSchema?.["type"]).toBe("string");
+          expect(opSchema?.["enum"]).toEqual([
+            "equals",
+            "not_equals",
+            "in",
+            "exists",
+            "starts_with",
+            "contains",
+          ]);
+          const valueSchema = itemProps?.["value"] as Record<string, unknown> | undefined;
+          expect(Array.isArray(valueSchema?.["oneOf"])).toBe(true);
+        }
+
+        const createTriggerTool = registeredTools.find(
+          (t) => t.name === SCHEDULER_CREATE_TRIGGER_TOOL_NAME,
+        );
+        expect(createTriggerTool).toBeDefined();
+        let badObjErr = "";
+        try {
+          await createTriggerTool?.execute(
+            {
+              name: "bad-filter-obj",
+              eventSource: "host_event",
+              hostEventType: "plugin_changed",
+              filters: [{ path: "pluginName", op: "exists", value: { nested: true } }],
+              prompt: "check",
+            },
+            { signal: new AbortController().signal },
+          );
+        } catch (err) {
+          badObjErr = err instanceof Error ? err.message : String(err);
+        }
+        expect(badObjErr).toMatch(/boolean/i);
+      } finally {
+        await host.stop();
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -3074,4 +3074,86 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       testSetup.renderer.destroy();
     }
   });
+
+  test("Markdown 本机图片与文档链接支持 Ctrl 悬停显示本机路径并 Ctrl+Click 安全打开，拒绝 .exe 可执行文件", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24, exitOnCtrlC: false });
+    const pointerCalls: string[] = [];
+    const origSetMousePointer = testSetup.renderer.setMousePointer.bind(testSetup.renderer);
+    testSetup.renderer.setMousePointer = (style) => {
+      pointerCalls.push(style);
+      origSetMousePointer(style);
+    };
+
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    host.history = [
+      {
+        id: "m-local-img",
+        seq: 1,
+        parentId: null,
+        ts: "2026-11-27T00:00:00.000Z",
+        type: "assistant_message",
+        content:
+          "请看截图：![blog 本地生产环境截图](C:\\Users\\11588\\Desktop\\blog_local_moment.png) 以及危险程序 [安装器](C:\\Users\\11588\\Desktop\\setup.exe)",
+        stopReason: "stop",
+      },
+    ];
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    const findTextCoord = (frame: string, needle: string): { readonly x: number; readonly y: number } => {
+      const lines = frame.split("\n");
+      for (let y = 0; y < lines.length; y++) {
+        const line = lines[y] ?? "";
+        const idx = line.indexOf(needle);
+        if (idx >= 0) {
+          let x = 0;
+          for (const ch of line.slice(0, idx)) {
+            x += (ch.codePointAt(0) ?? 0) > 0xff ? 2 : 1;
+          }
+          return { x, y };
+        }
+      }
+      throw new Error(`Text not found in frame: ${needle}`);
+    };
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+      const frame = testSetup.captureCharFrame();
+      const imgCoord = findTextCoord(frame, "blog 本地生产环境截图");
+      await testSetup.mockMouse.moveTo(imgCoord.x, imgCoord.y, { modifiers: { ctrl: true } });
+      await testSetup.renderOnce();
+      expect(pointerCalls).toEqual(["pointer"]);
+      expect(testSetup.captureCharFrame()).toContain(
+        "Ctrl+点击打开 C:\\Users\\11588\\Desktop\\blog_local_moment.png",
+      );
+
+      await testSetup.mockMouse.click(imgCoord.x, imgCoord.y, 0, { modifiers: { ctrl: true } });
+      await flushMicrotasks(25);
+      expect(mockPlat.openedUrls).toEqual(["file:///C:/Users/11588/Desktop/blog_local_moment.png"]);
+
+      const exeCoord = findTextCoord(frame, "安装器");
+      await testSetup.mockMouse.click(exeCoord.x, exeCoord.y, 0, { modifiers: { ctrl: true } });
+      await flushMicrotasks(25);
+      expect(mockPlat.openedUrls).toEqual(["file:///C:/Users/11588/Desktop/blog_local_moment.png"]);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("拒绝打开链接");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
 });
