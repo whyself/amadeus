@@ -56,6 +56,7 @@ export interface McpPort {
 
 export interface HerdrTerminalItem {
   readonly address: string;
+  readonly terminalInstanceId?: string;
   readonly machine: string;
   readonly spaceId?: string;
   readonly name: string;
@@ -88,10 +89,13 @@ export interface HerdrChatEntry {
 
 export interface HerdrChatPage {
   readonly address: string;
+  readonly terminalInstanceId?: string;
+  readonly sessionId?: string;
   readonly available: boolean;
   readonly reason?: string;
   readonly messages: readonly HerdrChatEntry[];
   readonly hasMore: boolean;
+  readonly startIndex?: number;
 }
 
 export interface HerdrBlockedPromptSnapshot {
@@ -127,8 +131,17 @@ export interface HerdrPort {
     },
     signal?: AbortSignal,
   ): Promise<{ readonly responded: boolean; readonly screenFingerprint: string }>;
-  sendMessage(target: string, text: string, signal?: AbortSignal): Promise<void>;
-  interrupt(target: string, signal?: AbortSignal): Promise<void>;
+  sendMessage(
+    target: string,
+    text: string,
+    signal?: AbortSignal,
+    options?: { readonly expectedTerminalInstanceId?: string },
+  ): Promise<{ readonly sent: boolean; readonly reason?: string } | void>;
+  interrupt(
+    target: string,
+    signal?: AbortSignal,
+    options?: { readonly expectedTerminalInstanceId?: string; readonly expectedTurn?: number },
+  ): Promise<void>;
   focus(target: string, signal?: AbortSignal): Promise<{ readonly focused: boolean; readonly reason?: string }>;
   close(target: string, signal?: AbortSignal): Promise<void>;
   reconnect(signal?: AbortSignal): Promise<boolean>;

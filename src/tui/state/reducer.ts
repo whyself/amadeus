@@ -3,6 +3,7 @@ import type { SessionEvent } from "../../session/types.ts";
 import type { BrandRunTone } from "../brand/logo.ts";
 import { DEFAULT_TUI_THEME_ID, TUI_LAYOUT } from "../design/tokens.ts";
 import type { TuiThemeId } from "../design/tokens.ts";
+import { getHerdrStatusMeta, reduceHerdrSessionSlice } from "./herdr-session.ts";
 import {
   buildApprovalMemoryKey,
   extractApprovalMemoryDirectory,
@@ -10,6 +11,7 @@ import {
   sanitizeUntrustedText,
 } from "./sanitize.ts";
 import type {
+  TuiFocusLayer,
   TuiFooterViewModel,
   TuiLocalAction,
   TuiMessageItem,
@@ -36,12 +38,6 @@ export function createOverlayState(kind: TuiOverlayKind, state: TuiState): TuiOv
     mcpServers: [],
     mcpAuthPrompt: state.mcpAuthPrompt,
     herdrOverview: null,
-    herdrFocusArea: "list",
-    herdrChat: null,
-    herdrBlockedPrompt: null,
-    herdrReplyTarget: null,
-    herdrChatLimit: 30,
-    herdrLoading: false,
     schedulerRules: [],
     schedulerRuns: [],
     schedulerDetailRule: null,
@@ -83,6 +79,9 @@ export function createInitialTuiState(params: {
     suggestSelectedIndex: 0,
     focusLayer: params.hostState.pendingApprovals.length > 0 ? "approval" : "composer",
     overlay: null,
+    herdrSession: null,
+    herdrQueues: {},
+    savedMainComposer: null,
     commands: params.hostState.commands,
     plugins: params.hostState.plugins,
     mcpAuthPrompt: null,
@@ -541,6 +540,7 @@ export function reduceHostEvent(
           ];
       const shouldFocusApproval =
         base.overlay === null &&
+        base.herdrSession === null &&
         base.focusLayer === "composer" &&
         options?.composerEmpty === true;
       return {
@@ -949,12 +949,24 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
       };
     }
 
-    case "close_overlay":
+    case "close_overlay": {
+      let nextFocus: TuiFocusLayer = "composer";
+      if (state.herdrSession !== null) {
+        const prompt = state.herdrSession.blockedPrompt;
+        const canAutoFocus =
+          prompt !== null &&
+          prompt.blocked &&
+          prompt.screenFingerprint !== state.herdrSession.manuallyBlurredBlockedFingerprint;
+        nextFocus = canAutoFocus ? "herdr_blocked" : "composer";
+      } else if (state.pendingApprovals.length > 0) {
+        nextFocus = "approval";
+      }
       return {
         ...state,
         overlay: null,
-        focusLayer: state.pendingApprovals.length > 0 ? "approval" : "composer",
+        focusLayer: nextFocus,
       };
+    }
 
     case "set_mcp_auth_prompt":
       return {
@@ -1003,6 +1015,93 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
       return state.nativeWebSearch === action.enabled
         ? state
         : { ...state, nativeWebSearch: action.enabled };
+
+    case "herdr_session": {
+      const reduced = reduceHerdrSessionSlice(
+        {
+          herdrSession: state.herdrSession,
+          herdrQueues: state.herdrQueues,
+          savedMainComposer: state.savedMainComposer,
+        },
+        action.action,
+      );
+      let nextFocus: TuiFocusLayer = state.focusLayer;
+      let nextFoldedPastes = state.foldedPastes;
+      let nextHistoryCursor = state.inputHistoryCursor;
+      let nextHistoryStash = state.inputHistoryStash;
+
+      if (action.action.type === "enter_session") {
+        nextFocus = "composer";
+        nextHistoryCursor = -1;
+        nextHistoryStash = "";
+      } else if (action.action.type === "exit_session") {
+        nextFoldedPastes = state.savedMainComposer ? state.savedMainComposer.foldedPastes : [];
+        if (state.savedMainComposer && state.savedMainComposer.inputHistoryCursor >= 0) {
+          const savedIdx = state.savedMainComposer.inputHistoryCursor;
+          const savedEntry = state.savedMainComposer.inputHistoryEntry;
+          if (savedEntry !== undefined) {
+            nextHistoryCursor =
+              state.inputHistory[savedIdx] === savedEntry
+                ? savedIdx
+                : state.inputHistory.lastIndexOf(savedEntry);
+          } else {
+            nextHistoryCursor =
+              savedIdx < state.inputHistory.length ? savedIdx : -1;
+          }
+        } else {
+          nextHistoryCursor = -1;
+        }
+        nextHistoryStash =
+          nextHistoryCursor >= 0 && state.savedMainComposer
+            ? state.savedMainComposer.inputHistoryStash
+            : "";
+        nextFocus =
+          state.overlay !== null
+            ? state.focusLayer
+            : state.pendingApprovals.length > 0
+              ? "approval"
+              : "composer";
+      } else if (action.action.type === "enter_blocked_reply") {
+        nextFocus = "herdr_blocked_reply";
+      } else if (action.action.type === "cancel_blocked_reply") {
+        nextFocus = reduced.herdrSession?.blockedPrompt?.blocked ? "herdr_blocked" : "composer";
+      } else if (
+        action.action.type === "apply_chat_refresh" ||
+        action.action.type === "set_blocked_prompt" ||
+        action.action.type === "clear_blocked_prompt_if_matches" ||
+        action.action.type === "sync_terminal"
+      ) {
+        const nextPrompt = reduced.herdrSession?.blockedPrompt ?? null;
+        const hasBlocked = Boolean(nextPrompt?.blocked);
+        const manuallyBlurred =
+          nextPrompt !== null &&
+          reduced.herdrSession?.manuallyBlurredBlockedFingerprint === nextPrompt.screenFingerprint;
+        if (!hasBlocked && (state.focusLayer === "herdr_blocked" || state.focusLayer === "herdr_blocked_reply")) {
+          nextFocus = "composer";
+        } else if (hasBlocked && reduced.blockedReplyInvalidated && state.focusLayer === "herdr_blocked_reply") {
+          nextFocus = "herdr_blocked";
+        } else if (
+          hasBlocked &&
+          !manuallyBlurred &&
+          state.overlay === null &&
+          state.focusLayer === "composer" &&
+          action.composerEmpty === true
+        ) {
+          nextFocus = "herdr_blocked";
+        }
+      }
+
+      return {
+        ...state,
+        herdrSession: reduced.herdrSession,
+        herdrQueues: reduced.herdrQueues,
+        savedMainComposer: reduced.savedMainComposer,
+        foldedPastes: nextFoldedPastes,
+        inputHistoryCursor: nextHistoryCursor,
+        inputHistoryStash: nextHistoryStash,
+        focusLayer: nextFocus,
+      };
+    }
   }
 }
 
@@ -1057,11 +1156,20 @@ export function selectFooterViewModel(state: TuiState, nowMs: number): TuiFooter
     transientText = state.transientFooterNote;
   }
 
+  const herdrMeta = state.herdrSession
+    ? getHerdrStatusMeta(state.herdrSession.status, state.herdrSession.exited)
+    : null;
+  const herdrSessionLabel =
+    state.herdrSession && herdrMeta
+      ? `herdr · ${state.herdrSession.name} · ${herdrMeta.label} · /back 返回主会话`
+      : null;
+
   return {
-    brandTone: selectBrandRunTone(state),
+    brandTone: herdrMeta ? herdrMeta.brandTone : selectBrandRunTone(state),
     modelLabel: state.modelId,
     showWebSearch: state.nativeWebSearch,
     statusSuffix,
+    herdrSessionLabel,
     alertItems,
     permissionLabel: state.permissionMode === "full_access" ? "全自动" : "确认模式",
     permissionTone: state.permissionMode === "full_access" ? "warning" : "muted",

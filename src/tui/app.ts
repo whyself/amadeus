@@ -123,6 +123,7 @@ export function bindHerdrPort(getHandle: () => HerdrPluginHandle | null): HerdrP
           .filter((t) => t.state === "live")
           .map((t) => ({
             address: t.address,
+            terminalInstanceId: t.terminalInstanceId,
             machine: t.machine,
             ...(t.spaceId ? { spaceId: t.spaceId } : {}),
             name: t.name ?? t.title ?? t.address,
@@ -139,6 +140,8 @@ export function bindHerdrPort(getHandle: () => HerdrPluginHandle | null): HerdrP
       const chat = await handle.readAgentChat(target, options, signal);
       return {
         address: chat.address,
+        terminalInstanceId: chat.terminalInstanceId,
+        ...(chat.sessionId ? { sessionId: chat.sessionId } : {}),
         available: chat.available,
         ...(chat.reason ? { reason: chat.reason } : {}),
         messages: chat.messages.map((m) => ({
@@ -154,6 +157,7 @@ export function bindHerdrPort(getHandle: () => HerdrPluginHandle | null): HerdrP
           })),
         })),
         hasMore: chat.hasMore,
+        ...(chat.startIndex !== undefined ? { startIndex: chat.startIndex } : {}),
       };
     },
     async readBlockedPrompt(target, signal) {
@@ -171,10 +175,21 @@ export function bindHerdrPort(getHandle: () => HerdrPluginHandle | null): HerdrP
       };
     },
     respondBlocked: (target, params, signal) => handle.respondBlocked(target, params, signal),
-    async sendMessage(target, text, signal) {
-      await handle.sendToAgent(target, text, undefined, signal);
+    async sendMessage(target, text, signal, options) {
+      const res = await handle.sendToAgent(
+        target,
+        text,
+        options?.expectedTerminalInstanceId
+          ? { expectedTerminalInstanceId: options.expectedTerminalInstanceId }
+          : undefined,
+        signal,
+      );
+      return {
+        sent: res.sent,
+        ...(res.reason ? { reason: res.reason } : {}),
+      };
     },
-    interrupt: (target, signal) => handle.interruptAgent(target, signal),
+    interrupt: (target, signal, options) => handle.interruptAgent(target, signal, options),
     focus: (target, signal) => handle.focusAgent(target, signal),
     async close(target, signal) {
       await handle.closeAgent(target, signal);

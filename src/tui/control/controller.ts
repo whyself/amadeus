@@ -17,6 +17,7 @@ import type {
   TuiPortRegistry,
   TuiPreferencesStore,
 } from "../ports/types.ts";
+import { isHerdrSessionWorking } from "../state/herdr-session.ts";
 import {
   createInitialTuiState,
   hasRunningMindSync,
@@ -43,8 +44,8 @@ import type {
   TuiSuggestItem,
 } from "../state/types.ts";
 import { TuiMainView } from "../views/main-view.ts";
-import { canRenderFullBlockedPrompt } from "../views/overlay-view.ts";
 import { arbitrateKeyPress } from "./arbiter.ts";
+import { HerdrSessionController } from "./herdr-session-controller.ts";
 
 export interface TuiControllerConfig {
   readonly renderer: CliRenderer;
@@ -75,8 +76,20 @@ const TUI_SLASH_COMMANDS: readonly {
   { name: "plugins", description: "打开插件管理面板", overlay: "plugins" },
   { name: "mind", description: "打开长期记忆面板", overlay: "mind" },
   { name: "mcp", description: "打开外部工具连接器面板", overlay: "mcp" },
-  { name: "herdr", description: "打开外部编程助手面板", overlay: "herdr" },
+  { name: "herdr", description: "打开外部编程助手选择器", overlay: "herdr" },
+  { name: "back", description: "从外部助手全屏会话返回 Amadeus 主会话" },
   { name: "schedule", description: "打开定时任务面板", overlay: "scheduler" },
+  { name: "exit", description: "退出 Amadeus TUI" },
+];
+
+const HERDR_SESSION_SLASH_COMMANDS: readonly {
+  readonly name: string;
+  readonly description: string;
+}[] = [
+  { name: "back", description: "返回 Amadeus 主会话" },
+  { name: "herdr", description: "打开外部编程助手选择器" },
+  { name: "focus", description: "切换桌面焦点到当前外部助手原窗口" },
+  { name: "theme", description: "切换界面主题 (paper | cobalt | obsidian)" },
   { name: "exit", description: "退出 Amadeus TUI" },
 ];
 
@@ -95,6 +108,7 @@ export class TuiController {
 
   private state: TuiState;
   private readonly view: TuiMainView;
+  private readonly herdrController: HerdrSessionController;
   private subscription: HostSubscription | null = null;
   private disposed = false;
   private startEpochMs: number;
@@ -145,7 +159,11 @@ export class TuiController {
         void this.handleCtrlClickLink(displayText, url);
       },
       onClickQueued: () => {
-        this.popQueuedIntoEditor();
+        if (this.state.herdrSession) {
+          this.herdrController.popQueuedIntoEditor();
+        } else {
+          this.popQueuedIntoEditor();
+        }
       },
       onClickRemoveAttachment: (id) => {
         this.dispatchLocal({ type: "remove_attachment", id });
@@ -158,6 +176,42 @@ export class TuiController {
           this.dispatchLocal({ type: "set_scroll_pinned", pinned });
         }
       },
+      onHerdrScrollPinnedChange: (pinned) => {
+        if (this.state.herdrSession && this.state.herdrSession.scrollPinnedBottom !== pinned) {
+          this.dispatchLocal({
+            type: "herdr_session",
+            action: { type: "set_scroll_pinned", pinned },
+          });
+        }
+      },
+      onHerdrRequestLoadOlder: () => {
+        void this.herdrController.loadOlderMessages();
+      },
+      onHerdrRequestFocusWindow: () => {
+        void this.herdrController.focusCurrentWindow();
+      },
+    });
+
+    this.herdrController = new HerdrSessionController({
+      ports: this.ports,
+      getState: () => this.state,
+      dispatchLocal: (action) => this.dispatchLocal(action),
+      setTransientNote: (text, durationMs) => this.setTransientNote(text, durationMs),
+      nextSeq: (prefix) => this.nextSeq(prefix),
+      getEditorText: () => this.view.editor.plainText,
+      setEditorText: (text, gotoEnd = true) => {
+        this.view.editor.setText(text);
+        if (gotoEnd) {
+          this.view.editor.gotoBufferEnd();
+        }
+      },
+      clearEditor: () => this.view.editor.clear(),
+      getViewportSize: () => ({
+        width: this.renderer.width || this.renderer.terminalWidth,
+        height: this.renderer.height || this.renderer.terminalHeight,
+      }),
+      isBlockedCardVisible: (expected) => this.view.isHerdrBlockedCardVisible(expected),
+      isDisposed: () => this.disposed,
     });
 
     this.keyHandler = (key: KeyEvent) => {
@@ -275,13 +329,17 @@ export class TuiController {
     if (this.disposed || this.state.reducedMotion) return;
 
     const showSplash =
+      this.state.herdrSession === null &&
       !this.state.splashDismissed &&
       this.state.messages.length === 0 &&
       this.state.pendingApprovals.length === 0;
     const hasAuthTimer = Boolean(
       this.state.overlay && this.state.overlay.kind === "mcp" && this.state.overlay.mcpAuthPrompt,
     );
-    const needsBreath = isHostBusy(this.state) || hasRunningMindSync(this.state);
+    const needsBreath =
+      isHostBusy(this.state) ||
+      hasRunningMindSync(this.state) ||
+      isHerdrSessionWorking(this.state.herdrSession);
 
     if (!showSplash && !needsBreath && !hasAuthTimer) {
       return;
@@ -300,10 +358,14 @@ export class TuiController {
   private dispatchLocal(action: Parameters<typeof reduceLocalAction>[1]): void {
     const prevSplash = this.state.splashDismissed;
     const prevOverlayKind = this.state.overlay?.kind ?? null;
+    const prevHerdrBusy = isHerdrSessionWorking(this.state.herdrSession);
+    const prevInHerdr = this.state.herdrSession !== null;
     this.state = reduceLocalAction(this.state, action);
     if (
       prevSplash !== this.state.splashDismissed ||
-      prevOverlayKind !== (this.state.overlay?.kind ?? null)
+      prevOverlayKind !== (this.state.overlay?.kind ?? null) ||
+      prevHerdrBusy !== isHerdrSessionWorking(this.state.herdrSession) ||
+      prevInHerdr !== (this.state.herdrSession !== null)
     ) {
       this.restartAnimationLoop();
     }
@@ -373,9 +435,7 @@ export class TuiController {
       }
     } else if (topic.startsWith("herdr.") || source === "herdr") {
       this.refreshHerdrAlerts();
-      if (this.state.overlay?.kind === "herdr") {
-        void this.refreshOverlayData("herdr");
-      }
+      this.herdrController.handlePluginSignal();
     } else if (topic === "mind.sync_progress" || topic === "mind.daydream_completed") {
       if (this.state.overlay?.kind === "mind") {
         void this.refreshOverlayData("mind");
@@ -484,7 +544,11 @@ export class TuiController {
         return;
 
       case "abort_turn":
-        this.abortAndReturnQueue();
+        if (this.state.herdrSession) {
+          void this.herdrController.abortCurrentAndReturnQueue();
+        } else {
+          this.abortAndReturnQueue();
+        }
         return;
 
       case "arm_exit":
@@ -513,7 +577,11 @@ export class TuiController {
         return;
 
       case "pop_queued_to_composer":
-        this.popQueuedIntoEditor();
+        if (this.state.herdrSession) {
+          this.herdrController.popQueuedIntoEditor();
+        } else {
+          this.popQueuedIntoEditor();
+        }
         return;
 
       case "history_prev":
@@ -640,12 +708,87 @@ export class TuiController {
       case "overlay_input_cancel":
         this.dispatchLocal({
           type: "patch_overlay",
-          patch: { inputMode: null, inputText: "", herdrReplyTarget: null },
+          patch: { inputMode: null, inputText: "" },
         });
         return;
 
       case "overlay_input_submit":
         void this.submitOverlayInput();
+        return;
+
+      case "herdr_exit_session":
+        this.herdrController.exitSession();
+        return;
+
+      case "herdr_focus_window":
+        void this.herdrController.focusCurrentWindow();
+        return;
+
+      case "herdr_refresh":
+        void this.herdrController.refreshActiveSession();
+        return;
+
+      case "herdr_load_older":
+        void this.herdrController.loadOlderMessages();
+        return;
+
+      case "herdr_focus_toggle_blocked":
+        this.herdrController.toggleBlockedFocus();
+        return;
+
+      case "herdr_blocked_quick_key":
+        void this.herdrController.handleBlockedQuickKey(intent.key);
+        return;
+
+      case "herdr_blocked_enter_reply":
+        this.herdrController.enterBlockedReply();
+        return;
+
+      case "herdr_blocked_reply_char":
+        if (this.state.herdrSession) {
+          this.dispatchLocal({
+            type: "herdr_session",
+            action: {
+              type: "set_blocked_reply_draft",
+              text: this.state.herdrSession.blockedReplyDraft + intent.char,
+            },
+          });
+        }
+        return;
+
+      case "herdr_blocked_reply_backspace":
+        if (this.state.herdrSession) {
+          this.dispatchLocal({
+            type: "herdr_session",
+            action: {
+              type: "set_blocked_reply_draft",
+              text: this.state.herdrSession.blockedReplyDraft.slice(0, -1),
+            },
+          });
+        }
+        return;
+
+      case "herdr_blocked_reply_clear":
+        if (this.state.herdrSession) {
+          this.dispatchLocal({
+            type: "herdr_session",
+            action: {
+              type: "set_blocked_reply_draft",
+              text: "",
+            },
+          });
+        }
+        return;
+
+      case "herdr_blocked_reply_cancel":
+        this.dispatchLocal({
+          type: "herdr_session",
+          action: { type: "cancel_blocked_reply" },
+        });
+        return;
+
+      case "herdr_blocked_reply_submit":
+        void this.herdrController.submitBlockedReply();
         return;
     }
   }
@@ -674,6 +817,10 @@ export class TuiController {
 
   private popQueuedIntoEditor(): void {
     if (this.state.localQueue.length === 0) return;
+    if (this.view.editor.plainText.length > 0) {
+      this.setTransientNote("输入框非空，请先清空后再取回排队消息", 2000);
+      return;
+    }
     const last = this.state.localQueue[this.state.localQueue.length - 1];
     if (!last) return;
     this.state = {
@@ -697,12 +844,47 @@ export class TuiController {
   private async handleSubmit(interrupt: boolean): Promise<void> {
     const rawText = this.view.editor.plainText;
     const expandedText = this.expandFoldedPastes(rawText).trim();
+
+    if (this.state.herdrSession) {
+      if (expandedText.length === 0) return;
+      if (expandedText.startsWith("/")) {
+        const spaceIdx = expandedText.indexOf(" ");
+        const rawName = (spaceIdx === -1 ? expandedText.slice(1) : expandedText.slice(1, spaceIdx)).toLowerCase();
+        const rawArgs = spaceIdx === -1 ? "" : expandedText.slice(spaceIdx + 1).trim();
+        if (
+          rawName === "back" ||
+          rawName === "focus" ||
+          rawName === "exit" ||
+          rawName === "quit" ||
+          rawName === "theme" ||
+          (rawName === "herdr" && rawArgs.length === 0)
+        ) {
+          this.view.editor.clear();
+          this.dispatchLocal({ type: "close_suggest" });
+          this.dispatchLocal({ type: "clear_folded_pastes" });
+          this.recordHistory(expandedText);
+          if (rawName === "back") {
+            this.herdrController.exitSession();
+          } else if (rawName === "focus") {
+            await this.herdrController.focusCurrentWindow();
+          } else {
+            await this.executeSlashLine(expandedText);
+          }
+          return;
+        }
+      }
+      this.recordHistory(expandedText);
+      await this.herdrController.handleSubmit(rawText, expandedText, interrupt);
+      return;
+    }
+
     const attachments = [...this.state.attachments];
 
     if (expandedText.length === 0 && attachments.length === 0) {
       return;
     }
 
+    const savedPastes = [...this.state.foldedPastes];
     this.view.editor.clear();
     this.dispatchLocal({ type: "close_suggest" });
     this.dispatchLocal({ type: "clear_folded_pastes" });
@@ -720,7 +902,7 @@ export class TuiController {
         id: this.nextSeq("q"),
         text: rawText.trim(),
         attachments,
-        foldedPastes: [...this.state.foldedPastes],
+        foldedPastes: savedPastes,
       };
       this.dispatchLocal({ type: "clear_attachments" });
       this.dispatchLocal({ type: "enqueue_local", message: queued });
@@ -880,6 +1062,15 @@ export class TuiController {
 
     if (rawName === "exit" || rawName === "quit") {
       await this.requestExit();
+      return;
+    }
+
+    if (rawName === "back") {
+      if (this.state.herdrSession) {
+        this.herdrController.exitSession();
+      } else {
+        this.setTransientNote("当前已处于 Amadeus 主会话", 2000);
+      }
       return;
     }
 
@@ -1090,6 +1281,13 @@ export class TuiController {
       return;
     }
 
+    if (trigger.mode === "at" && this.state.herdrSession !== null) {
+      if (this.state.suggestMode !== null) {
+        this.dispatchLocal({ type: "close_suggest" });
+      }
+      return;
+    }
+
     const items = await this.buildAtSuggestions(trigger.query);
     if (version !== this.suggestVersion) return;
     if (this.state.suggestMode === "at") {
@@ -1101,6 +1299,18 @@ export class TuiController {
 
   private buildSlashSuggestions(query: string): readonly TuiSuggestItem[] {
     const q = query.trim().toLowerCase();
+    if (this.state.herdrSession !== null) {
+      return HERDR_SESSION_SLASH_COMMANDS.filter(
+        (item) =>
+          q.length === 0 || item.name.includes(q) || item.description.toLowerCase().includes(q),
+      ).map((item) => ({
+        id: `herdr-cmd-${item.name}`,
+        label: `/${item.name}`,
+        detail: item.description,
+        kind: "slash" as const,
+        insertText: `/${item.name}`,
+      }));
+    }
     const seen = new Set<string>();
     const out: TuiSuggestItem[] = [];
 
@@ -1242,18 +1452,21 @@ export class TuiController {
   private async handleEditorPaste(event: PasteEvent): Promise<void> {
     const text = new TextDecoder("utf-8").decode(event.bytes);
     if (text.trim().length === 0) {
+      if (this.state.herdrSession !== null) return;
       event.preventDefault();
       await this.probeClipboardAttachments();
       return;
     }
 
-    const droppedPaths = await this.platform.extractDroppedPaths(text);
-    if (droppedPaths.length > 0) {
-      event.preventDefault();
-      for (const filePath of droppedPaths) {
-        this.addFileAttachment(filePath);
+    if (this.state.herdrSession === null) {
+      const droppedPaths = await this.platform.extractDroppedPaths(text);
+      if (droppedPaths.length > 0) {
+        event.preventDefault();
+        for (const filePath of droppedPaths) {
+          this.addFileAttachment(filePath);
+        }
+        return;
       }
-      return;
     }
 
     const fold = shouldFoldPaste(text);
@@ -1333,6 +1546,9 @@ export class TuiController {
 
   private handleClickFooterAlert(): void {
     if (this.state.pendingApprovals.length > 0) {
+      if (this.state.herdrSession) {
+        this.herdrController.exitSession();
+      }
       this.dispatchLocal({ type: "set_focus", layer: "approval" });
       return;
     }
@@ -1386,28 +1602,7 @@ export class TuiController {
         }
 
         case "herdr": {
-          const herdr = this.ports.getHerdr();
-          const herdrOverview = herdr ? herdr.getOverview() : null;
-          this.dispatchLocal({ type: "patch_overlay", patch: { herdrOverview } });
-          if (herdr && herdrOverview && herdrOverview.terminals.length > 0) {
-            const idx = Math.min(
-              this.state.overlay?.selectedIndex ?? 0,
-              herdrOverview.terminals.length - 1,
-            );
-            const target = herdrOverview.terminals[idx];
-            if (target) {
-              await this.loadHerdrTerminalDetails(
-                target.address,
-                target.status === "blocked",
-                this.state.overlay?.herdrChatLimit ?? 30,
-              );
-            }
-          } else {
-            this.dispatchLocal({
-              type: "patch_overlay",
-              patch: { herdrChat: null, herdrBlockedPrompt: null, herdrLoading: false },
-            });
-          }
+          this.herdrController.refreshOverlay();
           break;
         }
 
@@ -1439,59 +1634,6 @@ export class TuiController {
     }
   }
 
-  private async loadHerdrTerminalDetails(
-    address: string,
-    isBlocked: boolean,
-    limit: number,
-  ): Promise<void> {
-    const herdr = this.ports.getHerdr();
-    if (!herdr) return;
-    this.dispatchLocal({ type: "patch_overlay", patch: { herdrLoading: true } });
-    try {
-      const [chat, blockedPrompt] = await Promise.all([
-        herdr.readChat(address, { limit }),
-        isBlocked ? herdr.readBlockedPrompt(address).catch(() => null) : Promise.resolve(null),
-      ]);
-      const nextPrompt = blockedPrompt && blockedPrompt.blocked ? blockedPrompt : null;
-      const curOv = this.state.overlay;
-      const replyInvalidated =
-        curOv?.inputMode === "herdr_blocked_reply" &&
-        curOv.herdrReplyTarget !== null &&
-        (!nextPrompt ||
-          nextPrompt.address !== curOv.herdrReplyTarget.address ||
-          nextPrompt.terminalInstanceId !== curOv.herdrReplyTarget.terminalInstanceId ||
-          nextPrompt.turn !== curOv.herdrReplyTarget.turn ||
-          nextPrompt.foregroundPid !== curOv.herdrReplyTarget.foregroundPid ||
-          nextPrompt.foregroundProgram !== curOv.herdrReplyTarget.foregroundProgram ||
-          nextPrompt.screenFingerprint !== curOv.herdrReplyTarget.screenFingerprint);
-      this.dispatchLocal({
-        type: "patch_overlay",
-        patch: {
-          herdrChat: chat,
-          herdrBlockedPrompt: nextPrompt,
-          herdrChatLimit: limit,
-          herdrLoading: false,
-          ...(replyInvalidated
-            ? {
-                inputMode: null,
-                inputText: "",
-                herdrReplyTarget: null,
-                statusLine: "弹窗内容已变化，请重新查看后再回复",
-              }
-            : {}),
-        },
-      });
-    } catch (error) {
-      this.dispatchLocal({
-        type: "patch_overlay",
-        patch: {
-          herdrLoading: false,
-          statusLine: error instanceof Error ? error.message : String(error),
-        },
-      });
-    }
-  }
-
   private handleOverlayEscape(): void {
     const ov = this.state.overlay;
     if (!ov) return;
@@ -1515,13 +1657,6 @@ export class TuiController {
 
     const next = (ov.selectedIndex + delta + count) % count;
     this.dispatchLocal({ type: "patch_overlay", patch: { selectedIndex: next, statusLine: null } });
-
-    if (ov.kind === "herdr") {
-      const term = ov.herdrOverview?.terminals[next];
-      if (term) {
-        void this.loadHerdrTerminalDetails(term.address, term.status === "blocked", 30);
-      }
-    }
   }
 
   private async handleOverlayAction(action: string): Promise<void> {
@@ -1599,114 +1734,7 @@ export class TuiController {
         }
 
         case "herdr": {
-          const herdr = this.ports.getHerdr();
-          if (!herdr) return;
-          if (action === "r") {
-            const ok = await herdr.reconnect();
-            this.dispatchLocal({
-              type: "patch_overlay",
-              patch: { statusLine: ok ? "调度核心已重新连接" : "未检测到运行中的调度核心" },
-            });
-            await this.refreshOverlayData("herdr");
-            return;
-          }
-          if (action === "tab") {
-            const nextArea =
-              ov.herdrFocusArea === "list"
-                ? "chat"
-                : ov.herdrFocusArea === "chat"
-                  ? "input"
-                  : "list";
-            this.dispatchLocal({ type: "patch_overlay", patch: { herdrFocusArea: nextArea } });
-            return;
-          }
-          const term = ov.herdrOverview?.terminals[ov.selectedIndex];
-          if (!term) return;
-          const canDirectBlocked =
-            ov.herdrBlockedPrompt !== null &&
-            ov.herdrBlockedPrompt.blocked &&
-            ov.herdrBlockedPrompt.complete &&
-            canRenderFullBlockedPrompt(
-              ov.herdrBlockedPrompt.text,
-              this.renderer.width,
-              this.renderer.height,
-            );
-          if (canDirectBlocked && ov.herdrBlockedPrompt && (action === "y" || action === "n")) {
-            const p = ov.herdrBlockedPrompt;
-            await herdr.respondBlocked(term.address, {
-              keys: [action, "Enter"],
-              expectedScreenFingerprint: p.screenFingerprint,
-              expectedTerminalInstanceId: p.terminalInstanceId,
-              expectedTurn: p.turn,
-              ...(p.foregroundPid !== undefined ? { expectedForegroundPid: p.foregroundPid } : {}),
-              ...(p.foregroundProgram !== undefined
-                ? { expectedForegroundProgram: p.foregroundProgram }
-                : {}),
-            });
-            this.dispatchLocal({
-              type: "patch_overlay",
-              patch: {
-                herdrBlockedPrompt: null,
-                herdrReplyTarget: null,
-                statusLine: `已向 ${term.name} 发送 ${action}`,
-              },
-            });
-            await this.refreshOverlayData("herdr");
-            return;
-          }
-          if (canDirectBlocked && ov.herdrBlockedPrompt && action === "b") {
-            const p = ov.herdrBlockedPrompt;
-            this.dispatchLocal({
-              type: "patch_overlay",
-              patch: {
-                inputMode: "herdr_blocked_reply",
-                inputText: "",
-                herdrReplyTarget: {
-                  address: term.address,
-                  terminalInstanceId: p.terminalInstanceId,
-                  turn: p.turn,
-                  ...(p.foregroundPid !== undefined ? { foregroundPid: p.foregroundPid } : {}),
-                  ...(p.foregroundProgram !== undefined
-                    ? { foregroundProgram: p.foregroundProgram }
-                    : {}),
-                  screenFingerprint: p.screenFingerprint,
-                  text: p.text,
-                },
-              },
-            });
-            return;
-          }
-          if (action === "i") {
-            this.dispatchLocal({
-              type: "patch_overlay",
-              patch: { inputMode: "herdr_send", inputText: "" },
-            });
-          } else if (action === "pageup") {
-            await this.loadHerdrTerminalDetails(
-              term.address,
-              term.status === "blocked",
-              ov.herdrChatLimit + 30,
-            );
-          } else if (action === "x") {
-            await herdr.interrupt(term.address);
-            this.dispatchLocal({ type: "patch_overlay", patch: { statusLine: `已打断 ${term.name}` } });
-          } else if (action === "g") {
-            const res = await herdr.focus(term.address);
-            this.dispatchLocal({
-              type: "patch_overlay",
-              patch: { statusLine: res.focused ? `已切桌面焦点到 ${term.name}` : (res.reason ?? "无法切换焦点") },
-            });
-          } else if (action === "d") {
-            await herdr.close(term.address);
-            this.dispatchLocal({ type: "patch_overlay", patch: { statusLine: `已关闭 ${term.name}` } });
-            await this.refreshOverlayData("herdr");
-          } else if (action === "enter") {
-            await this.loadHerdrTerminalDetails(
-              term.address,
-              term.status === "blocked",
-              ov.herdrChatLimit,
-            );
-          }
+          await this.herdrController.handleOverlayAction(action);
           break;
         }
 
@@ -1754,56 +1782,7 @@ export class TuiController {
     this.dispatchLocal({ type: "patch_overlay", patch: { inputMode: null, inputText: "" } });
 
     try {
-      if (mode === "herdr_send") {
-        const herdr = this.ports.getHerdr();
-        const term = ov.herdrOverview?.terminals[ov.selectedIndex];
-        if (!herdr || !term || text.length === 0) return;
-        await herdr.sendMessage(term.address, text);
-        this.dispatchLocal({
-          type: "patch_overlay",
-          patch: { statusLine: `已发送消息给 ${term.name}` },
-        });
-        await this.loadHerdrTerminalDetails(
-          term.address,
-          term.status === "blocked",
-          ov.herdrChatLimit,
-        );
-      } else if (mode === "herdr_blocked_reply") {
-        const herdr = this.ports.getHerdr();
-        const replyTarget = ov.herdrReplyTarget;
-        this.dispatchLocal({ type: "patch_overlay", patch: { herdrReplyTarget: null } });
-        if (!herdr || !replyTarget || text.length === 0) return;
-        if (
-          !canRenderFullBlockedPrompt(
-            replyTarget.text,
-            this.renderer.width,
-            this.renderer.height,
-          )
-        ) {
-          this.dispatchLocal({
-            type: "patch_overlay",
-            patch: { statusLine: "窗口过小，提示未完整显示，请按 G 切回原窗口亲自确认" },
-          });
-          return;
-        }
-        await herdr.respondBlocked(replyTarget.address, {
-          text,
-          expectedScreenFingerprint: replyTarget.screenFingerprint,
-          expectedTerminalInstanceId: replyTarget.terminalInstanceId,
-          expectedTurn: replyTarget.turn,
-          ...(replyTarget.foregroundPid !== undefined
-            ? { expectedForegroundPid: replyTarget.foregroundPid }
-            : {}),
-          ...(replyTarget.foregroundProgram !== undefined
-            ? { expectedForegroundProgram: replyTarget.foregroundProgram }
-            : {}),
-        });
-        this.dispatchLocal({
-          type: "patch_overlay",
-          patch: { herdrBlockedPrompt: null, statusLine: `已向 ${replyTarget.address} 发送弹窗回复` },
-        });
-        await this.refreshOverlayData("herdr");
-      } else if (mode === "scheduler_delete_confirm") {
+      if (mode === "scheduler_delete_confirm") {
         const scheduler = this.ports.getScheduler();
         if (!scheduler || text.length === 0) return;
         await scheduler.deleteRule(text);

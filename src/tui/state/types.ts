@@ -9,8 +9,6 @@ import type { PermissionMode } from "../../runtime/types.ts";
 import type { BrandRunTone } from "../brand/logo.ts";
 import type { TuiThemeId } from "../design/tokens.ts";
 import type {
-  HerdrBlockedPromptSnapshot,
-  HerdrChatPage,
   HerdrOverviewSnapshot,
   McpAuthPromptView,
   McpServerSummary,
@@ -18,6 +16,12 @@ import type {
   SchedulerRuleSummary,
   SchedulerRunSummary,
 } from "../ports/types.ts";
+import type {
+  HerdrQueuedMessage,
+  HerdrSavedMainComposer,
+  HerdrSessionAction,
+  HerdrSessionState,
+} from "./herdr-session.ts";
 
 export type TuiOverlayKind = "plugins" | "mind" | "mcp" | "herdr" | "scheduler";
 
@@ -26,6 +30,8 @@ export type TuiFocusLayer =
   | "suggest"
   | "approval"
   | "approval_reason"
+  | "herdr_blocked"
+  | "herdr_blocked_reply"
   | "overlay"
   | "overlay_input";
 
@@ -137,27 +143,13 @@ export interface TuiPendingLinkConfirm {
 export interface TuiOverlayState {
   readonly kind: TuiOverlayKind;
   readonly selectedIndex: number;
-  readonly inputMode: null | "herdr_send" | "herdr_blocked_reply" | "scheduler_delete_confirm";
+  readonly inputMode: null | "scheduler_delete_confirm";
   readonly inputText: string;
   readonly statusLine: string | null;
   readonly mindOverview: MindOverviewSnapshot | null;
   readonly mcpServers: readonly McpServerSummary[];
   readonly mcpAuthPrompt: McpAuthPromptView | null;
   readonly herdrOverview: HerdrOverviewSnapshot | null;
-  readonly herdrFocusArea: "list" | "chat" | "input";
-  readonly herdrChat: HerdrChatPage | null;
-  readonly herdrBlockedPrompt: HerdrBlockedPromptSnapshot | null;
-  readonly herdrReplyTarget: {
-    readonly address: string;
-    readonly terminalInstanceId: string;
-    readonly turn: number;
-    readonly foregroundPid?: number;
-    readonly foregroundProgram?: string;
-    readonly screenFingerprint: string;
-    readonly text: string;
-  } | null;
-  readonly herdrChatLimit: number;
-  readonly herdrLoading: boolean;
   readonly schedulerRules: readonly SchedulerRuleSummary[];
   readonly schedulerRuns: readonly SchedulerRunSummary[];
   readonly schedulerDetailRule: SchedulerRuleSummary | null;
@@ -192,6 +184,9 @@ export interface TuiState {
   readonly suggestSelectedIndex: number;
   readonly focusLayer: TuiFocusLayer;
   readonly overlay: TuiOverlayState | null;
+  readonly herdrSession: HerdrSessionState | null;
+  readonly herdrQueues: Readonly<Record<string, readonly HerdrQueuedMessage[]>>;
+  readonly savedMainComposer: HerdrSavedMainComposer | null;
   readonly commands: readonly CommandMeta[];
   readonly plugins: readonly PluginMeta[];
   readonly mcpAuthPrompt: McpAuthPromptView | null;
@@ -214,6 +209,7 @@ export interface TuiFooterViewModel {
   readonly modelLabel: string;
   readonly showWebSearch: boolean;
   readonly statusSuffix: string | null;
+  readonly herdrSessionLabel: string | null;
   readonly alertItems: readonly { readonly text: string; readonly tone: "warning" | "danger" }[];
   readonly permissionLabel: string;
   readonly permissionTone: "muted" | "warning";
@@ -256,4 +252,5 @@ export type TuiLocalAction =
   | { readonly type: "arm_exit"; readonly untilMs: number | null }
   | { readonly type: "set_link_confirm"; readonly confirm: TuiPendingLinkConfirm | null }
   | { readonly type: "set_transient_note"; readonly text: string | null; readonly untilMs: number | null }
-  | { readonly type: "set_native_web_search"; readonly enabled: boolean };
+  | { readonly type: "set_native_web_search"; readonly enabled: boolean }
+  | { readonly type: "herdr_session"; readonly action: HerdrSessionAction; readonly composerEmpty?: boolean };

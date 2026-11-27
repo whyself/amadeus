@@ -40,6 +40,7 @@ import {
   styledLine,
   updateToolLineBlock,
 } from "../ui/primitives.ts";
+import { HerdrSessionView } from "./herdr-session-view.ts";
 import { buildOverlayRenderable } from "./overlay-view.ts";
 
 export interface MainViewCallbacks {
@@ -50,6 +51,9 @@ export interface MainViewCallbacks {
   readonly onClickRemoveAttachment: (id: string) => void;
   readonly onClickFooterAlert: () => void;
   readonly onScrollPinnedChange: (pinned: boolean) => void;
+  readonly onHerdrScrollPinnedChange: (pinned: boolean) => void;
+  readonly onHerdrRequestLoadOlder: () => void;
+  readonly onHerdrRequestFocusWindow: () => void;
 }
 
 function asRenderCtx(renderer: CliRenderer): RenderContext {
@@ -61,6 +65,7 @@ export class TuiMainView {
   readonly ctx: RenderContext;
   readonly rootContainer: BoxRenderable;
   readonly scrollBox: ScrollBoxRenderable;
+  readonly herdrView: HerdrSessionView;
   readonly splashContainer: BoxRenderable;
   readonly splashLogoText: TextRenderable;
   readonly splashWordmarkText: TextRenderable;
@@ -147,6 +152,13 @@ export class TuiMainView {
       onMouseScroll: () => {
         this.syncPinnedState();
       },
+    });
+
+    this.herdrView = new HerdrSessionView(this.ctx, theme, this.syntaxStyle, {
+      onCtrlClickLink: this.callbacks.onCtrlClickLink,
+      onScrollPinnedChange: this.callbacks.onHerdrScrollPinnedChange,
+      onRequestLoadOlder: this.callbacks.onHerdrRequestLoadOlder,
+      onRequestFocusWindow: this.callbacks.onHerdrRequestFocusWindow,
     });
 
     this.splashContainer = new BoxRenderable(this.ctx, {
@@ -306,6 +318,7 @@ export class TuiMainView {
 
     this.rootContainer.add(this.splashContainer);
     this.rootContainer.add(this.scrollBox);
+    this.rootContainer.add(this.herdrView.scrollBox);
     this.rootContainer.add(this.unreadHintText);
     this.rootContainer.add(this.queuePreviewText);
     this.rootContainer.add(this.attachmentsRow);
@@ -332,12 +345,20 @@ export class TuiMainView {
   }
 
   scrollByPage(direction: "up" | "down"): void {
+    if (this.herdrView.scrollBox.visible) {
+      this.herdrView.scrollByPage(direction);
+      return;
+    }
     const step = Math.max(3, Math.floor(this.scrollBox.height * 0.8));
     this.scrollBox.scrollBy(direction === "up" ? -step : step);
     this.syncPinnedState();
   }
 
   scrollToEdge(edge: "top" | "bottom"): void {
+    if (this.herdrView.scrollBox.visible) {
+      this.herdrView.scrollToEdge(edge);
+      return;
+    }
     if (edge === "top") {
       this.scrollBox.scrollTo(0);
       this.callbacks.onScrollPinnedChange(false);
@@ -381,6 +402,7 @@ export class TuiMainView {
     this.syntaxStyle = createTuiMarkdownSyntaxStyle(theme, this.renderer.nativeScene);
     prevStyle.destroy();
     this.clearMessageNodes();
+    this.herdrView.applyTheme(theme, this.syntaxStyle);
     return theme;
   }
 
@@ -615,26 +637,51 @@ export class TuiMainView {
   renderState(state: TuiState, nowMs: number, elapsedMs: number): void {
     const theme = this.applyThemeIfNeeded(state.themeId);
     const maxWidth = this.getProseWidth();
+    const inHerdr = state.herdrSession !== null;
     const showSplash =
+      !inHerdr &&
       !state.splashDismissed &&
       state.messages.length === 0 &&
       state.pendingApprovals.length === 0;
 
-    const wasHidden = !this.scrollBox.visible;
+    const wasMainHidden = !this.scrollBox.visible;
     this.splashContainer.visible = showSplash;
-    this.scrollBox.visible = !showSplash;
+    this.scrollBox.visible = !inHerdr && !showSplash;
+    this.herdrView.scrollBox.visible = inHerdr;
 
-    if (showSplash) {
-      this.splashLogoText.content = renderSweepLogoStyledText(
+    if (inHerdr && state.herdrSession) {
+      this.herdrView.renderSession({
+        session: state.herdrSession,
+        focusLayer: state.focusLayer,
         theme,
         elapsedMs,
-        state.reducedMotion,
-      );
+        reducedMotion: state.reducedMotion,
+        maxWidth,
+        terminalWidth: this.renderer.width || this.renderer.terminalWidth,
+        terminalHeight: this.renderer.height || this.renderer.terminalHeight,
+      });
+      const nextPlaceholder = state.herdrSession.exited
+        ? "外部助手已退出，输入 /back 返回主会话…"
+        : `向 ${state.herdrSession.name} 发送消息…`;
+      if (this.editor.placeholder !== nextPlaceholder) {
+        this.editor.placeholder = nextPlaceholder;
+      }
     } else {
-      const prevCount = this.renderedOrder.length;
-      this.syncMessages(state, theme, elapsedMs, maxWidth);
-      if (state.scrollPinnedBottom && (wasHidden || state.messages.length !== prevCount)) {
-        this.scrollBox.scrollTo(Number.POSITIVE_INFINITY);
+      if (this.editor.placeholder !== "输入消息…") {
+        this.editor.placeholder = "输入消息…";
+      }
+      if (showSplash) {
+        this.splashLogoText.content = renderSweepLogoStyledText(
+          theme,
+          elapsedMs,
+          state.reducedMotion,
+        );
+      } else {
+        const prevCount = this.renderedOrder.length;
+        this.syncMessages(state, theme, elapsedMs, maxWidth);
+        if (state.scrollPinnedBottom && (wasMainHidden || state.messages.length !== prevCount)) {
+          this.scrollBox.scrollTo(Number.POSITIVE_INFINITY);
+        }
       }
     }
 
@@ -643,12 +690,17 @@ export class TuiMainView {
       this.editor.height = nextEditorHeight;
     }
 
-    this.unreadHintText.visible = !showSplash && state.hasUnreadBelow;
+    this.unreadHintText.visible = inHerdr
+      ? Boolean(state.herdrSession?.hasUnreadBelow)
+      : !showSplash && state.hasUnreadBelow;
 
-    if (state.localQueue.length > 0) {
-      const first = state.localQueue[0];
-      const countSuffix = state.localQueue.length > 1 ? ` (+${state.localQueue.length - 1})` : "";
-      const preview = first ? first.text.replace(/\s+/g, " ").trim().slice(0, 64) : "";
+    const activeQueue = inHerdr && state.herdrSession
+      ? (state.herdrQueues[state.herdrSession.queueKey] ?? [])
+      : state.localQueue;
+    if (activeQueue.length > 0) {
+      const latest = activeQueue[activeQueue.length - 1];
+      const countSuffix = activeQueue.length > 1 ? ` (+${activeQueue.length - 1})` : "";
+      const preview = latest ? latest.text.replace(/\s+/g, " ").trim().slice(0, 64) : "";
       this.queuePreviewText.visible = true;
       this.queuePreviewText.content = styledLine([
         fg(theme.inkMuted)(`${TUI_GLYPHS.queued} 排队 · ${preview}${countSuffix}`),
@@ -657,7 +709,11 @@ export class TuiMainView {
       this.queuePreviewText.visible = false;
     }
 
-    this.syncAttachments(state, theme);
+    if (inHerdr) {
+      this.attachmentsRow.visible = false;
+    } else {
+      this.syncAttachments(state, theme);
+    }
     this.syncSuggest(state, theme);
     this.syncFooter(state, theme, nowMs, elapsedMs);
     this.syncOverlay(state, theme, nowMs);
@@ -707,6 +763,7 @@ export class TuiMainView {
   renderAnimationTick(state: TuiState, nowMs: number, elapsedMs: number): void {
     const theme = getTuiTheme(state.themeId);
     const showSplash =
+      state.herdrSession === null &&
       !state.splashDismissed &&
       state.messages.length === 0 &&
       state.pendingApprovals.length === 0;
@@ -1042,15 +1099,19 @@ export class TuiMainView {
     if (vm.transientText) {
       leftChunks.push(fg(theme.warning)(vm.transientText), fg(theme.inkMuted)(" · "));
     }
-    leftChunks.push(fg(theme.inkMuted)(`amadeus · ${vm.modelLabel}`));
-    if (vm.showWebSearch) {
-      leftChunks.push(fg(theme.inkMuted)(" · 联网"));
-    }
-    if (vm.statusSuffix) {
-      leftChunks.push(
-        fg(theme.inkMuted)(" · "),
-        fg(vm.brandTone === "error" ? theme.danger : theme.inkMuted)(vm.statusSuffix),
-      );
+    if (vm.herdrSessionLabel) {
+      leftChunks.push(fg(theme.accent)(vm.herdrSessionLabel));
+    } else {
+      leftChunks.push(fg(theme.inkMuted)(`amadeus · ${vm.modelLabel}`));
+      if (vm.showWebSearch) {
+        leftChunks.push(fg(theme.inkMuted)(" · 联网"));
+      }
+      if (vm.statusSuffix) {
+        leftChunks.push(
+          fg(theme.inkMuted)(" · "),
+          fg(vm.brandTone === "error" ? theme.danger : theme.inkMuted)(vm.statusSuffix),
+        );
+      }
     }
     this.footerLeftText.content = styledLine(leftChunks);
 
@@ -1094,6 +1155,15 @@ export class TuiMainView {
     }
   }
 
+  isHerdrBlockedCardVisible(expected?: {
+    readonly address: string;
+    readonly terminalInstanceId: string;
+    readonly turn: number;
+    readonly screenFingerprint: string;
+  }): boolean {
+    return this.herdrView.isBlockedCardFullyVisible(expected);
+  }
+
   focusEditor(focused: boolean): void {
     if (focused) {
       this.editor.focus();
@@ -1113,6 +1183,7 @@ export class TuiMainView {
       this.overlayNode = null;
     }
     this.clearMessageNodes();
+    this.herdrView.destroy();
     this.syntaxStyle.destroy();
   }
 }

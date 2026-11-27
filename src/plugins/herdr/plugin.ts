@@ -711,13 +711,21 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
   const executeSendToAgent = async (
     target: string,
     text: string,
-    opts?: { readonly waitMs?: number },
+    opts?: { readonly waitMs?: number; readonly expectedTerminalInstanceId?: string },
     signal?: AbortSignal,
   ): Promise<HerdrSendResult> => {
     assertActive();
     const resolved = resolveTerminalFromMirror(target)?.address ?? target.trim();
     return serializeTerminalOp(resolved, async () => {
       const fresh = await verifyLiveControlledAgent(resolved, signal);
+      if (
+        opts?.expectedTerminalInstanceId !== undefined &&
+        buildTerminalInstanceId(fresh) !== opts.expectedTerminalInstanceId
+      ) {
+        throw new Error(
+          `Target terminal "${fresh.address}" changed instance before message delivery.`,
+        );
+      }
       if (fresh.status === "blocked") {
         throw new Error(
           `Terminal "${fresh.address}" is currently blocked (waiting on permission/question prompt). Read current screen first and use herdr_respond_blocked after user confirmation.`,
@@ -819,10 +827,16 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       if (params.keys && params.keys.length > 0) {
         await backend.keysTerminal(fresh.address, params.keys, signal);
       } else if (params.text !== undefined) {
-        await backend.sendTerminal(
+        const sendRes = await backend.sendTerminal(
           { terminal: fresh.address, text: params.text, force: true },
           signal,
         );
+        if (!sendRes.sent) {
+          throw new Error(
+            sendRes.reason ??
+              `Blocked text response was not accepted by "${fresh.address}".`,
+          );
+        }
       } else {
         throw new Error("Either keys or text must be provided to respond to a blocked prompt.");
       }
@@ -830,11 +844,28 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     });
   };
 
-  const executeInterruptAgent = async (target: string, signal?: AbortSignal): Promise<void> => {
+  const executeInterruptAgent = async (
+    target: string,
+    signal?: AbortSignal,
+    opts?: { readonly expectedTerminalInstanceId?: string; readonly expectedTurn?: number },
+  ): Promise<void> => {
     assertActive();
     const resolved = resolveTerminalFromMirror(target)?.address ?? target.trim();
     return serializeTerminalOp(resolved, async () => {
       const fresh = await verifyLiveControlledAgent(resolved, signal);
+      if (
+        opts?.expectedTerminalInstanceId !== undefined &&
+        buildTerminalInstanceId(fresh) !== opts.expectedTerminalInstanceId
+      ) {
+        throw new Error(
+          `Target terminal "${fresh.address}" changed instance before interrupt.`,
+        );
+      }
+      if (opts?.expectedTurn !== undefined && fresh.turn !== opts.expectedTurn) {
+        throw new Error(
+          `Target terminal "${fresh.address}" advanced turn before interrupt (expected ${opts.expectedTurn}, got ${fresh.turn}).`,
+        );
+      }
       if (fresh.status !== "working") {
         throw new Error(
           `Refusing to interrupt "${fresh.address}": expected status "working", got "${fresh.status ?? "unknown"}".`,

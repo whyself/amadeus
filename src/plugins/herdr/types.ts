@@ -309,6 +309,7 @@ export interface HerdrChatView {
   readonly sessionId?: string;
   readonly messages: readonly HerdrChatMessage[];
   readonly hasMore: boolean;
+  readonly startIndex?: number;
   readonly fetchedAtMs: number;
 }
 
@@ -402,7 +403,7 @@ export interface HerdrPluginHandle {
   sendToAgent(
     target: string,
     text: string,
-    options?: { readonly waitMs?: number },
+    options?: { readonly waitMs?: number; readonly expectedTerminalInstanceId?: string },
     signal?: AbortSignal,
   ): Promise<HerdrSendResult>;
   respondBlocked(
@@ -418,7 +419,11 @@ export interface HerdrPluginHandle {
     },
     signal?: AbortSignal,
   ): Promise<{ readonly responded: boolean; readonly screenFingerprint: string }>;
-  interruptAgent(target: string, signal?: AbortSignal): Promise<void>;
+  interruptAgent(
+    target: string,
+    signal?: AbortSignal,
+    options?: { readonly expectedTerminalInstanceId?: string; readonly expectedTurn?: number },
+  ): Promise<void>;
   focusAgent(target: string, signal?: AbortSignal): Promise<{ readonly focused: boolean; readonly reason?: string }>;
   closeAgent(target: string, signal?: AbortSignal): Promise<{ readonly closed: boolean; readonly address: string }>;
   reconnect(signal?: AbortSignal): Promise<boolean>;

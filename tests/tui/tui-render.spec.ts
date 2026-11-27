@@ -656,6 +656,13 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
 
       await app.openOverlay("herdr");
       await testSetup.renderOnce();
+      const selectorFrame = testSetup.captureCharFrame();
+      expect(selectorFrame).toContain("claude-dev");
+      expect(selectorFrame).toContain("等待确认");
+
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(40);
+      await testSetup.renderOnce();
       const herdrFrame = testSetup.captureCharFrame();
       expect(herdrFrame).toContain("Allow tool execution: git status?");
       expect(herdrFrame).toContain("Y 允许(y)");
@@ -674,7 +681,8 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       });
 
       blockedPromptSnapshot = { ...blockedPromptSnapshot, complete: false };
-      await app.openOverlay("herdr");
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flushMicrotasks(40);
       await testSetup.renderOnce();
       const incompleteFrame = testSetup.captureCharFrame();
       expect(incompleteFrame).toContain("快照不完整");
@@ -693,7 +701,8 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
         screenFingerprint: "fp-long",
         complete: true,
       };
-      await app.openOverlay("herdr");
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flushMicrotasks(40);
       await testSetup.renderOnce();
       expect(testSetup.captureCharFrame()).toContain("超出当前窗口显示范围");
       testSetup.mockInput.pressKey("y");
@@ -707,36 +716,12 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
         foregroundPid: 1001,
         foregroundProgram: "claude",
         blocked: true,
-        text: [
-          "permissioncheckwordone permissioncheckwordtwo permissioncheckwordthree permissioncheckwordfour permissioncheckwordfive",
-          "secondlinewordone secondlinewordtwo secondlinewordthree secondlinewordfour secondlinewordfive",
-          "thirdlinewordone thirdlinewordtwo thirdlinewordthree thirdlinewordfour TAIL_END_MARKER",
-        ].join("\n"),
-        screenFingerprint: "fp-wordwrap",
-        complete: true,
-      };
-      await app.openOverlay("herdr");
-      await testSetup.renderOnce();
-      const wrapFrame = testSetup.captureCharFrame();
-      if (!wrapFrame.includes("TAIL_END_MARKER")) {
-        expect(wrapFrame).toContain("超出当前窗口显示范围");
-        testSetup.mockInput.pressKey("y");
-        await flushMicrotasks();
-        expect(respondCalls).toHaveLength(1);
-      }
-
-      blockedPromptSnapshot = {
-        address: "dev-1",
-        terminalInstanceId: "inst-1",
-        turn: 2,
-        foregroundPid: 1001,
-        foregroundProgram: "claude",
-        blocked: true,
         text: "a\tb\tc\td\te\tf\tg\th\tTAB_TAIL_MARKER",
         screenFingerprint: "fp-tabs",
         complete: true,
       };
-      await app.openOverlay("herdr");
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flushMicrotasks(40);
       await testSetup.renderOnce();
       expect(testSetup.captureCharFrame()).toContain("TAB_TAIL_MARKER");
 
@@ -751,11 +736,12 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
         screenFingerprint: "fp-A",
         complete: true,
       };
-      await app.openOverlay("herdr");
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flushMicrotasks(40);
       testSetup.mockInput.pressKey("b");
       await flushMicrotasks();
-      expect(app.getState().overlay?.inputMode).toBe("herdr_blocked_reply");
-      expect(app.getState().overlay?.herdrReplyTarget?.screenFingerprint).toBe("fp-A");
+      expect(app.getState().focusLayer).toBe("herdr_blocked_reply");
+      expect(app.getState().herdrSession?.blockedReplyTarget?.screenFingerprint).toBe("fp-A");
 
       blockedPromptSnapshot = {
         address: "dev-1",
@@ -770,11 +756,10 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       };
       host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
       await flushMicrotasks(40);
-      expect(app.getState().overlay?.inputMode).toBeNull();
-      expect(app.getState().overlay?.herdrReplyTarget).toBeNull();
+      expect(app.getState().focusLayer).toBe("herdr_blocked");
+      expect(app.getState().herdrSession?.blockedReplyTarget).toBeNull();
       expect(respondCalls).toHaveLength(1);
 
-      await app.openOverlay("herdr");
       testSetup.mockInput.pressKey("b");
       await flushMicrotasks();
       await testSetup.mockInput.typeText("yes");
@@ -788,6 +773,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
 
       testSetup.mockInput.pressEscape();
       await flushMicrotasks(120);
+      expect(app.getState().herdrSession).toBeNull();
 
       await app.openOverlay("scheduler");
       await testSetup.renderOnce();

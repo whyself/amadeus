@@ -1,6 +1,8 @@
 import { TUI_LAYOUT } from "../design/tokens.ts";
+import { isHerdrSessionWorking } from "../state/herdr-session.ts";
 import { isHostBusy } from "../state/reducer.ts";
 import type { TuiOverlayKind, TuiState } from "../state/types.ts";
+import { arbitrateHerdrSessionKeyPress } from "./herdr-arbiter.ts";
 
 export interface ArbiterKeyInput {
   readonly name: string;
@@ -56,7 +58,19 @@ export type TuiKeyIntent =
   | { readonly kind: "overlay_input_char"; readonly char: string }
   | { readonly kind: "overlay_input_backspace" }
   | { readonly kind: "overlay_input_cancel" }
-  | { readonly kind: "overlay_input_submit" };
+  | { readonly kind: "overlay_input_submit" }
+  | { readonly kind: "herdr_exit_session" }
+  | { readonly kind: "herdr_focus_window" }
+  | { readonly kind: "herdr_refresh" }
+  | { readonly kind: "herdr_load_older" }
+  | { readonly kind: "herdr_focus_toggle_blocked" }
+  | { readonly kind: "herdr_blocked_quick_key"; readonly key: string }
+  | { readonly kind: "herdr_blocked_enter_reply" }
+  | { readonly kind: "herdr_blocked_reply_char"; readonly char: string }
+  | { readonly kind: "herdr_blocked_reply_backspace" }
+  | { readonly kind: "herdr_blocked_reply_clear" }
+  | { readonly kind: "herdr_blocked_reply_cancel" }
+  | { readonly kind: "herdr_blocked_reply_submit" };
 
 function isPrintableSequence(key: ArbiterKeyInput): boolean {
   if (key.ctrl || key.meta) return false;
@@ -67,10 +81,19 @@ function isPrintableSequence(key: ArbiterKeyInput): boolean {
 export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): TuiKeyIntent {
   const { state } = ctx;
   const name = key.name.toLowerCase();
-  const busy = isHostBusy(state);
+  const busy =
+    state.herdrSession !== null
+      ? isHerdrSessionWorking(state.herdrSession)
+      : isHostBusy(state);
   const composerEmpty = ctx.composerText.length === 0;
 
   if (key.ctrl && name === "c") {
+    if (
+      state.focusLayer === "herdr_blocked_reply" &&
+      (state.herdrSession?.blockedReplyDraft.length ?? 0) > 0
+    ) {
+      return { kind: "herdr_blocked_reply_clear" };
+    }
     if (!composerEmpty) {
       return { kind: "clear_composer" };
     }
@@ -111,6 +134,10 @@ export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): Tu
       return { kind: "overlay_action", action: name };
     }
     return { kind: "noop" };
+  }
+
+  if (state.herdrSession !== null) {
+    return arbitrateHerdrSessionKeyPress(key, ctx);
   }
 
   if (state.focusLayer === "approval_reason" && state.pendingApprovals.length > 0) {

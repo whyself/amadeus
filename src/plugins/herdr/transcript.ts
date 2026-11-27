@@ -1153,6 +1153,7 @@ export class HerdrTranscriptMapper {
       sessionId: resolvedBinding.sessionId,
       messages: sliced,
       hasMore: startIdx > 0,
+      startIndex: startIdx,
       fetchedAtMs,
     };
   }

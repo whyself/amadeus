@@ -2,12 +2,16 @@ import {
   bold,
   BoxRenderable,
   fg,
-  italic,
   TextRenderable,
 } from "@opentui/core";
 import type { MouseEvent, RenderContext, TextChunk } from "@opentui/core";
 import { TUI_GLYPHS, TUI_LAYOUT } from "../design/tokens.ts";
 import type { TuiThemeTokens } from "../design/tokens.ts";
+import {
+  formatHerdrCompactName,
+  getHerdrStatusMeta,
+} from "../state/herdr-session.ts";
+import { sanitizeSingleLine } from "../state/sanitize.ts";
 import type { TuiOverlayKind, TuiOverlayState, TuiState } from "../state/types.ts";
 import {
   createCenteredOverlayShell,
@@ -51,153 +55,7 @@ function truncateToColumns(text: string, maxCols: number): string {
   return `${out}…`;
 }
 
-function splitLongToken(token: string, maxCols: number): readonly string[] {
-  const out: string[] = [];
-  let cur = "";
-  let curWidth = 0;
-  for (const ch of token) {
-    const w = (ch.codePointAt(0) ?? 0) > 0xff ? 2 : 1;
-    if (cur.length > 0 && curWidth + w > maxCols) {
-      out.push(cur);
-      cur = ch;
-      curWidth = w;
-    } else {
-      cur += ch;
-      curWidth += w;
-    }
-  }
-  if (cur.length > 0) out.push(cur);
-  return out;
-}
-
-function expandTabsToSpaces(line: string, tabWidth = 4): string {
-  let out = "";
-  let col = 0;
-  for (const ch of line) {
-    if (ch === "\t") {
-      const spaces = tabWidth - (col % tabWidth);
-      out += " ".repeat(spaces);
-      col += spaces;
-    } else {
-      out += ch;
-      col += (ch.codePointAt(0) ?? 0) > 0xff ? 2 : 1;
-    }
-  }
-  return out;
-}
-
-export function wrapBlockedPromptLines(text: string, maxCols: number): readonly string[] {
-  const cols = Math.max(1, maxCols);
-  const out: string[] = [];
-  for (const rawLine of text.split("\n")) {
-    const expandedLine = expandTabsToSpaces(rawLine);
-    if (expandedLine.length === 0) {
-      out.push("");
-      continue;
-    }
-    const tokens = expandedLine.match(/\S+|\s+/g) ?? [expandedLine];
-    let cur = "";
-    let curWidth = 0;
-    for (const token of tokens) {
-      const tokenWidth = estimateDisplayWidth(token);
-      const isSpace = /^\s+$/.test(token);
-      if (curWidth === 0) {
-        if (tokenWidth <= cols) {
-          cur = token;
-          curWidth = tokenWidth;
-        } else {
-          const pieces = splitLongToken(token, cols);
-          for (let i = 0; i < pieces.length - 1; i++) {
-            out.push(pieces[i] ?? "");
-          }
-          cur = pieces[pieces.length - 1] ?? "";
-          curWidth = estimateDisplayWidth(cur);
-        }
-        continue;
-      }
-      if (curWidth + tokenWidth <= cols) {
-        cur += token;
-        curWidth += tokenWidth;
-        continue;
-      }
-      out.push(cur.trimEnd());
-      if (isSpace) {
-        cur = "";
-        curWidth = 0;
-      } else if (tokenWidth <= cols) {
-        cur = token;
-        curWidth = tokenWidth;
-      } else {
-        const pieces = splitLongToken(token, cols);
-        for (let i = 0; i < pieces.length - 1; i++) {
-          out.push(pieces[i] ?? "");
-        }
-        cur = pieces[pieces.length - 1] ?? "";
-        curWidth = estimateDisplayWidth(cur);
-      }
-    }
-    if (cur.length > 0) {
-      out.push(cur.trimEnd());
-    }
-  }
-  return out;
-}
-
-function formatCompactTerminalName(rawName: string): string {
-  const trimmed = rawName.trim();
-  if (trimmed.length === 0) return trimmed;
-  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("/")) {
-    const parts = trimmed.split(/[\\/]+/).filter(Boolean);
-    const leaf = parts[parts.length - 1];
-    if (leaf && leaf.length > 0) {
-      return leaf;
-    }
-  }
-  return trimmed;
-}
-
-function computeBlockedPromptViewport(
-  terminalWidth: number,
-  terminalHeight: number,
-): { readonly rightCols: number; readonly maxLines: number } {
-  const overlayCols = Math.min(
-    Math.max(
-      TUI_LAYOUT.minOverlayColumns,
-      Math.floor((terminalWidth * TUI_LAYOUT.overlayWidthPercent) / 100),
-    ),
-    Math.max(20, terminalWidth - 4),
-  );
-  const innerCols = overlayCols - 4;
-  const leftCols = Math.floor(innerCols * 0.42);
-  const rightCols = innerCols - leftCols - 4;
-  const overlayRows = Math.min(terminalHeight - 2, Math.floor(terminalHeight * 0.8));
-  const maxLines = overlayRows - 11;
-  return { rightCols, maxLines };
-}
-
-export function canRenderFullBlockedPrompt(
-  text: string,
-  terminalWidth: number,
-  terminalHeight: number,
-): boolean {
-  if (text.trim().length === 0) return false;
-  const { rightCols, maxLines } = computeBlockedPromptViewport(terminalWidth, terminalHeight);
-  if (rightCols < 12 || maxLines < 2) return false;
-  const wrapped = wrapBlockedPromptLines(text, rightCols);
-  return wrapped.length <= maxLines;
-}
-
-function getOverlayHintLine(
-  overlay: TuiOverlayState,
-  terminalWidth: number,
-  terminalHeight: number,
-): string {
-  if (overlay.inputMode === "herdr_send") {
-    return "输入消息后 Enter 发送  Esc 取消";
-  }
-  if (overlay.inputMode === "herdr_blocked_reply") {
-    return "输入弹窗回复后 Enter 发送  Esc 取消";
-  }
+function getOverlayHintLine(overlay: TuiOverlayState): string {
   if (overlay.inputMode === "scheduler_delete_confirm") {
     return "Enter 确认删除  Esc 取消";
   }
@@ -208,21 +66,8 @@ function getOverlayHintLine(
       return "↑↓ 选择  Space 切换开关  Esc 关闭";
     case "mcp":
       return "↑↓ 选择  L 登录  O 登出  R 重连  Space 连接/断开  Esc 关闭";
-    case "herdr": {
-      if (overlay.herdrBlockedPrompt?.blocked) {
-        const canDirect =
-          overlay.herdrBlockedPrompt.complete &&
-          canRenderFullBlockedPrompt(
-            overlay.herdrBlockedPrompt.text,
-            terminalWidth,
-            terminalHeight,
-          );
-        return canDirect
-          ? "Y 允许(y)  N 拒绝(n)  B 输入回复  G 切焦点  R 刷新  Esc 关闭"
-          : "提示未完整显示 · G 切原窗口处理  R 刷新  Esc 关闭";
-      }
-      return "Tab 切区域  ↑↓ 选择  PgUp 更早消息  I 发消息  X 打断  G 切焦点  D 关闭  R 重连  Esc 关闭";
-    }
+    case "herdr":
+      return "↑↓ 选择  Enter 进入全屏会话  G 切焦点  D 关闭  R 重连  Esc 关闭";
     case "scheduler":
       return overlay.schedulerDetailRule
         ? "D 删除  Esc 返回列表"
@@ -251,10 +96,11 @@ function addSelectableRow(
   left: string,
   right: string,
   rightColor: string,
+  unselectedBg?: string,
 ): void {
   const row = new BoxRenderable(ctx, {
     id,
-    backgroundColor: selected ? theme.human : theme.surface,
+    backgroundColor: selected ? theme.human : (unselectedBg ?? theme.surface),
     flexDirection: "row",
     justifyContent: "space-between",
     gap: 1,
@@ -304,7 +150,7 @@ export function buildOverlayRenderable(params: {
     title: OVERLAY_TITLES[overlay.kind],
     terminalWidth: params.terminalWidth,
     terminalHeight: params.terminalHeight,
-    hintLine: getOverlayHintLine(overlay, params.terminalWidth, params.terminalHeight),
+    hintLine: getOverlayHintLine(overlay),
   });
 
   if (overlay.statusLine) {
@@ -500,14 +346,14 @@ export function buildOverlayRenderable(params: {
         break;
       }
       const machineNames = ov.machines
-        .map((m) => `${m.name}${m.connected ? "" : "(离线)"}`)
+        .map((m) => `${sanitizeSingleLine(m.name, 32)}${m.connected ? "" : "(离线)"}`)
         .join(", ");
       body.add(
         new TextRenderable(ctx, {
           id: "ov-herdr-conn",
           content: styledLine([
             fg(ov.connected ? theme.success : theme.danger)(
-              ov.connected ? `${TUI_GLYPHS.notice} 已连接` : `${TUI_GLYPHS.notice} 未连接`,
+              ov.connected ? `${TUI_GLYPHS.notice} 调度核心已连接` : `${TUI_GLYPHS.notice} 调度核心未连接`,
             ),
             plainChunk("  "),
             fg(theme.inkSecondary)(machineNames || "无机器"),
@@ -516,241 +362,124 @@ export function buildOverlayRenderable(params: {
         }),
       );
 
-      const split = new BoxRenderable(ctx, {
-        id: "ov-herdr-split",
-        flexDirection: "row",
-        flexGrow: 1,
-        gap: 1,
-      });
-
-      const leftPane = new BoxRenderable(ctx, {
-        id: "ov-herdr-left",
-        width: "42%",
-        flexDirection: "column",
-        border: ["right"],
-        borderStyle: "single",
-        borderColor: overlay.herdrFocusArea === "list" ? theme.accent : theme.hairlineSoft,
-        paddingRight: 1,
-      });
       if (ov.terminals.length === 0) {
-        leftPane.add(
+        body.add(
           new TextRenderable(ctx, {
             id: "ov-herdr-none",
+            marginTop: 1,
             content: styledLine([fg(theme.inkMuted)("暂无活跃外部助手")]),
           }),
         );
-      } else {
-        const overlayCols = Math.min(
-          Math.max(
-            TUI_LAYOUT.minOverlayColumns,
-            Math.floor((params.terminalWidth * TUI_LAYOUT.overlayWidthPercent) / 100),
-          ),
-          Math.max(20, params.terminalWidth - 4),
-        );
-        const leftPaneCols = Math.floor((overlayCols - 4) * 0.42);
-        const rowInnerCols = Math.max(12, leftPaneCols - 4);
-        for (let i = 0; i < ov.terminals.length; i++) {
-          const term = ov.terminals[i];
-          if (!term) continue;
-          const badge = term.managedByCurrentSession ? "*" : "";
-          const shortName = formatCompactTerminalName(term.name);
-          const machineTag = term.machine !== "local" ? `@${term.machine}` : "";
-          const rawLabel = `${badge}${shortName}${machineTag}`;
-          const maxLabelCols = Math.max(6, rowInnerCols - estimateDisplayWidth(term.status) - 3);
-          const label = truncateToColumns(rawLabel, maxLabelCols);
-          const stColor =
-            term.status === "blocked"
-              ? theme.warning
-              : term.status === "error"
-                ? theme.danger
-                : term.status === "working"
-                  ? theme.accent
-                  : term.status === "done"
-                    ? theme.success
-                    : theme.inkMuted;
-          addSelectableRow(
-            ctx,
-            leftPane,
-            `ov-herdr-term-${i}`,
-            theme,
-            i === overlay.selectedIndex,
-            label,
-            term.status,
-            stColor,
-          );
-        }
+        break;
       }
 
-      const rightPane = new BoxRenderable(ctx, {
-        id: "ov-herdr-right",
-        flexGrow: 1,
-        flexDirection: "column",
-        gap: 0,
-      });
+      const overlayCols = Math.min(
+        Math.max(
+          TUI_LAYOUT.minOverlayColumns,
+          Math.floor((params.terminalWidth * TUI_LAYOUT.overlayWidthPercent) / 100),
+        ),
+        Math.max(20, params.terminalWidth - 4),
+      );
+      const overlayMaxHeight = Math.max(
+        10,
+        Math.floor((params.terminalHeight * TUI_LAYOUT.overlayMaxHeightPercent) / 100),
+      );
+      const maxVisible = Math.max(3, overlayMaxHeight - 9);
+      const total = ov.terminals.length;
+      const clampedIdx = Math.max(0, Math.min(overlay.selectedIndex, total - 1));
+      const startIdx = Math.max(
+        0,
+        Math.min(clampedIdx - Math.floor(maxVisible / 2), Math.max(0, total - maxVisible)),
+      );
+      const endIdx = Math.min(total, startIdx + maxVisible);
+      const hiddenAbove = startIdx;
+      const hiddenBelow = total - endIdx;
 
-      if (overlay.herdrBlockedPrompt?.blocked) {
-        const vp = computeBlockedPromptViewport(params.terminalWidth, params.terminalHeight);
-        const wrappedLines = wrapBlockedPromptLines(
-          overlay.herdrBlockedPrompt.text || "(空屏幕)",
-          Math.max(12, vp.rightCols),
-        );
-        const fitsViewport =
-          overlay.herdrBlockedPrompt.text.trim().length > 0 &&
-          vp.rightCols >= 12 &&
-          vp.maxLines >= 2 &&
-          wrappedLines.length <= vp.maxLines;
-        const visibleText =
-          vp.maxLines > 0
-            ? wrappedLines.slice(0, vp.maxLines).join("\n")
-            : (wrappedLines[0] ?? "");
-        const blockedBox = new BoxRenderable(ctx, {
-          id: "ov-herdr-blocked",
-          backgroundColor: theme.warningSoft,
-          paddingLeft: 1,
-          paddingRight: 1,
-          marginBottom: 1,
-          flexDirection: "column",
-          flexShrink: 0,
-        });
-        blockedBox.add(
+      if (hiddenAbove > 0) {
+        body.add(
           new TextRenderable(ctx, {
-            id: "ov-herdr-blocked-title",
-            content: styledLine([
-              bold(fg(theme.warning)(`${TUI_GLYPHS.approvalBar} 等待确认 · 原文`)),
-            ]),
-          }),
-        );
-        blockedBox.add(
-          new TextRenderable(ctx, {
-            id: "ov-herdr-blocked-body",
-            content: styledLine([fg(theme.ink)(visibleText)]),
+            id: "ov-herdr-more-above",
+            content: styledLine([fg(theme.inkMuted)(`  ↑ 上方还有 ${hiddenAbove} 个助手`)]),
             wrapMode: "none",
           }),
         );
-        if (!overlay.herdrBlockedPrompt.complete || !fitsViewport) {
-          blockedBox.add(
-            new TextRenderable(ctx, {
-              id: "ov-herdr-blocked-incomplete",
-              content: styledLine([
-                fg(theme.warning)(
-                  !overlay.herdrBlockedPrompt.complete
-                    ? "当前屏幕快照不完整，请按 G 切回原窗口亲自确认"
-                    : "提示内容超出当前窗口显示范围，请按 G 切回原窗口亲自确认",
-                ),
-              ]),
-              wrapMode: "word",
-            }),
-          );
-        }
-        rightPane.add(blockedBox);
       }
 
-      if (overlay.herdrLoading) {
-        rightPane.add(
-          new TextRenderable(ctx, {
-            id: "ov-herdr-loading",
-            content: styledLine([fg(theme.accent)("正在读取结构化聊天记录…")]),
-          }),
+      const rowInnerCols = Math.max(24, overlayCols - 6);
+      const activeAddr = params.state.herdrSession?.address ?? null;
+
+      for (let i = startIdx; i < endIdx; i++) {
+        const term = ov.terminals[i];
+        if (!term) continue;
+        const badge = term.managedByCurrentSession ? "*" : "";
+        const safeAddr = sanitizeSingleLine(term.address, 32);
+        const shortName = formatHerdrCompactName(term.name) || safeAddr;
+        const safeMachine = sanitizeSingleLine(term.machine, 24);
+        const machineTag = safeMachine !== "local" ? `@${safeMachine}` : "";
+        const safeAgent = term.agent ? sanitizeSingleLine(term.agent, 24) : "";
+        const agentTag = safeAgent ? ` · ${safeAgent}` : "";
+        const turnTag = term.turn > 0 ? ` · T${term.turn}` : "";
+        const activeTag = activeAddr === term.address ? " · 当前" : "";
+        const meta = getHerdrStatusMeta(term.status);
+        const statusText =
+          term.status === "blocked"
+            ? `${TUI_GLYPHS.approvalBar} ${meta.label}`
+            : meta.label;
+        const rawLabel = `${badge}${shortName}${machineTag}${agentTag}${turnTag}${activeTag}`;
+        const maxLabelCols = Math.max(10, rowInnerCols - estimateDisplayWidth(statusText) - 4);
+        const label = truncateToColumns(rawLabel, maxLabelCols);
+        const stColor =
+          term.status === "blocked"
+            ? theme.warning
+            : term.status === "error"
+              ? theme.danger
+              : term.status === "working"
+                ? theme.accent
+                : term.status === "done"
+                  ? theme.success
+                  : theme.inkMuted;
+        addSelectableRow(
+          ctx,
+          body,
+          `ov-herdr-term-${i}`,
+          theme,
+          i === clampedIdx,
+          label,
+          statusText,
+          stColor,
+          term.status === "blocked" ? theme.warningSoft : undefined,
         );
-      } else if (!overlay.herdrChat) {
-        rightPane.add(
-          new TextRenderable(ctx, {
-            id: "ov-herdr-pick",
-            content: styledLine([fg(theme.inkMuted)("选择左侧外部助手查看结构化聊天视图")]),
-          }),
-        );
-      } else if (!overlay.herdrChat.available) {
-        rightPane.add(
-          new TextRenderable(ctx, {
-            id: "ov-herdr-unavail",
-            content: styledLine([
-              fg(theme.warning)("请在原窗口查看（远端或暂未匹配本机对话记录），按 G 切换桌面焦点"),
-            ]),
-            wrapMode: "word",
-          }),
-        );
-      } else {
-        const chatLimit = overlay.herdrBlockedPrompt?.blocked ? 2 : 8;
-        const recent = overlay.herdrChat.messages.slice(-chatLimit);
-        if (overlay.herdrChat.hasMore) {
-          rightPane.add(
-            new TextRenderable(ctx, {
-              id: "ov-herdr-more",
-              content: styledLine([fg(theme.inkMuted)("↑ 按 PgUp 加载更早消息")]),
-            }),
-          );
-        }
-        for (let i = 0; i < recent.length; i++) {
-          const msg = recent[i];
-          if (!msg) continue;
-          if (msg.thinking) {
-            rightPane.add(
-              new TextRenderable(ctx, {
-                id: `ov-hc-th-${i}`,
-                content: styledLine([italic(fg(theme.inkMuted)(`思考 · ${msg.thinking.slice(0, 60)}`))]),
-                wrapMode: "word",
-              }),
-            );
-          }
-          for (let j = 0; j < msg.toolCalls.length; j++) {
-            const tc = msg.toolCalls[j];
-            if (!tc) continue;
-            rightPane.add(
-              new TextRenderable(ctx, {
-                id: `ov-hc-tc-${i}-${j}`,
-                content: styledLine([
-                  fg(tc.isError ? theme.danger : theme.success)(
-                    tc.isError ? TUI_GLYPHS.failure : TUI_GLYPHS.success,
-                  ),
-                  plainChunk(" "),
-                  fg(theme.inkSecondary)(tc.name),
-                  ...(tc.summary ? [plainChunk(" "), fg(theme.inkMuted)(tc.summary)] : []),
-                ]),
-                wrapMode: "word",
-              }),
-            );
-          }
-          if (msg.text.trim().length > 0) {
-            const rolePrefix = msg.role === "user" ? "› " : "";
-            const textColor = msg.role === "user" ? theme.accent : theme.ink;
-            rightPane.add(
-              new TextRenderable(ctx, {
-                id: `ov-hc-tx-${i}`,
-                content: styledLine([fg(textColor)(`${rolePrefix}${msg.text.slice(0, 240)}`)]),
-                wrapMode: "word",
-              }),
-            );
-          }
-        }
       }
 
-      if (overlay.inputMode === "herdr_send") {
-        rightPane.add(
+      if (hiddenBelow > 0) {
+        body.add(
           new TextRenderable(ctx, {
-            id: "ov-herdr-input",
-            content: styledLine([
-              fg(theme.accent)("发往该助手: "),
-              fg(theme.ink)(`${overlay.inputText}█`),
-            ]),
-            wrapMode: "word",
+            id: "ov-herdr-more-below",
+            content: styledLine([fg(theme.inkMuted)(`  ↓ 下方还有 ${hiddenBelow} 个助手`)]),
+            wrapMode: "none",
           }),
         );
-      } else if (overlay.inputMode === "herdr_blocked_reply") {
-        rightPane.add(
+      }
+
+      const selectedTerm = ov.terminals[clampedIdx];
+      if (selectedTerm) {
+        const safeSelectedAddr = sanitizeSingleLine(selectedTerm.address, 32);
+        const capabilityNote = selectedTerm.chatTranscriptSupported
+          ? "按 Enter 进入全屏沉浸式会话流（支持分页、原位确认与排队发送）"
+          : "远端或未适配本机对话流，按 Enter 进入主屏视图或按 G 切回原窗口";
+        body.add(
           new TextRenderable(ctx, {
-            id: "ov-herdr-blocked-input",
+            id: "ov-herdr-meta",
+            marginTop: 1,
             content: styledLine([
-              fg(theme.warning)("响应弹窗: "),
-              fg(theme.ink)(`${overlay.inputText}█`),
+              fg(selectedTerm.status === "blocked" ? theme.warning : theme.inkSecondary)(
+                `${safeSelectedAddr} · ${capabilityNote}`,
+              ),
             ]),
             wrapMode: "word",
           }),
         );
       }
-
-      split.add(leftPane);
-      split.add(rightPane);
-      body.add(split);
       break;
     }
 

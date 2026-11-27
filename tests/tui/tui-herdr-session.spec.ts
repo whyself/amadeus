@@ -1,0 +1,1007 @@
+import { describe, expect, test } from "bun:test";
+import { createTestRenderer } from "@opentui/core/testing";
+import type { PressureReliefResult } from "../../src/context/compaction.ts";
+import { emptyUsage } from "../../src/core/types.ts";
+import type {
+  CommandMeta,
+  CommandResult,
+  EnqueueTriggerInput,
+  HostEvent,
+  HostLifecycleStatus,
+  HostPlugin,
+  HostState,
+  HostSubscription,
+  PendingApprovalView,
+  PluginMeta,
+  RecentFileCandidate,
+  RegisteredPluginEventMeta,
+  SendMessageInput,
+  SendMessageReceipt,
+  SessionHost,
+  SubscribeOptions,
+  TriggerDeliveryReceipt,
+} from "../../src/host/types.ts";
+import type { PermissionMode } from "../../src/runtime/types.ts";
+import type { SessionEvent, SessionMetrics } from "../../src/session/types.ts";
+import { createTuiApp, createTuiPortRegistry } from "../../src/tui/app.ts";
+import { arbitrateKeyPress } from "../../src/tui/control/arbiter.ts";
+import type { TuiThemeId } from "../../src/tui/design/tokens.ts";
+import type {
+  HerdrBlockedPromptSnapshot,
+  HerdrChatEntry,
+  HerdrChatPage,
+  HerdrPort,
+  HerdrTerminalItem,
+  TuiClock,
+  TuiHistoryStore,
+  TuiPlatform,
+  TuiPreferences,
+  TuiPreferencesStore,
+} from "../../src/tui/ports/types.ts";
+import {
+  canRenderFullHerdrBlockedPrompt,
+  formatHerdrToolSummary,
+  mergeOlderHerdrMessages,
+  mergeRefreshedHerdrTail,
+  sortHerdrTerminals,
+} from "../../src/tui/state/herdr-session.ts";
+import {
+  createInitialTuiState,
+  reduceLocalAction,
+  selectFooterViewModel,
+} from "../../src/tui/state/reducer.ts";
+
+class ManualClock implements TuiClock {
+  private currentMs = 20_000;
+  private nextId = 1;
+  private readonly timers = new Map<
+    number,
+    { readonly fn: () => void; readonly everyMs: number | null; nextAt: number }
+  >();
+
+  now(): number {
+    return this.currentMs;
+  }
+
+  setInterval(fn: () => void, ms: number): () => void {
+    const id = this.nextId++;
+    this.timers.set(id, { fn, everyMs: ms, nextAt: this.currentMs + ms });
+    return () => {
+      this.timers.delete(id);
+    };
+  }
+
+  setTimeout(fn: () => void, ms: number): () => void {
+    const id = this.nextId++;
+    this.timers.set(id, { fn, everyMs: null, nextAt: this.currentMs + ms });
+    return () => {
+      this.timers.delete(id);
+    };
+  }
+}
+
+class MockHost implements SessionHost {
+  status: HostLifecycleStatus = "created";
+  permissionMode: PermissionMode = "default";
+  modelId = "claude-sonnet-4";
+  queuedTurns = 0;
+  pendingApprovals: PendingApprovalView[] = [];
+  history: SessionEvent[] = [];
+  commands: CommandMeta[] = [];
+  plugins: PluginMeta[] = [];
+  readonly sentMessages: SendMessageInput[] = [];
+  private readonly listeners = new Set<(event: HostEvent) => void>();
+
+  emit(event: HostEvent): void {
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
+
+  async start(): Promise<void> {
+    this.status = "ready";
+    this.emit({ type: "state_changed", prev: "starting", next: "ready" });
+  }
+
+  async stop(): Promise<void> {
+    this.status = "disposed";
+  }
+
+  getState(): HostState {
+    return {
+      sessionId: "main",
+      activeSegment: 1,
+      activeSegmentFile: "seg-0001.jsonl",
+      status: this.status,
+      queuedTurns: this.queuedTurns,
+      permissionMode: this.permissionMode,
+      prefixHash: null,
+      pendingPrefixRefresh: null,
+      modelId: this.modelId,
+      pendingApprovals: [...this.pendingApprovals],
+      tools: [],
+      commands: [...this.commands],
+      plugins: [...this.plugins],
+    };
+  }
+
+  async sendMessage(input: SendMessageInput): Promise<SendMessageReceipt> {
+    this.sentMessages.push(input);
+    return { turnId: `t-${this.sentMessages.length}`, queued: false };
+  }
+
+  async enqueueTrigger(_input: EnqueueTriggerInput): Promise<TriggerDeliveryReceipt> {
+    return { deliveryId: "d1", disposition: "buffered_for_coalesce" };
+  }
+
+  cancelPendingTriggers(): number {
+    return 0;
+  }
+
+  abort(): void {
+    this.status = "ready";
+    this.emit({ type: "state_changed", prev: "running", next: "ready" });
+  }
+
+  async compact(): Promise<PressureReliefResult> {
+    return { action: "none" };
+  }
+
+  setPermissionMode(mode: PermissionMode): void {
+    this.permissionMode = mode;
+  }
+
+  async runCommand(name: string): Promise<CommandResult> {
+    return { ok: true, output: name };
+  }
+
+  listCommands(): readonly CommandMeta[] {
+    return this.commands;
+  }
+
+  async listRecentFiles(): Promise<readonly RecentFileCandidate[]> {
+    return [];
+  }
+
+  listPlugins(): readonly PluginMeta[] {
+    return this.plugins;
+  }
+
+  listPluginEvents(): readonly RegisteredPluginEventMeta[] {
+    return [];
+  }
+
+  async loadPlugin(_plugin: HostPlugin): Promise<void> {
+    return;
+  }
+
+  async unloadPlugin(_name: string): Promise<boolean> {
+    return false;
+  }
+
+  async setPluginEnabled(): Promise<boolean> {
+    return true;
+  }
+
+  async getHistory(): Promise<readonly SessionEvent[]> {
+    return this.history;
+  }
+
+  async getFullHistory(): Promise<readonly SessionEvent[]> {
+    return this.history;
+  }
+
+  async getMetrics(): Promise<SessionMetrics> {
+    return {
+      totalUsage: emptyUsage(),
+      cacheHitRatio: 0,
+      turnCount: 0,
+      toolCallCount: 0,
+      toolErrorCount: 0,
+      hookBlockedCount: 0,
+    };
+  }
+
+  subscribe(listener: (event: HostEvent) => void, _options?: SubscribeOptions): HostSubscription {
+    this.listeners.add(listener);
+    return {
+      unsubscribe: () => {
+        this.listeners.delete(listener);
+      },
+    };
+  }
+}
+
+function makeStores(initialTheme: TuiThemeId = "paper"): {
+  readonly preferencesStore: TuiPreferencesStore;
+  readonly historyStore: TuiHistoryStore;
+} {
+  let prefs: TuiPreferences = { themeId: initialTheme };
+  let history: readonly string[] = [];
+  return {
+    preferencesStore: {
+      load: async () => prefs,
+      save: async (next) => {
+        prefs = next;
+      },
+    },
+    historyStore: {
+      load: async () => history,
+      save: async (entries) => {
+        history = entries;
+      },
+    },
+  };
+}
+
+function makePlatform(): TuiPlatform {
+  return {
+    openUrl: async () => true,
+    listWindowsRecentFiles: async () => [],
+    listPathCompletions: async () => [],
+    extractDroppedPaths: async () => [],
+    readClipboard: async () => ({}),
+  };
+}
+
+function makeTerminal(overrides: Partial<HerdrTerminalItem> & { readonly address: string }): HerdrTerminalItem {
+  return {
+    machine: "local",
+    name: overrides.address,
+    agent: "codex",
+    status: "idle",
+    state: "live",
+    turn: 1,
+    managedByCurrentSession: true,
+    chatTranscriptSupported: true,
+    ...overrides,
+  };
+}
+
+async function flush(waitMs = 20): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+}
+
+describe("Herdr 全屏会话纯函数与按键仲裁", () => {
+  test("按 blocked > working > error > done > idle 稳定排序并格式化工具摘要", () => {
+    const items: readonly HerdrTerminalItem[] = [
+      makeTerminal({ address: "t-idle", status: "idle" }),
+      makeTerminal({ address: "t-done", status: "done" }),
+      makeTerminal({ address: "t-err", status: "error" }),
+      makeTerminal({ address: "t-work", status: "working" }),
+      makeTerminal({ address: "t-block-1", status: "blocked" }),
+      makeTerminal({ address: "t-block-2", status: "blocked" }),
+    ];
+    expect(sortHerdrTerminals(items).map((t) => t.address)).toEqual([
+      "t-block-1",
+      "t-block-2",
+      "t-work",
+      "t-err",
+      "t-done",
+      "t-idle",
+    ]);
+
+    expect(
+      formatHerdrToolSummary({
+        name: "read_file",
+        summary: '{"path":"src/tui/app.ts"}',
+        resultSummary: "ok",
+        isError: false,
+      }),
+    ).toEqual({
+      name: "read_file",
+      detail: '{"path":"src/tui/app.ts"}',
+    });
+
+    expect(
+      formatHerdrToolSummary({
+        name: "run_tests",
+        summary: "bun test",
+        resultSummary: "1 failed",
+        isError: true,
+      }),
+    ).toEqual({
+      name: "run_tests",
+      detail: "bun test",
+      errorLine: "1 failed",
+    });
+  });
+
+  test("分页拼接去重、尾部刷新保留已加载历史与 blocked 视口校验", () => {
+    const older: readonly HerdrChatEntry[] = [
+      { id: "m1", role: "user", text: "old-1", toolCalls: [] },
+      { id: "m2", role: "assistant", text: "old-2", toolCalls: [] },
+    ];
+    const current: readonly HerdrChatEntry[] = [
+      { id: "m2", role: "assistant", text: "old-2", toolCalls: [] },
+      { id: "m3", role: "user", text: "cur-3", toolCalls: [] },
+    ];
+    const combined = mergeOlderHerdrMessages(older, current);
+    expect(combined.map((m) => m.id)).toEqual(["m1", "m2", "m3"]);
+
+    const latestTail: readonly HerdrChatEntry[] = [
+      { id: "m3", role: "user", text: "cur-3", toolCalls: [] },
+      { id: "m4", role: "assistant", text: "new-4", toolCalls: [] },
+    ];
+    const refreshed = mergeRefreshedHerdrTail(combined, latestTail, true);
+    expect(refreshed.preservedPrefix).toBe(true);
+    expect(refreshed.messages.map((m) => m.id)).toEqual(["m1", "m2", "m3", "m4"]);
+
+    const disjointTail: readonly HerdrChatEntry[] = [
+      { id: "m90", role: "user", text: "far-90", toolCalls: [] },
+      { id: "m91", role: "assistant", text: "far-91", toolCalls: [] },
+    ];
+    const disjoint = mergeRefreshedHerdrTail(combined, disjointTail, true);
+    expect(disjoint.preservedPrefix).toBe(false);
+    expect(disjoint.messages.map((m) => m.id)).toEqual(["m90", "m91"]);
+
+    expect(canRenderFullHerdrBlockedPrompt("Proceed? [y/N]", 100, 30)).toBe(true);
+    expect(canRenderFullHerdrBlockedPrompt("   ", 100, 30)).toBe(false);
+    expect(
+      canRenderFullHerdrBlockedPrompt(
+        Array.from({ length: 30 }, (_, i) => `row ${i}`).join("\n"),
+        100,
+        30,
+      ),
+    ).toBe(false);
+    expect(canRenderFullHerdrBlockedPrompt("Proceed? [y/N]", 30, 10)).toBe(false);
+  });
+
+  test("Herdr 视角按键仲裁与主会话草稿无损保存恢复", () => {
+    const hostState = new MockHost().getState();
+    let state = createInitialTuiState({ hostState });
+    state = reduceLocalAction(state, {
+      type: "herdr_session",
+      action: {
+        type: "enter_session",
+        terminal: makeTerminal({ address: "dev-1", name: "codex-a", status: "working" }),
+        savedMainComposer: {
+          text: "main draft",
+          foldedPastes: [],
+          inputHistoryCursor: 0,
+          inputHistoryStash: "unsent stash",
+        },
+      },
+    });
+
+    const footer = selectFooterViewModel(state, 1000);
+    expect(footer.herdrSessionLabel).toBe("herdr · codex-a · 运行中 · /back 返回主会话");
+    expect(footer.brandTone).toBe("running");
+
+    expect(
+      arbitrateKeyPress(
+        { name: "escape", ctrl: false, meta: false, shift: false },
+        {
+          state,
+          composerText: "",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "abort_turn" });
+
+    state = reduceLocalAction(state, {
+      type: "herdr_session",
+      action: {
+        type: "sync_terminal",
+        terminal: makeTerminal({ address: "dev-1", name: "codex-a", status: "idle" }),
+      },
+    });
+    expect(
+      arbitrateKeyPress(
+        { name: "escape", ctrl: false, meta: false, shift: false },
+        {
+          state,
+          composerText: "",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "herdr_exit_session" });
+
+    state = reduceLocalAction(state, {
+      type: "herdr_session",
+      composerEmpty: true,
+      action: {
+        type: "set_blocked_prompt",
+        prompt: {
+          address: "dev-1",
+          terminalInstanceId: "inst-1",
+          turn: 1,
+          blocked: true,
+          text: "1) Allow once\n2) Allow all",
+          screenFingerprint: "fp-menu",
+          complete: true,
+        },
+      },
+    });
+    expect(state.focusLayer).toBe("herdr_blocked");
+    expect(
+      arbitrateKeyPress(
+        { name: "2", ctrl: false, meta: false, shift: false, sequence: "2" },
+        {
+          state,
+          composerText: "",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "herdr_blocked_quick_key", key: "2" });
+
+    state = reduceLocalAction(state, {
+      type: "herdr_session",
+      action: {
+        type: "apply_chat_refresh",
+        page: {
+          address: "dev-1",
+          sessionId: "sess-a",
+          available: true,
+          messages: [
+            { id: "codex_1", role: "user", text: "old-1", toolCalls: [] },
+            { id: "codex_2", role: "assistant", text: "old-2", toolCalls: [] },
+          ],
+          hasMore: false,
+          startIndex: 0,
+        },
+        blockedPrompt: null,
+        loadedLimit: 40,
+      },
+    });
+    state = reduceLocalAction(state, {
+      type: "herdr_session",
+      action: {
+        type: "apply_chat_refresh",
+        page: {
+          address: "dev-1",
+          sessionId: "sess-b",
+          available: true,
+          messages: [{ id: "codex_2", role: "assistant", text: "new-2", toolCalls: [] }],
+          hasMore: true,
+          startIndex: 10,
+        },
+        blockedPrompt: null,
+        loadedLimit: 40,
+      },
+    });
+    expect(state.herdrSession?.transcriptSessionId).toBe("sess-b");
+    expect(state.herdrSession?.messages.map((m) => m.text)).toEqual(["new-2"]);
+    expect(state.herdrSession?.hasMore).toBe(true);
+    expect(state.herdrSession?.oldestIndex).toBe(10);
+
+    state = reduceLocalAction(state, {
+      type: "herdr_session",
+      action: { type: "exit_session" },
+    });
+    expect(state.herdrSession).toBeNull();
+    expect(state.savedMainComposer).toBeNull();
+  });
+});
+
+describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
+  test("轻量选择器排序切入全屏流、Markdown 无截断渲染、上滑分页加载与远端提示", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 30 });
+    const clock = new ManualClock();
+    const host = new MockHost();
+    const { preferencesStore, historyStore } = makeStores("paper");
+    const platform = makePlatform();
+
+    const longMarkdownTail = "LONG_MARKDOWN_TAIL_ANCHOR_OVER_300_CHARS";
+    const longAssistantText = `${"这是一段完整的助手分析说明，不会在 240 字符处被硬截断。".repeat(12)}\n\n- 要点一\n- ${longMarkdownTail}`;
+
+    const allMessages: readonly HerdrChatEntry[] = [
+      { id: "h-1", role: "user", text: "EARLIEST_HISTORY_PROMPT", toolCalls: [] },
+      { id: "h-2", role: "assistant", text: "EARLIEST_HISTORY_REPLY", toolCalls: [] },
+      { id: "h-3", role: "user", text: "最新问题", toolCalls: [] },
+      {
+        id: "h-4",
+        role: "assistant",
+        thinking: "先核对工具返回结果再组织回复",
+        toolCalls: [
+          { name: "read_file", summary: "src/tui/control/controller.ts", isError: false },
+        ],
+        text: longAssistantText,
+      },
+    ];
+
+    const readChatCalls: Array<{ readonly target: string; readonly limit?: number; readonly beforeIndex?: number }> = [];
+    const focusCalls: string[] = [];
+
+    const terminals: HerdrTerminalItem[] = [
+      makeTerminal({ address: "idle-1", name: "idle-worker", status: "idle" }),
+      makeTerminal({
+        address: "remote-1",
+        machine: "gpu-box",
+        name: "remote-worker",
+        status: "done",
+        chatTranscriptSupported: false,
+      }),
+      makeTerminal({ address: "block-1", name: "blocked-worker", status: "blocked", turn: 3 }),
+    ];
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        machines: [
+          { name: "local", connected: true },
+          { name: "gpu-box", connected: true },
+        ],
+        terminals,
+      }),
+      readChat: async (target, options): Promise<HerdrChatPage> => {
+        readChatCalls.push({
+          target,
+          ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+          ...(options?.beforeIndex !== undefined ? { beforeIndex: options.beforeIndex } : {}),
+        });
+        if (target === "remote-1") {
+          return {
+            address: target,
+            available: false,
+            reason: "remote_terminal",
+            messages: [],
+            hasMore: false,
+          };
+        }
+        if (options?.beforeIndex === 2) {
+          return {
+            address: target,
+            available: true,
+            messages: allMessages.slice(0, 2),
+            hasMore: false,
+            startIndex: 0,
+          };
+        }
+        return {
+          address: target,
+          available: true,
+          messages: allMessages.slice(2),
+          hasMore: true,
+          startIndex: 2,
+        };
+      },
+      readBlockedPrompt: async (target): Promise<HerdrBlockedPromptSnapshot> => ({
+        address: target,
+        terminalInstanceId: "inst-b1",
+        turn: 3,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      sendMessage: async () => undefined,
+      interrupt: async () => undefined,
+      focus: async (target) => {
+        focusCalls.push(target);
+        return { focused: true };
+      },
+      close: async () => undefined,
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await app.openOverlay("herdr");
+      await testSetup.renderOnce();
+      const selectorFrame = testSetup.captureCharFrame();
+      expect(selectorFrame).toContain("调度核心已连接");
+      expect(selectorFrame).toContain("gpu-box");
+      expect(selectorFrame.indexOf("blocked-worker")).toBeLessThan(
+        selectorFrame.indexOf("remote-worker"),
+      );
+      expect(selectorFrame.indexOf("remote-worker")).toBeLessThan(
+        selectorFrame.indexOf("idle-worker"),
+      );
+
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      await testSetup.renderOnce();
+      const sessionFrame = testSetup.captureCharFrame();
+      expect(app.getState().overlay).toBeNull();
+      expect(app.getState().herdrSession?.address).toBe("block-1");
+      expect(sessionFrame).toContain("herdr · blocked-worker");
+      expect(sessionFrame).toContain("/back 返回主会话");
+      expect(sessionFrame).toContain(longMarkdownTail);
+      expect(sessionFrame).toContain("read_file");
+      expect(sessionFrame).toContain("src/tui/control/controller.ts");
+      expect(sessionFrame).toContain("思考 ·");
+
+      testSetup.mockInput.pressKey("p", { ctrl: true });
+      await flush(40);
+      await testSetup.renderOnce();
+      expect(readChatCalls.some((c) => c.beforeIndex === 2)).toBe(true);
+      expect(app.getState().herdrSession?.messages.map((m) => m.id)).toEqual([
+        "h-1",
+        "h-2",
+        "h-3",
+        "h-4",
+      ]);
+      expect(app.getState().herdrSession?.hasMore).toBe(false);
+
+      await app.openOverlay("herdr");
+      testSetup.mockInput.pressArrow("down");
+      await flush();
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      await testSetup.renderOnce();
+      const remoteFrame = testSetup.captureCharFrame();
+      expect(remoteFrame).toContain("远端机器");
+      expect(remoteFrame).toContain("Alt+G");
+
+      testSetup.mockInput.pressKey("g", { meta: true });
+      await flush();
+      expect(focusCalls).toEqual(["remote-1"]);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("原位 blocked 数字键 1~9 快捷响应、working 排队/取回/自动投递/打断发送与切回主会话无损恢复", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 30, exitOnCtrlC: false });
+    const clock = new ManualClock();
+    const host = new MockHost();
+    host.history = [
+      {
+        id: "e1",
+        parentId: null,
+        seq: 1,
+        ts: "2026-11-27T00:00:00.000Z",
+        type: "user_message",
+        channel: "cli",
+        content: "MAIN_SESSION_USER_MSG",
+      },
+      {
+        id: "e2",
+        parentId: "e1",
+        seq: 2,
+        ts: "2026-11-27T00:00:01.000Z",
+        type: "assistant_message",
+        content: "MAIN_SESSION_REPLY_MSG",
+        stopReason: "stop",
+      },
+    ];
+
+    const { preferencesStore, historyStore } = makeStores("paper");
+    const platform = makePlatform();
+
+    let terminalStatus: "blocked" | "working" | "done" = "blocked";
+    const respondCalls: Array<{ readonly keys?: readonly string[]; readonly text?: string }> = [];
+    const sentToHerdr: string[] = [];
+    const interruptedAddrs: string[] = [];
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        machines: [{ name: "local", connected: true }],
+        terminals: [
+          makeTerminal({
+            address: "dev-9",
+            name: "codex-9",
+            status: terminalStatus,
+            turn: 4,
+          }),
+        ],
+      }),
+      readChat: async () => ({
+        address: "dev-9",
+        available: true,
+        messages: [{ id: "m1", role: "assistant", text: "请选择操作", toolCalls: [] }],
+        hasMore: false,
+        startIndex: 0,
+      }),
+      readBlockedPrompt: async () => ({
+        address: "dev-9",
+        terminalInstanceId: "inst-9",
+        turn: 4,
+        foregroundPid: 404,
+        foregroundProgram: "codex",
+        blocked: terminalStatus === "blocked",
+        text: "Select action:\n1) Run tests\n2) Apply patch\n3) Cancel",
+        screenFingerprint: "fp-choice",
+        complete: true,
+      }),
+      respondBlocked: async (_target, params) => {
+        respondCalls.push({
+          ...(params.keys ? { keys: params.keys } : {}),
+          ...(params.text ? { text: params.text } : {}),
+        });
+        terminalStatus = "working";
+        return { responded: true, screenFingerprint: params.expectedScreenFingerprint };
+      },
+      sendMessage: async (_target, text) => {
+        sentToHerdr.push(text);
+      },
+      interrupt: async (target) => {
+        interruptedAddrs.push(target);
+      },
+      focus: async () => ({ focused: true }),
+      close: async () => undefined,
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.mockInput.typeText("主会话未发草稿");
+      await flush();
+
+      await app.openOverlay("herdr");
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      await testSetup.renderOnce();
+      expect(app.getState().focusLayer).toBe("herdr_blocked");
+
+      testSetup.mockInput.pressKey("2");
+      await flush(40);
+      expect(respondCalls).toEqual([{ keys: ["2", "Enter"] }]);
+      expect(app.getState().herdrSession?.status).toBe("working");
+
+      await testSetup.mockInput.typeText("queued-step-1");
+      testSetup.mockInput.pressEnter();
+      await flush();
+      expect(app.getState().herdrQueues["local:dev-9"]).toHaveLength(1);
+      expect(sentToHerdr).toHaveLength(0);
+
+      testSetup.mockInput.pressArrow("up");
+      await flush();
+      expect(app.getState().herdrQueues["local:dev-9"]).toBeUndefined();
+      await testSetup.mockInput.typeText("-edited");
+      testSetup.mockInput.pressEnter();
+      await flush();
+      expect(app.getState().herdrQueues["local:dev-9"]?.[0]?.text).toBe("queued-step-1-edited");
+
+      terminalStatus = "done";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(60);
+      expect(sentToHerdr).toEqual(["queued-step-1-edited"]);
+      expect(app.getState().herdrQueues["local:dev-9"]).toBeUndefined();
+
+      terminalStatus = "working";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(40);
+      await testSetup.mockInput.typeText("urgent-override");
+      testSetup.mockInput.pressKey("g", { ctrl: true });
+      await flush(40);
+      expect(interruptedAddrs).toEqual(["dev-9"]);
+      expect(sentToHerdr).toEqual(["queued-step-1-edited", "urgent-override"]);
+
+      await testSetup.mockInput.typeText("queued-before-esc");
+      testSetup.mockInput.pressEnter();
+      await flush();
+      expect(app.getState().herdrQueues["local:dev-9"]).toHaveLength(1);
+      testSetup.mockInput.pressEscape();
+      await flush(120);
+      expect(interruptedAddrs).toEqual(["dev-9", "dev-9"]);
+      expect(app.getState().herdrQueues["local:dev-9"]).toBeUndefined();
+
+      testSetup.mockInput.pressKey("c", { ctrl: true });
+      await flush();
+      await testSetup.mockInput.typeText("/back");
+      await flush();
+      expect(app.getState().suggestMode).toBe("slash");
+      testSetup.mockInput.pressEnter();
+      await flush();
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      await testSetup.renderOnce();
+      expect(app.getState().herdrSession).toBeNull();
+      const restoredFrame = testSetup.captureCharFrame();
+      expect(restoredFrame).toContain("MAIN_SESSION_USER_MSG");
+      expect(restoredFrame).toContain("MAIN_SESSION_REPLY_MSG");
+      expect(restoredFrame).toContain("主会话未发草稿");
+      expect(restoredFrame).toContain("amadeus · claude-sonnet-4");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("Codex 复审回归：确认卡滚出视口禁响应、实例变更隔离旧队列、发拒不丢队列与 Tab/Ctrl+C/历史游标隔离", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24, exitOnCtrlC: false });
+    const clock = new ManualClock();
+    const host = new MockHost();
+    const { preferencesStore, historyStore } = makeStores("paper");
+    await historyStore.save(["main-history-entry"]);
+    const platform = makePlatform();
+
+    let instanceId = "inst-old";
+    let status: "blocked" | "working" | "done" = "blocked";
+    let rejectNextSend = true;
+    const respondCalls: string[] = [];
+    const sentMessages: Array<{ readonly text: string; readonly expectedInstanceId?: string }> = [];
+
+    const manyMessages: readonly HerdrChatEntry[] = Array.from({ length: 30 }, (_, i) => ({
+      id: `long-${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `History line ${i + 1}: detail context for scroll verification`,
+      toolCalls: [],
+    }));
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        machines: [{ name: "local", connected: true }],
+        terminals: [
+          makeTerminal({
+            address: "dev-r",
+            terminalInstanceId: instanceId,
+            name: "codex-r",
+            status,
+            turn: 2,
+          }),
+        ],
+      }),
+      readChat: async () => ({
+        address: "dev-r",
+        available: true,
+        messages: manyMessages,
+        hasMore: false,
+        startIndex: 0,
+      }),
+      readBlockedPrompt: async () => ({
+        address: "dev-r",
+        terminalInstanceId: instanceId,
+        turn: 2,
+        blocked: status === "blocked",
+        text: "Confirm deploy? [y/N]",
+        screenFingerprint: "fp-scroll-guard",
+        complete: true,
+      }),
+      respondBlocked: async (_target, params) => {
+        respondCalls.push(params.keys?.join("+") ?? params.text ?? "");
+        return { responded: true, screenFingerprint: params.expectedScreenFingerprint };
+      },
+      sendMessage: async (_target, text, _signal, options) => {
+        if (rejectNextSend) {
+          return { sent: false, reason: "busy right now" };
+        }
+        sentMessages.push({
+          text,
+          ...(options?.expectedTerminalInstanceId
+            ? { expectedInstanceId: options.expectedTerminalInstanceId }
+            : {}),
+        });
+        return { sent: true };
+      },
+      interrupt: async () => undefined,
+      focus: async () => ({ focused: true }),
+      close: async () => undefined,
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.mockInput.typeText("main-unsent-secret");
+      testSetup.mockInput.pressArrow("up");
+      await flush();
+
+      await app.openOverlay("herdr");
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      await testSetup.renderOnce();
+      expect(app.getState().focusLayer).toBe("herdr_blocked");
+      expect(app.getState().inputHistoryCursor).toBe(-1);
+
+      testSetup.mockInput.pressKey("HOME", { ctrl: true });
+      await flush();
+      expect(app.getState().herdrSession?.scrollPinnedBottom).toBe(false);
+      testSetup.mockInput.pressKey("y");
+      await flush();
+      expect(respondCalls).toHaveLength(0);
+
+      testSetup.mockInput.pressKey("END", { ctrl: true });
+      await flush();
+      expect(app.getState().herdrSession?.scrollPinnedBottom).toBe(true);
+
+      testSetup.mockInput.pressKey("b");
+      await flush();
+      await testSetup.mockInput.typeText("partial-reply");
+      await flush();
+      expect(app.getState().herdrSession?.blockedReplyDraft).toBe("partial-reply");
+      testSetup.mockInput.pressKey("c", { ctrl: true });
+      await flush();
+      expect(app.getState().herdrSession?.blockedReplyDraft).toBe("");
+      expect(app.getState().exitArmedUntilMs).toBeNull();
+      testSetup.mockInput.pressEscape();
+      await flush(120);
+      expect(app.getState().focusLayer).toBe("herdr_blocked");
+
+      testSetup.mockInput.pressTab();
+      await flush();
+      expect(app.getState().focusLayer).toBe("composer");
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(40);
+      expect(app.getState().focusLayer).toBe("composer");
+
+      testSetup.mockInput.pressArrow("down");
+      await flush();
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).not.toContain("main-unsent-secret");
+
+      status = "working";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(40);
+      await testSetup.mockInput.typeText("must-not-drop");
+      testSetup.mockInput.pressEnter();
+      await flush();
+      expect(app.getState().herdrQueues["inst-old"]).toHaveLength(1);
+
+      status = "done";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(60);
+      expect(sentMessages).toHaveLength(0);
+      expect(app.getState().herdrQueues["inst-old"]?.[0]?.text).toBe("must-not-drop");
+
+      rejectNextSend = false;
+      await testSetup.mockInput.typeText("second-in-order");
+      testSetup.mockInput.pressEnter();
+      await flush(60);
+      expect(sentMessages.map((m) => m.text)).toEqual(["must-not-drop", "second-in-order"]);
+
+      status = "working";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(40);
+      await testSetup.mockInput.typeText("stale-for-old-instance");
+      testSetup.mockInput.pressEnter();
+      await flush();
+
+      instanceId = "inst-reused-new";
+      status = "done";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(60);
+      expect(app.getState().herdrSession?.exited).toBe(true);
+      expect(sentMessages.map((m) => m.text)).toEqual(["must-not-drop", "second-in-order"]);
+
+      testSetup.mockInput.pressEscape();
+      await flush(120);
+      expect(app.getState().herdrSession).toBeNull();
+      expect(app.getState().inputHistoryCursor).toBe(0);
+      expect(app.getState().inputHistoryStash).toBe("main-unsent-secret");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+});
