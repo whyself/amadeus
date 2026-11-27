@@ -945,6 +945,7 @@ export type {
   HerdrPluginSnapshot,
   HerdrPolicyConfig,
   HerdrProgramEntry,
+  HerdrPutFileInput,
   HerdrPutParams,
   HerdrPutResult,
   HerdrReadScreenResult,

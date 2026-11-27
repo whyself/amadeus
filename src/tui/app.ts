@@ -245,6 +245,10 @@ export function bindHerdrPort(getHandle: () => HerdrPluginHandle | null): HerdrP
         complete: view.complete,
       };
     },
+    async putFile(target, input, signal) {
+      const res = await handle.putFileToAgent(target, input, signal);
+      return { path: res.path, bytes: res.bytes };
+    },
     respondBlocked: (target, params, signal) => handle.respondBlocked(target, params, signal),
     async sendMessage(target, text, signal, options) {
       const res = await handle.sendToAgent(

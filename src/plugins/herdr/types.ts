@@ -407,6 +407,19 @@ export interface HerdrPluginOptions {
   readonly onError?: (source: string, error: unknown) => void;
 }
 
+export type HerdrPutFileInput =
+  | {
+      readonly kind: "path";
+      readonly localPath: string;
+      readonly expectedTerminalInstanceId?: string;
+    }
+  | {
+      readonly kind: "bytes";
+      readonly filename: string;
+      readonly dataBase64: string;
+      readonly expectedTerminalInstanceId?: string;
+    };
+
 export interface HerdrPluginHandle {
   getSnapshot(): HerdrPluginSnapshot;
   readAgentChat(
@@ -415,6 +428,11 @@ export interface HerdrPluginHandle {
     signal?: AbortSignal,
   ): Promise<HerdrChatView>;
   readBlockedPrompt(target: string, signal?: AbortSignal): Promise<HerdrBlockedPromptView>;
+  putFileToAgent(
+    target: string,
+    input: HerdrPutFileInput,
+    signal?: AbortSignal,
+  ): Promise<HerdrPutResult & { readonly address: string }>;
   sendToAgent(
     target: string,
     text: string,

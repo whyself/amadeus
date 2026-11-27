@@ -1184,15 +1184,21 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
         action.action,
       );
       let nextFocus: TuiFocusLayer = state.focusLayer;
+      let nextAttachments = state.attachments;
       let nextFoldedPastes = state.foldedPastes;
       let nextHistoryCursor = state.inputHistoryCursor;
       let nextHistoryStash = state.inputHistoryStash;
 
       if (action.action.type === "enter_session") {
         nextFocus = "composer";
+        nextAttachments = [];
+        nextFoldedPastes = [];
         nextHistoryCursor = -1;
         nextHistoryStash = "";
       } else if (action.action.type === "exit_session") {
+        nextAttachments = state.savedMainComposer?.attachments
+          ? [...state.savedMainComposer.attachments]
+          : [];
         nextFoldedPastes = state.savedMainComposer ? state.savedMainComposer.foldedPastes : [];
         if (state.savedMainComposer && state.savedMainComposer.inputHistoryCursor >= 0) {
           const savedIdx = state.savedMainComposer.inputHistoryCursor;
@@ -1255,6 +1261,7 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
         herdrSession: reduced.herdrSession,
         herdrQueues: reduced.herdrQueues,
         savedMainComposer: reduced.savedMainComposer,
+        attachments: nextAttachments,
         foldedPastes: nextFoldedPastes,
         inputHistoryCursor: nextHistoryCursor,
         inputHistoryStash: nextHistoryStash,

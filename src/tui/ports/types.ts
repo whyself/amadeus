@@ -171,6 +171,19 @@ export interface HerdrBlockedPromptSnapshot {
   readonly complete: boolean;
 }
 
+export type HerdrPutAttachmentInput =
+  | {
+      readonly kind: "path";
+      readonly localPath: string;
+      readonly expectedTerminalInstanceId?: string;
+    }
+  | {
+      readonly kind: "bytes";
+      readonly filename: string;
+      readonly dataBase64: string;
+      readonly expectedTerminalInstanceId?: string;
+    };
+
 export interface HerdrPort {
   getOverview(): HerdrOverviewSnapshot;
   readChat(
@@ -179,6 +192,11 @@ export interface HerdrPort {
     signal?: AbortSignal,
   ): Promise<HerdrChatPage>;
   readBlockedPrompt(target: string, signal?: AbortSignal): Promise<HerdrBlockedPromptSnapshot>;
+  putFile?(
+    target: string,
+    input: HerdrPutAttachmentInput,
+    signal?: AbortSignal,
+  ): Promise<{ readonly path: string; readonly bytes: number }>;
   respondBlocked(
     target: string,
     params: {

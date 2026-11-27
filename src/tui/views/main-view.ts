@@ -1125,7 +1125,20 @@ export class TuiMainView {
     if (activeQueue.length > 0) {
       const latest = activeQueue[activeQueue.length - 1];
       const countSuffix = activeQueue.length > 1 ? ` (+${activeQueue.length - 1})` : "";
-      const preview = latest ? latest.text.replace(/\s+/g, " ").trim().slice(0, 64) : "";
+      const latestText = latest ? latest.text.replace(/\s+/g, " ").trim().slice(0, 64) : "";
+      const latestAttachments = latest?.attachments ?? [];
+      const attachmentTag =
+        latestAttachments.length === 0
+          ? ""
+          : latestAttachments.length === 1
+            ? `[${latestAttachments[0]!.label}]`
+            : `[${latestAttachments[0]!.label} +${latestAttachments.length - 1}]`;
+      const preview =
+        latestText.length > 0 && attachmentTag.length > 0
+          ? `${latestText} ${attachmentTag}`
+          : latestText.length > 0
+            ? latestText
+            : attachmentTag;
       this.queuePreviewText.visible = true;
       this.queuePreviewText.content = styledLine([
         fg(theme.inkMuted)(`${TUI_GLYPHS.queued} 排队 · ${preview}${countSuffix}`),
@@ -1134,11 +1147,7 @@ export class TuiMainView {
       this.queuePreviewText.visible = false;
     }
 
-    if (inHerdr) {
-      this.attachmentsRow.visible = false;
-    } else {
-      this.syncAttachments(state, theme);
-    }
+    this.syncAttachments(state, theme);
     this.syncSuggest(state, theme);
     this.syncFooter(state, theme, nowMs);
     this.syncOverlay(state, theme, nowMs);

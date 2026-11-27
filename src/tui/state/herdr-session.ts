@@ -8,7 +8,7 @@ import type {
   HerdrTerminalItem,
 } from "../ports/types.ts";
 import { sanitizeSingleLine, sanitizeUntrustedText } from "./sanitize.ts";
-import type { TuiFoldedPaste } from "./types.ts";
+import type { TuiFoldedPaste, TuiPendingAttachment } from "./types.ts";
 
 export const HERDR_CHAT_PAGE_SIZE = 40;
 export const HERDR_CHAT_MAX_LIMIT = 200;
@@ -16,15 +16,45 @@ export const HERDR_CHAT_MAX_LIMIT = 200;
 export interface HerdrQueuedMessage {
   readonly id: string;
   readonly text: string;
+  readonly attachments?: readonly TuiPendingAttachment[];
   readonly foldedPastes: readonly TuiFoldedPaste[];
 }
 
 export interface HerdrSavedMainComposer {
   readonly text: string;
+  readonly attachments?: readonly TuiPendingAttachment[];
   readonly foldedPastes: readonly TuiFoldedPaste[];
   readonly inputHistoryCursor: number;
   readonly inputHistoryStash: string;
   readonly inputHistoryEntry?: string;
+}
+
+export function buildHerdrClipboardFilename(mimeType: string, index: number): string {
+  const lower = mimeType.trim().toLowerCase();
+  const ext =
+    lower === "image/jpeg" || lower === "image/jpg"
+      ? ".jpg"
+      : lower === "image/webp"
+        ? ".webp"
+        : lower === "image/gif"
+          ? ".gif"
+          : ".png";
+  return `clipboard-${Math.max(1, index)}${ext}`;
+}
+
+export function formatHerdrMessageWithUploadedPaths(
+  text: string,
+  uploadedPaths: readonly string[],
+): string {
+  const cleanedPaths = uploadedPaths.map((p) => p.trim()).filter((p) => p.length > 0);
+  const trimmedText = text.trim();
+  if (cleanedPaths.length === 0) {
+    return trimmedText;
+  }
+  if (trimmedText.length === 0) {
+    return cleanedPaths.join("\n");
+  }
+  return `${trimmedText}\n\n${cleanedPaths.join("\n")}`;
 }
 
 export interface HerdrBlockedReplyTarget {
@@ -108,7 +138,12 @@ export type HerdrSessionAction =
   | { readonly type: "set_blocked_reply_draft"; readonly text: string }
   | { readonly type: "cancel_blocked_reply" }
   | { readonly type: "append_optimistic_user"; readonly message: HerdrOptimisticMessage }
-  | { readonly type: "enqueue_message"; readonly queueKey: string; readonly message: HerdrQueuedMessage }
+  | {
+      readonly type: "enqueue_message";
+      readonly queueKey: string;
+      readonly message: HerdrQueuedMessage;
+      readonly prepend?: boolean;
+    }
   | { readonly type: "pop_last_queued"; readonly queueKey: string }
   | { readonly type: "remove_queued_by_id"; readonly queueKey: string; readonly id: string }
   | { readonly type: "clear_queue"; readonly queueKey: string }
@@ -869,7 +904,9 @@ export function reduceHerdrSessionSlice(
         ...params,
         herdrQueues: {
           ...params.herdrQueues,
-          [action.queueKey]: [...existing, action.message],
+          [action.queueKey]: action.prepend
+            ? [action.message, ...existing]
+            : [...existing, action.message],
         },
       };
     }

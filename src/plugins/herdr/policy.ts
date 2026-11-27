@@ -411,20 +411,19 @@ export async function readVerifiedPutFileSnapshot(params: {
 }): Promise<VerifiedPutFileSnapshot> {
   const maxBytes = Math.min(params.policy?.maxPutBytes ?? MAX_PUT_FILE_BYTES, MAX_PUT_FILE_BYTES);
   const resolvedInput = path.resolve(params.filePath);
+  const effectivePathPolicy: PathPolicyConfig = params.pathPolicy ?? {};
 
   if (isOutboundSensitivePath(resolvedInput, params.policy?.extraOutboundDenyPaths)) {
     throw new Error(`Refusing to send sensitive local path "${resolvedInput}" to an external agent.`);
   }
-  if (params.pathPolicy) {
-    const preDecision = evaluatePathAccess(resolvedInput, "read", params.pathPolicy);
-    if (preDecision.decision !== "allow") {
-      throw new Error(`Path "${resolvedInput}" blocked by PathPolicy: ${preDecision.reason}`);
-    }
+  const preDecision = evaluatePathAccess(resolvedInput, "read", effectivePathPolicy);
+  if (preDecision.decision !== "allow") {
+    throw new Error(`Path "${resolvedInput}" blocked by PathPolicy: ${preDecision.reason}`);
   }
 
   const handle = await params.fileOpener.open(resolvedInput, {
     maxBytes,
-    ...(params.pathPolicy ? { pathPolicy: params.pathPolicy } : {}),
+    pathPolicy: effectivePathPolicy,
     ...(params.signal ? { signal: params.signal } : {}),
   });
 
@@ -438,8 +437,8 @@ export async function readVerifiedPutFileSnapshot(params: {
         `Resolved handle target "${finalPath}" is a sensitive local file and cannot be sent.`,
       );
     }
-    if (params.pathPolicy && !params.fileOpener.verifiesPathPolicy) {
-      const postDecision = evaluatePathAccess(finalPath, "read", params.pathPolicy);
+    if (!params.fileOpener.verifiesPathPolicy) {
+      const postDecision = evaluatePathAccess(finalPath, "read", effectivePathPolicy);
       if (postDecision.decision !== "allow") {
         throw new Error(`Resolved path "${finalPath}" blocked by PathPolicy: ${postDecision.reason}`);
       }

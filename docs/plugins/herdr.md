@@ -101,9 +101,10 @@ flowchart TB
 插件在建立通道后，先完成 `events.subscribe` 订阅再按机器拉取 `doc.get("herdr-app")`（并在机器重连时按连接代数重建文档版本基线），直接监听全部存活终端，将真实状态跃迁转化为两类对外发布（两类事件仅用于状态同步、用户提醒与外部触发器消费，插件本身绝不直接唤醒大模型）：
 
 1. **面向用户界面的跨通道提醒（`api.notify`）**
-   - **`action_required`**：任一终端状态跃迁至 `blocked`，标题与正文包含规范化地址/名称、所在机器与所属 Space，提醒用户查看或指示 Amadeus 协助处理；
-   - **`info`**：任一终端完成一个有效工作回合（由 `working` 跃迁至 `done`；因 `herdr-core` 的 `status` 与 `turn` 为独立事件，插件按单终端状态机关联两者次序并在短时间窗内去重）或正常退出（`finished` 且 `exit_code === 0`）；
-   - **`warning`**：任一终端跃迁至 `error`、非零退出、未知退出码或异常原因退出（按 `reason` 区分用户主动终止、错误退出、未知退出码与意外 `lost` / `restarted`）、或远端机器离线。
+   - **正式会话过滤与中文可读标题**：仅针对挂在活跃 Space 或由当前会话托管的终端发送面向用户的简洁简体中文提醒（优先展示 `[Space] 名称/标题`）；未挂在活跃 Space 且非当前会话托管的无头后台终端仅发布内部结构化事件，不向主对话流刷屏提醒。
+   - **`action_required`**：正式会话终端状态跃迁至 `blocked`，提示需要确认并引导按 `/herdr` 查看（远端机器附机器名）；
+   - **`info`**：正式会话终端完成一个有效工作回合（由 `working` 跃迁至 `done`；按单终端短时间窗去重）或正常退出（`finished` 且 `exit_code === 0`）；
+   - **`warning`**：正式会话终端跃迁至 `error`、非零退出、未知退出码或异常原因退出（`lost` / `restarted` 等）、或远端机器断开连接。
    - **防风暴与基线不变量**：首次建连快照、断线重连快照与 `missed` 重同步快照仅刷新本地基线，绝不将历史既有状态重放为通知；连接断开、远端离线或终端从镜像消失绝不结算为任务完成；`turn` 不单独作为刚投递任务已开始或已完成的凭证；跨通道历史与事件由宿主通道适配层按授权裁剪。
 
 2. **经宿主事件目录声明的静默结构化事件（`api.emitPluginEvent`）**
@@ -125,7 +126,7 @@ flowchart TB
    - 对远端机器或尚未适配日志格式的 Agent 返回 `available: false` 与原因，外壳提示并引导通过 `focusAgent` 在 `herdr-app` 中查看。
 3. **`blocked` 弹窗可见屏直显与外壳直通交互动作**：
    - `readBlockedPrompt(target, signal?)` 面向可信外壳在目标处于 `blocked` 状态时按需拉取当前可见屏正文（返回类型见 [types.ts](../../src/plugins/herdr/types.ts) 中的 `HerdrBlockedPromptView`）：查询全程使用局部终端快照且不覆写事件流镜像（避免吞掉后续 `herdr.agent_status_changed` 自动化事件）；先复核目标实时状态与存活受控 Agent 身份，仅在仍处于 `blocked` 时以固定 `terminal.read(lines: 0)` 读取当前可见屏并在读屏后再次复核同一终端实例、轮次、前台进程、受控 Agent 身份与 `blocked` 状态，对返回文本统一剥离 ANSI、孤立回车（CR）与 C1 控制字符并按同一份规范化文本计算屏幕指纹；缺少有效文本字段的畸形读屏响应直接报错，空白屏标记 `complete: false`；非 `blocked`、退化为裸壳或读屏期间发生实例/进程/轮次漂移时返回 `blocked: false`；未连接、请求超时、取消、机器错误或目标不存在时显式报错；不把不可信终端屏幕正文放入面向自动化订阅的 `herdr.agent_status_changed` 事件载荷；
-   - 暴露 `sendToAgent`、`respondBlocked`（支持绑定展示时的 `expectedTerminalInstanceId`、`expectedTurn`、`expectedForegroundPid`、`expectedForegroundProgram` 与 `expectedScreenFingerprint`；若可见屏快照标记为不完整 `complete === false`、为空白屏，或重读后指纹/实例/轮次/前台进程漂移、离开 `blocked` 或退化为裸壳，一律拒绝发键/发文本并引导切回 `herdr-app` 亲自处理；因 `herdr-core` 写入 RPC 不带进程级原子条件断言，读屏后复核属于应用层缩窗保护）、`interruptAgent`、`focusAgent`、`closeAgent` 与 `reconnect` 方法，全部经由与工具层共享的执行内核处理；
+   - 暴露 `sendToAgent`、`putFileToAgent`（支持本机磁盘路径与内存图片字节两种输入：路径输入复用句柄绑定快照与 `PathPolicy` + 敏感外发路径黑名单 + 8 MiB 硬限，字节输入校验合法 Base64、净化文件名并硬限 8 MiB，经单终端串行队列与存活受控 Agent 及可选 `expectedTerminalInstanceId` 复核后通过 `terminal.put` 投递到本机或远端目标终端专属临时目录并返回落盘路径）、`respondBlocked`（支持绑定展示时的 `expectedTerminalInstanceId`、`expectedTurn`、`expectedForegroundPid`、`expectedForegroundProgram` 与 `expectedScreenFingerprint`；若可见屏快照标记为不完整 `complete === false`、为空白屏，或重读后指纹/实例/轮次/前台进程漂移、离开 `blocked` 或退化为裸壳，一律拒绝发键/发文本并引导切回 `herdr-app` 亲自处理；因 `herdr-core` 写入 RPC 不带进程级原子条件断言，读屏后复核属于应用层缩窗保护）、`interruptAgent`、`focusAgent`、`closeAgent` 与 `reconnect` 方法，全部经由与工具层共享的执行内核处理；
    - `HerdrPluginHandle` 绑定插件激活代数守卫：仅在 `setup()` 提交激活后可调用，插件停用或卸载时立即撤权拒绝新操作并按有界期限排空在途调用、关闭全部子进程与定时器。
 
 ### 组装在提示词中的内容

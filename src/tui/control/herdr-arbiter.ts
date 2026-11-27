@@ -86,6 +86,10 @@ export function arbitrateHerdrSessionKeyPress(
     return { kind: "herdr_load_older" };
   }
 
+  if (key.meta && name === "v") {
+    return { kind: "read_clipboard_image" };
+  }
+
   if ((key.ctrl && (name === "return" || name === "enter")) || (key.ctrl && name === "g")) {
     return { kind: "submit_interrupt" };
   }
@@ -100,6 +104,10 @@ export function arbitrateHerdrSessionKeyPress(
 
   if ((name === "return" || name === "enter") && !key.shift && !key.ctrl && !key.meta) {
     return { kind: "submit_or_queue" };
+  }
+
+  if (name === "backspace" && ctx.cursorAtStart && state.attachments.length > 0) {
+    return { kind: "remove_last_attachment" };
   }
 
   if (name === "up" && !key.ctrl && !key.meta) {

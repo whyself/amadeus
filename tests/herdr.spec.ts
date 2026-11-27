@@ -7,6 +7,7 @@ import {
   createDefaultSessionHost,
   createHerdrPluginWithHandle,
   createSchedulerPluginWithHandle,
+  HERDR_AGENT_EXITED_TOPIC,
   HERDR_AGENT_STATUS_CHANGED_TOPIC,
   HERDR_CLOSE_AGENT_TOOL_NAME,
   HERDR_FOCUS_AGENT_TOOL_NAME,
@@ -2228,6 +2229,291 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
         "unreachable",
       );
 
+      await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("HerdrPluginHandle.putFileToAgent 支持本地文件与内存字节上传并执行敏感路径、体积、Base64 与实例一致性校验", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-puthandle-"));
+    try {
+      const okFile = path.join(tmpDir, "diagram.png");
+      await writeFile(okFile, Buffer.from("png-binary-body"));
+      const secretFile = path.join(tmpDir, ".env");
+      await writeFile(secretFile, "API_KEY=secret", "utf8");
+
+      const backend = new MockHerdrCoreBackend();
+      backend.terminals.set("t-put", {
+        address: "t-put",
+        machine: "local",
+        agent: "codex",
+        cwd: tmpDir,
+        argv: ["codex", "--no-daemon"],
+        state: "live",
+        status: "idle",
+        turn: 1,
+        createdMs: 7_000,
+        labels: {},
+      });
+
+      const { plugin, handle } = createHerdrPluginWithHandle({
+        backend,
+        enableAppBridge: false,
+        programsJsonPath: path.join(tmpDir, "missing-programs.json"),
+      });
+      const scripted = createScriptedProvider([]);
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, scripted.provider, { plugins: [plugin] }),
+      );
+      await host.start();
+
+      const resPath = await handle.putFileToAgent("t-put", {
+        kind: "path",
+        localPath: okFile,
+        expectedTerminalInstanceId: "local:t-put:7000",
+      });
+      expect(resPath.address).toBe("t-put");
+      expect(resPath.bytes).toBe(Buffer.from("png-binary-body").length);
+      expect(backend.putCalls).toHaveLength(1);
+      expect(backend.putCalls[0]?.filename).toBe("diagram.png");
+
+      const rawBytes = Buffer.from("clipboard-png-payload");
+      const resBytes = await handle.putFileToAgent("t-put", {
+        kind: "bytes",
+        filename: "../evil\x1b[31m\\shot\t?.png",
+        dataBase64: rawBytes.toString("base64"),
+        expectedTerminalInstanceId: "local:t-put:7000",
+      });
+      expect(resBytes.bytes).toBe(rawBytes.length);
+      expect(backend.putCalls).toHaveLength(2);
+      expect(backend.putCalls[1]?.filename).toBe("shot_.png");
+      expect(backend.putCalls[1]?.dataBase64).toBe(rawBytes.toString("base64"));
+
+      const chromeLoginData = path.join(tmpDir, "Google", "Chrome", "User Data", "Default", "Login Data");
+      await mkdir(path.dirname(chromeLoginData), { recursive: true });
+      await writeFile(chromeLoginData, "sqlite-secret", "utf8");
+      await expectRejects(
+        handle.putFileToAgent("t-put", {
+          kind: "path",
+          localPath: chromeLoginData,
+          expectedTerminalInstanceId: "local:t-put:7000",
+        }),
+        /PathPolicy|sensitive|credential|denied/i,
+      );
+
+      await expectRejects(
+        handle.putFileToAgent("t-put", {
+          kind: "path",
+          localPath: secretFile,
+          expectedTerminalInstanceId: "local:t-put:7000",
+        }),
+        /sensitive|blocked|outbound|denied/i,
+      );
+
+      await expectRejects(
+        handle.putFileToAgent("t-put", {
+          kind: "bytes",
+          filename: "bad.png",
+          dataBase64: "not-valid-base64!!!",
+        }),
+        /base64/i,
+      );
+
+      await expectRejects(
+        handle.putFileToAgent("t-put", {
+          kind: "bytes",
+          filename: "empty.png",
+          dataBase64: "",
+        }),
+        /empty|base64/i,
+      );
+
+      await expectRejects(
+        handle.putFileToAgent("t-put", {
+          kind: "bytes",
+          filename: "huge.png",
+          dataBase64: Buffer.alloc(8 * 1024 * 1024 + 16, 1).toString("base64"),
+        }),
+        /limit|8 MiB|exceeds/i,
+      );
+
+      await expectRejects(
+        handle.putFileToAgent("t-put", {
+          kind: "bytes",
+          filename: "drift.png",
+          dataBase64: rawBytes.toString("base64"),
+          expectedTerminalInstanceId: "local:t-put:9999",
+        }),
+        /instance|restarted|changed/i,
+      );
+
+      expect(backend.putCalls).toHaveLength(2);
+      await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Herdr 用户通知中文文案、优先展示 [Space] 名称并屏蔽非活跃 Space 无头后台终端噪声", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-notify-"));
+    try {
+      const backend = new MockHerdrCoreBackend();
+      backend.machines = [
+        { name: "local", state: "connected", coreId: "core-mock-1" },
+        { name: "ubuntu24", state: "connected", coreId: "core-remote-1" },
+      ];
+      backend.spacesDoc = {
+        spaces: [
+          {
+            id: "sp-blog",
+            name: "blog",
+            tabs: [{ id: "tab-1", title: "前端联调", terminal: "t6q" }],
+          },
+        ],
+      };
+      backend.terminals.set("t6q", {
+        address: "t6q",
+        machine: "local",
+        name: "t6q",
+        agent: "codex",
+        cwd: tmpDir,
+        argv: ["codex", "--no-daemon"],
+        state: "live",
+        status: "working",
+        turn: 7,
+        createdMs: 1_000,
+        labels: {},
+      });
+      backend.terminals.set("t-headless", {
+        address: "t-headless",
+        machine: "local",
+        name: "review-tui-21",
+        agent: "codex",
+        cwd: tmpDir,
+        argv: ["codex", "--no-daemon"],
+        state: "live",
+        status: "working",
+        turn: 1,
+        createdMs: 2_000,
+        labels: {},
+      });
+      backend.terminals.set("ubuntu24/t-rem", {
+        address: "ubuntu24/t-rem",
+        machine: "ubuntu24",
+        name: "api-worker",
+        agent: "claude",
+        cwd: "/srv/api",
+        argv: ["claude"],
+        state: "live",
+        status: "idle",
+        turn: 2,
+        createdMs: 3_000,
+        labels: { "amadeus.managed": "true", "amadeus.session": "main" },
+      });
+
+      const { plugin, handle } = createHerdrPluginWithHandle({
+        backend,
+        enableAppBridge: false,
+        programsJsonPath: path.join(tmpDir, "missing-programs.json"),
+      });
+      const scripted = createScriptedProvider([]);
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, scripted.provider, { plugins: [plugin] }),
+      );
+
+      const notifications: Array<{ readonly level: string; readonly title: string; readonly body: string }> = [];
+      const pluginTopics: string[] = [];
+      const sub = host.subscribe((ev) => {
+        if (ev.type === "notification" && ev.notification.source === "herdr") {
+          notifications.push({
+            level: ev.notification.level,
+            title: ev.notification.title,
+            body: ev.notification.body,
+          });
+        }
+        if (ev.type === "plugin_event" && ev.source === "herdr") {
+          pluginTopics.push(ev.topic);
+        }
+      });
+
+      await host.start();
+      await new Promise((r) => setTimeout(r, 30));
+
+      backend.emit({ type: "terminal_status", address: "t-headless", status: "blocked" });
+      backend.emit({ type: "terminal_status", address: "t-headless", status: "done" });
+      backend.emit({ type: "terminal_status", address: "t-headless", status: "error", message: "boom" });
+      backend.emit({ type: "terminal_exited", address: "t-headless", reason: "exited", exitCode: 0 });
+      expect(notifications).toHaveLength(0);
+      expect(pluginTopics).toContain(HERDR_AGENT_STATUS_CHANGED_TOPIC);
+      expect(pluginTopics).toContain(HERDR_AGENT_EXITED_TOPIC);
+
+      backend.emit({ type: "terminal_status", address: "t6q", status: "working" });
+      const origGetTerminal = backend.getTerminal.bind(backend);
+      backend.getTerminal = async (addr) => {
+        const cur = await origGetTerminal(addr);
+        return cur && addr === "t6q" ? { ...cur, status: "done" } : cur;
+      };
+      await handle.putFileToAgent("t6q", {
+        kind: "bytes",
+        filename: "no-mirror-overwrite.png",
+        dataBase64: Buffer.from("ok").toString("base64"),
+      });
+      backend.getTerminal = origGetTerminal;
+
+      backend.emit({ type: "terminal_status", address: "t6q", status: "done" });
+      backend.emit({ type: "terminal_status", address: "t6q", status: "blocked" });
+      backend.emit({ type: "terminal_status", address: "t6q", status: "error", message: "编译失败\x1b[31m" });
+      backend.emit({ type: "terminal_exited", address: "t6q", reason: "exited", exitCode: 0 });
+      backend.emit({ type: "terminal_status", address: "ubuntu24/t-rem", status: "blocked" });
+      backend.emit({ type: "terminal_exited", address: "ubuntu24/t-rem", reason: "lost" });
+      backend.emit({
+        type: "machine_changed",
+        machines: [
+          { name: "local", state: "connected", coreId: "core-mock-1" },
+          { name: "ubuntu24", state: "unreachable", coreId: "core-remote-1" },
+        ],
+      });
+
+      expect(notifications).toEqual([
+        {
+          level: "info",
+          title: "[blog] 前端联调 已完成本轮回复",
+          body: "第 7 轮已完成",
+        },
+        {
+          level: "action_required",
+          title: "[blog] 前端联调 需要确认",
+          body: "等待权限确认或输入回复（按 /herdr 查看）",
+        },
+        {
+          level: "warning",
+          title: "[blog] 前端联调 出现异常",
+          body: "编译失败",
+        },
+        {
+          level: "info",
+          title: "[blog] 前端联调 已结束",
+          body: "正常退出",
+        },
+        {
+          level: "action_required",
+          title: "api-worker 需要确认",
+          body: "等待权限确认或输入回复（ubuntu24，按 /herdr 查看）",
+        },
+        {
+          level: "warning",
+          title: "api-worker 已结束",
+          body: "异常停止（连接丢失 · ubuntu24）",
+        },
+        {
+          level: "warning",
+          title: "远端机器 ubuntu24 已断开",
+          body: "连接状态变更为 不可达",
+        },
+      ]);
+
+      sub.unsubscribe();
       await host.stop();
     } finally {
       await rm(tmpDir, { recursive: true, force: true });

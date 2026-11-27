@@ -6,9 +6,11 @@ import type {
   TuiPortRegistry,
 } from "../ports/types.ts";
 import {
+  buildHerdrClipboardFilename,
   canRenderFullHerdrBlockedPrompt,
   computeHerdrBlockedViewport,
   formatHerdrCompactName,
+  formatHerdrMessageWithUploadedPaths,
   getHerdrQueueKey,
   HERDR_CHAT_MAX_LIMIT,
   HERDR_CHAT_PAGE_SIZE,
@@ -23,7 +25,7 @@ import type {
   HerdrSessionAction,
 } from "../state/herdr-session.ts";
 import { sanitizeSingleLine } from "../state/sanitize.ts";
-import type { TuiLocalAction, TuiState } from "../state/types.ts";
+import type { TuiLocalAction, TuiPendingAttachment, TuiState } from "../state/types.ts";
 
 export const HERDR_COMPENSATION_POLL_MS = 1_200;
 export const HERDR_POST_ACTION_POLL_WINDOW_MS = 20_000;
@@ -57,6 +59,8 @@ export class HerdrSessionController {
   private refreshSeq = 0;
   private readonly inFlightQueueKeys = new Set<string>();
   private readonly inFlightMessageIds = new Map<string, string>();
+  private readonly inFlightUploadingMessageIds = new Set<string>();
+  private readonly cancelledUploadMessageIds = new Set<string>();
   private readonly pausedQueueKeys = new Set<string>();
   private stopPollTimer: (() => void) | null = null;
   private pollUntilMs = 0;
@@ -70,6 +74,10 @@ export class HerdrSessionController {
   constructor(deps: HerdrSessionControllerDeps) {
     this.deps = deps;
     this.pollIntervalMs = Math.max(200, deps.pollIntervalMs ?? HERDR_COMPENSATION_POLL_MS);
+  }
+
+  getSessionVersion(): number {
+    return this.sessionVersion;
   }
 
   dispose(): void {
@@ -296,6 +304,7 @@ export class HerdrSessionController {
     const savedMainComposer = enteringFromMain
       ? {
           text: this.deps.getEditorText(),
+          attachments: [...state.attachments],
           foldedPastes: [...state.foldedPastes],
           inputHistoryCursor: state.inputHistoryCursor,
           inputHistoryStash: state.inputHistoryStash,
@@ -312,6 +321,7 @@ export class HerdrSessionController {
     this.deps.dispatchLocal({ type: "close_suggest" });
     this.deps.clearEditor();
     this.deps.dispatchLocal({ type: "clear_folded_pastes" });
+    this.deps.dispatchLocal({ type: "clear_attachments" });
     this.dispatchHerdr({
       type: "enter_session",
       terminal,
@@ -785,11 +795,17 @@ export class HerdrSessionController {
     }
   }
 
-  async handleSubmit(rawText: string, expandedText: string, interrupt: boolean): Promise<void> {
+  async handleSubmit(
+    rawText: string,
+    expandedText: string,
+    attachments: readonly TuiPendingAttachment[],
+    interrupt: boolean,
+  ): Promise<void> {
     const state = this.deps.getState();
     const session = state.herdrSession;
     const herdr = this.deps.ports.getHerdr();
     if (!session || !herdr) return;
+    if (expandedText.length === 0 && attachments.length === 0) return;
 
     if (session.exited) {
       this.deps.setTransientNote("该外部助手已退出，无法发送消息", 2500);
@@ -807,9 +823,11 @@ export class HerdrSessionController {
 
     const existingQueueLen = (state.herdrQueues[session.queueKey] ?? []).length;
     const foldedPastes = [...state.foldedPastes];
+    const submittedAttachments = [...attachments];
     this.deps.clearEditor();
     this.deps.dispatchLocal({ type: "close_suggest" });
     this.deps.dispatchLocal({ type: "clear_folded_pastes" });
+    this.deps.dispatchLocal({ type: "clear_attachments" });
     this.pausedQueueKeys.delete(session.queueKey);
 
     if (
@@ -822,6 +840,7 @@ export class HerdrSessionController {
         id: this.deps.nextSeq("hq"),
         text: rawText.trim(),
         foldedPastes,
+        ...(submittedAttachments.length > 0 ? { attachments: submittedAttachments } : {}),
       };
       this.dispatchHerdr({
         type: "enqueue_message",
@@ -834,25 +853,62 @@ export class HerdrSessionController {
       return;
     }
 
-    await this.runSerializedSend(session.queueKey, async () => {
-      await this.deliverToHerdr({
+    const ok = await this.runSerializedSend(session.queueKey, async () => {
+      return await this.deliverToHerdr({
         address: session.address,
         queueKey: session.queueKey,
         ...(session.terminalInstanceId ? { terminalInstanceId: session.terminalInstanceId } : {}),
         expectedTurn: session.turn,
         text: expandedText,
+        ...(submittedAttachments.length > 0 ? { attachments: submittedAttachments } : {}),
         interruptFirst: interrupt && isHerdrSessionWorking(session),
       });
     });
+
+    if (!ok && !this.deps.isDisposed()) {
+      const latestState = this.deps.getState();
+      if (
+        latestState.herdrSession?.queueKey === session.queueKey &&
+        this.deps.getEditorText().length === 0 &&
+        latestState.attachments.length === 0
+      ) {
+        for (const paste of foldedPastes) {
+          this.deps.dispatchLocal({ type: "add_folded_paste", paste });
+        }
+        for (const att of submittedAttachments) {
+          this.deps.dispatchLocal({ type: "add_attachment", item: att });
+        }
+        if (rawText.length > 0) {
+          this.deps.setEditorText(rawText, true);
+        }
+      } else {
+        this.pausedQueueKeys.add(session.queueKey);
+        const preserved: HerdrQueuedMessage = {
+          id: this.deps.nextSeq("hq"),
+          text: rawText.trim(),
+          foldedPastes,
+          ...(submittedAttachments.length > 0 ? { attachments: submittedAttachments } : {}),
+        };
+        this.dispatchHerdr({
+          type: "enqueue_message",
+          queueKey: session.queueKey,
+          message: preserved,
+          prepend: true,
+        });
+      }
+    }
   }
 
-  private async runSerializedSend(queueKey: string, task: () => Promise<void>): Promise<void> {
+  private async runSerializedSend(
+    queueKey: string,
+    task: () => Promise<boolean>,
+  ): Promise<boolean> {
     if (this.inFlightQueueKeys.has(queueKey)) {
-      return;
+      return false;
     }
     this.inFlightQueueKeys.add(queueKey);
     try {
-      await task();
+      return await task();
     } finally {
       this.inFlightQueueKeys.delete(queueKey);
       if (!this.deps.isDisposed() && !this.pausedQueueKeys.has(queueKey)) {
@@ -870,13 +926,60 @@ export class HerdrSessionController {
     readonly terminalInstanceId?: string;
     readonly expectedTurn?: number;
     readonly text: string;
+    readonly attachments?: readonly TuiPendingAttachment[];
     readonly interruptFirst: boolean;
+    readonly shouldAbortBeforeSend?: () => boolean;
+    readonly onUploadPhaseComplete?: () => void;
     readonly onDelivered?: () => void;
   }): Promise<boolean> {
     const herdr = this.deps.ports.getHerdr();
     if (!herdr) return false;
 
     try {
+      const uploadedPaths: string[] = [];
+      const attachments = params.attachments ?? [];
+      if (attachments.length > 0) {
+        if (!herdr.putFile) {
+          throw new Error("当前 Herdr 端口不支持上传文件附件");
+        }
+        let clipboardIndex = 0;
+        for (const item of attachments) {
+          if (params.shouldAbortBeforeSend?.()) {
+            return false;
+          }
+          const att = item.attachment;
+          const input =
+            att.kind === "image_data"
+              ? {
+                  kind: "bytes" as const,
+                  filename: buildHerdrClipboardFilename(att.image.mediaType, ++clipboardIndex),
+                  dataBase64: att.image.dataBase64,
+                  ...(params.terminalInstanceId
+                    ? { expectedTerminalInstanceId: params.terminalInstanceId }
+                    : {}),
+                }
+              : {
+                  kind: "path" as const,
+                  localPath: att.path,
+                  ...(params.terminalInstanceId
+                    ? { expectedTerminalInstanceId: params.terminalInstanceId }
+                    : {}),
+                };
+          const putRes = await herdr.putFile(params.address, input);
+          uploadedPaths.push(putRes.path);
+        }
+      }
+
+      if (params.shouldAbortBeforeSend?.()) {
+        return false;
+      }
+      params.onUploadPhaseComplete?.();
+
+      const finalText = formatHerdrMessageWithUploadedPaths(params.text, uploadedPaths);
+      if (finalText.trim().length === 0) {
+        return false;
+      }
+
       if (params.interruptFirst) {
         try {
           await herdr.interrupt(
@@ -898,7 +1001,7 @@ export class HerdrSessionController {
       }
       const res = await herdr.sendMessage(
         params.address,
-        params.text,
+        finalText,
         undefined,
         params.terminalInstanceId
           ? { expectedTerminalInstanceId: params.terminalInstanceId }
@@ -916,13 +1019,16 @@ export class HerdrSessionController {
       if (this.deps.getState().herdrSession?.queueKey === params.queueKey) {
         this.dispatchHerdr({
           type: "append_optimistic_user",
-          message: { id: this.deps.nextSeq("hopt"), text: params.text },
+          message: { id: this.deps.nextSeq("hopt"), text: finalText },
         });
         this.armPostActionPolling(HERDR_POST_ACTION_POLL_WINDOW_MS, true);
         await this.refreshActiveSession(this.sessionVersion, true);
       }
       return true;
     } catch (error) {
+      if (params.shouldAbortBeforeSend?.()) {
+        return false;
+      }
       const msg = sanitizeSingleLine(error instanceof Error ? error.message : String(error), 140);
       if (this.deps.getState().herdrSession?.queueKey === params.queueKey) {
         this.dispatchHerdr({ type: "set_error", errorLine: msg });
@@ -940,18 +1046,39 @@ export class HerdrSessionController {
 
     const queued = state.herdrQueues[session.queueKey] ?? [];
     const inFlightId = this.inFlightMessageIds.get(session.queueKey);
-    const returnable = inFlightId ? queued.filter((item) => item.id !== inFlightId) : queued;
+    const returnable = inFlightId
+      ? queued.filter(
+          (item) =>
+            item.id !== inFlightId || this.inFlightUploadingMessageIds.has(item.id),
+        )
+      : queued;
     if (returnable.length > 0) {
-      const mergedText = returnable.map((item) => item.text).join("\n");
+      const mergedText = returnable
+        .map((item) => item.text)
+        .filter((text) => text.length > 0)
+        .join("\n");
       const currentText = this.deps.getEditorText();
-      const combined = currentText.length > 0 ? `${mergedText}\n${currentText}` : mergedText;
+      const combined =
+        mergedText.length > 0 && currentText.length > 0
+          ? `${mergedText}\n${currentText}`
+          : mergedText.length > 0
+            ? mergedText
+            : currentText;
       for (const item of returnable) {
+        if (this.inFlightUploadingMessageIds.has(item.id)) {
+          this.cancelledUploadMessageIds.add(item.id);
+        }
         this.dispatchHerdr({ type: "remove_queued_by_id", queueKey: session.queueKey, id: item.id });
         for (const paste of item.foldedPastes) {
           this.deps.dispatchLocal({ type: "add_folded_paste", paste });
         }
+        for (const att of item.attachments ?? []) {
+          this.deps.dispatchLocal({ type: "add_attachment", item: att });
+        }
       }
-      this.deps.setEditorText(combined, true);
+      if (combined.length > 0) {
+        this.deps.setEditorText(combined, true);
+      }
     }
 
     try {
@@ -979,7 +1106,7 @@ export class HerdrSessionController {
     const state = this.deps.getState();
     const session = state.herdrSession;
     if (!session) return;
-    if (this.deps.getEditorText().length > 0) {
+    if (this.deps.getEditorText().length > 0 || state.attachments.length > 0) {
       this.deps.setTransientNote("输入框非空，请先清空后再取回排队消息", 2000);
       return;
     }
@@ -995,6 +1122,9 @@ export class HerdrSessionController {
     this.dispatchHerdr({ type: "pop_last_queued", queueKey: session.queueKey });
     for (const paste of last.foldedPastes) {
       this.deps.dispatchLocal({ type: "add_folded_paste", paste });
+    }
+    for (const att of last.attachments ?? []) {
+      this.deps.dispatchLocal({ type: "add_attachment", item: att });
     }
     this.deps.setEditorText(last.text, true);
   }
@@ -1018,8 +1148,11 @@ export class HerdrSessionController {
 
     await this.runSerializedSend(queueKey, async () => {
       const head = this.deps.getState().herdrQueues[queueKey]?.[0];
-      if (!head) return;
+      if (!head) return false;
       this.inFlightMessageIds.set(queueKey, head.id);
+      if (head.attachments && head.attachments.length > 0) {
+        this.inFlightUploadingMessageIds.add(head.id);
+      }
       try {
         let expanded = head.text;
         for (const paste of head.foldedPastes) {
@@ -1031,16 +1164,24 @@ export class HerdrSessionController {
           queueKey,
           ...(term.terminalInstanceId ? { terminalInstanceId: term.terminalInstanceId } : {}),
           text: expanded,
+          ...(head.attachments && head.attachments.length > 0 ? { attachments: head.attachments } : {}),
           interruptFirst: false,
+          shouldAbortBeforeSend: () => this.cancelledUploadMessageIds.has(head.id),
+          onUploadPhaseComplete: () => {
+            this.inFlightUploadingMessageIds.delete(head.id);
+          },
           onDelivered: () => {
             delivered = true;
             this.dispatchHerdr({ type: "remove_queued_by_id", queueKey, id: head.id });
           },
         });
-        if (!ok && !delivered) {
+        if (!ok && !delivered && !this.cancelledUploadMessageIds.has(head.id)) {
           this.pausedQueueKeys.add(queueKey);
         }
+        return ok;
       } finally {
+        this.inFlightUploadingMessageIds.delete(head.id);
+        this.cancelledUploadMessageIds.delete(head.id);
         if (this.inFlightMessageIds.get(queueKey) === head.id) {
           this.inFlightMessageIds.delete(queueKey);
         }

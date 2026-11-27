@@ -46,6 +46,7 @@ import {
   HERDR_SPAWN_AGENT_TOOL_NAME,
   HERDR_TOPOLOGY_CHANGED_TOPIC,
   HERDR_WAIT_AGENT_TOOL_NAME,
+  MAX_PUT_FILE_BYTES,
   MAX_WAIT_TIMEOUT_MS,
 } from "./types.ts";
 import type {
@@ -61,6 +62,8 @@ import type {
   HerdrPluginOptions,
   HerdrPluginSnapshot,
   HerdrProgramEntry,
+  HerdrPutFileInput,
+  HerdrPutResult,
   HerdrSendResult,
   HerdrSnapshotTerminalView,
   HerdrSpaceInfo,
@@ -217,6 +220,66 @@ function asNonEmptyString(value: unknown, label: string): string {
   return value.trim();
 }
 
+function stripAllControlChars(raw: string, replaceWith = ""): string {
+  const cleaned = stripAnsiAndControlChars(raw);
+  let out = "";
+  for (let i = 0; i < cleaned.length; i++) {
+    const code = cleaned.charCodeAt(i);
+    if (code < 32 || code === 127 || (code >= 0x80 && code <= 0x9f)) {
+      out += replaceWith;
+    } else {
+      out += cleaned[i]!;
+    }
+  }
+  return out;
+}
+
+function sanitizePutFilename(raw: string): string {
+  const cleaned = stripAllControlChars(raw).replaceAll("\\", "/");
+  const base = path.posix
+    .basename(cleaned)
+    .replace(/[<>:"/|?*]/g, "_")
+    .trim();
+  if (base.length === 0 || base === "." || base === "..") {
+    return "attachment.bin";
+  }
+  return base.slice(0, 120);
+}
+
+function formatExitReasonZh(reason: string): string {
+  switch (reason) {
+    case "lost":
+      return "连接丢失";
+    case "restarted":
+      return "实例重启";
+    case "killed":
+      return "已终止";
+    case "exited":
+      return "非正常退出";
+    default:
+      return "未知原因";
+  }
+}
+
+function formatMachineStateZh(state: string): string {
+  switch (state) {
+    case "unreachable":
+      return "不可达";
+    case "disconnected":
+      return "已断开";
+    case "connecting":
+      return "重连中";
+    case "connected":
+      return "已连接";
+    default: {
+      const cleaned = stripAllControlChars(state, " ").replace(/\s+/g, " ").trim();
+      return cleaned || "未知状态";
+    }
+  }
+}
+
+const BASE64_BODY_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
 export interface HerdrPluginBundle {
   readonly plugin: HostPlugin;
   readonly handle: HerdrPluginHandle;
@@ -337,13 +400,15 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     return out;
   };
 
-  const buildSnapshot = (): HerdrPluginSnapshot => {
-    const allSpaces = getAllSpaces();
+  const buildActiveSpaceByTerminal = (): Map<
+    string,
+    { readonly spaceId: string; readonly spaceName?: string; readonly tabName?: string }
+  > => {
     const activeSpaceByTerminal = new Map<
       string,
       { readonly spaceId: string; readonly spaceName?: string; readonly tabName?: string }
     >();
-    for (const space of allSpaces) {
+    for (const space of getAllSpaces()) {
       for (const tab of space.tabs) {
         const addrs =
           tab.terminalAddresses && tab.terminalAddresses.length > 0
@@ -362,6 +427,58 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         }
       }
     }
+    return activeSpaceByTerminal;
+  };
+
+  const resolveUserNotifyContext = (
+    terminal: HerdrTerminalInfo,
+  ): {
+    readonly shouldNotify: boolean;
+    readonly humanLabel: string;
+    readonly remoteMachine?: string;
+  } => {
+    const managedByCurrentSession =
+      terminal.labels["amadeus.managed"] === "true" &&
+      terminal.labels["amadeus.session"] === sessionId;
+    const activeSpace = buildActiveSpaceByTerminal().get(terminal.address);
+    const shouldNotify = activeSpace !== undefined || managedByCurrentSession;
+
+    const cleanField = (value: string | undefined): string =>
+      value ? stripAllControlChars(value, " ").replace(/\s+/g, " ").trim() : "";
+    const spaceName = cleanField(activeSpace?.spaceName);
+    const rawName = cleanField(terminal.name);
+    const tabName = cleanField(activeSpace?.tabName);
+    const title = cleanField(terminal.title);
+    const agent = cleanField(terminal.agent);
+    const address = cleanField(terminal.address) || "外部助手";
+    const primaryName =
+      (rawName && rawName !== address ? rawName : "") ||
+      tabName ||
+      title ||
+      agent ||
+      rawName ||
+      address;
+    const humanLabel =
+      spaceName.length > 0
+        ? primaryName === spaceName
+          ? `[${spaceName}]`
+          : `[${spaceName}] ${primaryName}`
+        : primaryName;
+    const cleanMachine = cleanField(terminal.machine);
+    const isRemote =
+      cleanMachine.length > 0 &&
+      cleanMachine !== "local" &&
+      cleanMachine !== cleanField(helloInfo?.coreName);
+    return {
+      shouldNotify,
+      humanLabel,
+      ...(isRemote ? { remoteMachine: cleanMachine } : {}),
+    };
+  };
+
+  const buildSnapshot = (): HerdrPluginSnapshot => {
+    const allSpaces = getAllSpaces();
+    const activeSpaceByTerminal = buildActiveSpaceByTerminal();
 
     const terminalViews: HerdrSnapshotTerminalView[] = [...terminals.values()].map((t) => {
       const managedByAmadeus = t.labels["amadeus.managed"] === "true";
@@ -465,13 +582,16 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     });
 
     if (!notifyUser) return;
-    const displayLabel = terminal.name ? `${terminal.name} (${terminal.address})` : terminal.address;
+    const notifyCtx = resolveUserNotifyContext(terminal);
+    if (!notifyCtx.shouldNotify) return;
 
     if (nextStatus === "blocked") {
       activeApi.notify({
         level: "action_required",
-        title: `Herdr agent "${displayLabel}" needs attention`,
-        body: `Agent on ${terminal.machine} entered blocked state (permission prompt or question).`,
+        title: `${notifyCtx.humanLabel} 需要确认`,
+        body: notifyCtx.remoteMachine
+          ? `等待权限确认或输入回复（${notifyCtx.remoteMachine}，按 /herdr 查看）`
+          : "等待权限确认或输入回复（按 /herdr 查看）",
         metadata: { address: terminal.address, machine: terminal.machine, status: nextStatus },
       });
     } else if (prevStatus === "working" && nextStatus === "done") {
@@ -481,16 +601,26 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         lastDoneNotifyAt.set(terminal.address, nowMs);
         activeApi.notify({
           level: "info",
-          title: `Herdr agent "${displayLabel}" finished turn`,
-          body: `Agent on ${terminal.machine} completed turn ${terminal.turn}.`,
+          title: `${notifyCtx.humanLabel} 已完成本轮回复`,
+          body: notifyCtx.remoteMachine
+            ? `第 ${terminal.turn} 轮已完成（${notifyCtx.remoteMachine}）`
+            : `第 ${terminal.turn} 轮已完成`,
           metadata: { address: terminal.address, machine: terminal.machine, turn: terminal.turn },
         });
       }
     } else if (nextStatus === "error") {
+      const cleanErr = terminal.statusMessage
+        ? stripAnsiAndControlChars(terminal.statusMessage).replace(/\s+/g, " ").trim()
+        : "";
       activeApi.notify({
         level: "warning",
-        title: `Herdr agent "${displayLabel}" error`,
-        body: stripAnsiAndControlChars(terminal.statusMessage ?? `Agent on ${terminal.machine} entered error state.`),
+        title: `${notifyCtx.humanLabel} 出现异常`,
+        body:
+          cleanErr.length > 0
+            ? cleanErr
+            : notifyCtx.remoteMachine
+              ? `运行中发生错误（${notifyCtx.remoteMachine}）`
+              : "运行中发生错误",
         metadata: { address: terminal.address, machine: terminal.machine, status: nextStatus },
       });
     }
@@ -770,21 +900,30 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
           if (isKeptLost) {
             emitTopologyChanged(gen);
           }
-          const label = updated.name ? `${updated.name} (${updated.address})` : updated.address;
-          if (event.reason === "exited" && event.exitCode === 0) {
-            activeApi?.notify({
-              level: "info",
-              title: `Herdr agent "${label}" exited`,
-              body: `Agent on ${updated.machine} exited cleanly (code 0).`,
-              metadata: { address: updated.address, reason: event.reason, exitCode: 0 },
-            });
-          } else if (event.reason !== "killed") {
-            activeApi?.notify({
-              level: "warning",
-              title: `Herdr agent "${label}" stopped (${event.reason})`,
-              body: `Agent on ${updated.machine} ended with reason=${event.reason}${event.exitCode !== undefined ? `, exitCode=${event.exitCode}` : ""}.`,
-              metadata: { address: updated.address, reason: event.reason },
-            });
+          const notifyCtx = resolveUserNotifyContext(updated);
+          if (notifyCtx.shouldNotify) {
+            if (event.reason === "exited" && event.exitCode === 0) {
+              activeApi?.notify({
+                level: "info",
+                title: `${notifyCtx.humanLabel} 已结束`,
+                body: notifyCtx.remoteMachine ? `正常退出（${notifyCtx.remoteMachine}）` : "正常退出",
+                metadata: { address: updated.address, reason: event.reason, exitCode: 0 },
+              });
+            } else if (event.reason !== "killed") {
+              const reasonZh = formatExitReasonZh(event.reason);
+              const reasonDetail =
+                event.exitCode !== undefined
+                  ? `${reasonZh}，退出码 ${event.exitCode}`
+                  : reasonZh;
+              activeApi?.notify({
+                level: "warning",
+                title: `${notifyCtx.humanLabel} 已结束`,
+                body: notifyCtx.remoteMachine
+                  ? `异常停止（${reasonDetail} · ${notifyCtx.remoteMachine}）`
+                  : `异常停止（${reasonDetail}）`,
+                metadata: { address: updated.address, reason: event.reason },
+              });
+            }
           }
           notifyWaiters();
         }
@@ -817,10 +956,13 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         for (const m of machines) {
           const prevState = prevMap.get(m.name);
           if (prevState === "connected" && m.state !== "connected") {
+            const cleanMachine =
+              stripAllControlChars(m.name, " ").replace(/\s+/g, " ").trim() || "远端机器";
+            const cleanState = formatMachineStateZh(m.state);
             activeApi?.notify({
               level: "warning",
-              title: `Herdr machine "${m.name}" disconnected`,
-              body: `Remote machine "${m.name}" state changed to ${m.state}.`,
+              title: `远端机器 ${cleanMachine} 已断开`,
+              body: `连接状态变更为 ${cleanState}`,
               metadata: { machine: m.name, state: m.state },
             });
           } else if (prevState !== "connected" && m.state === "connected") {
@@ -983,7 +1125,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     assertActive();
     const resolved = resolveTerminalFromMirror(target)?.address ?? target.trim();
     return serializeTerminalOp(resolved, async () => {
-      const fresh = await verifyLiveControlledAgent(resolved, signal);
+      const fresh = await fetchLiveControlledAgent(resolved, signal, false);
       if (
         opts?.expectedTerminalInstanceId !== undefined &&
         buildTerminalInstanceId(fresh) !== opts.expectedTerminalInstanceId
@@ -1118,7 +1260,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     assertActive();
     const resolved = resolveTerminalFromMirror(target)?.address ?? target.trim();
     return serializeTerminalOp(resolved, async () => {
-      const fresh = await verifyLiveControlledAgent(resolved, signal);
+      const fresh = await fetchLiveControlledAgent(resolved, signal, false);
       if (
         opts?.expectedTerminalInstanceId !== undefined &&
         buildTerminalInstanceId(fresh) !== opts.expectedTerminalInstanceId
@@ -1288,6 +1430,70 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     };
   };
 
+  const executePutFileToAgent = async (
+    target: string,
+    input: HerdrPutFileInput,
+    signal?: AbortSignal,
+  ): Promise<HerdrPutResult & { readonly address: string }> => {
+    assertActive();
+    const resolved = resolveTerminalFromMirror(target)?.address ?? target.trim();
+    const maxBytes = Math.min(options.policy?.maxPutBytes ?? MAX_PUT_FILE_BYTES, MAX_PUT_FILE_BYTES);
+
+    let filename: string;
+    let dataBase64: string;
+    if (input.kind === "path") {
+      const snapshot = await readVerifiedPutFileSnapshot({
+        filePath: input.localPath,
+        fileOpener: getFileOpener(),
+        ...(options.pathPolicy ? { pathPolicy: options.pathPolicy } : {}),
+        ...(options.policy ? { policy: options.policy } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      filename = sanitizePutFilename(snapshot.filename);
+      dataBase64 = snapshot.bytes.toString("base64");
+    } else {
+      const normalized = input.dataBase64.replace(/\s+/g, "");
+      const maxEncodedLen = Math.ceil(maxBytes / 3) * 4 + 4;
+      if (normalized.length === 0 || normalized.length > maxEncodedLen) {
+        throw new Error(`Attachment bytes exceed ${maxBytes} byte protocol limit or are empty.`);
+      }
+      if (normalized.length % 4 !== 0 || !BASE64_BODY_RE.test(normalized)) {
+        throw new Error("Attachment bytes must be valid base64 data.");
+      }
+      const bytes = Buffer.from(normalized, "base64");
+      if (bytes.length === 0 || bytes.length > maxBytes) {
+        throw new Error(`Attachment (${bytes.length} bytes) exceeds ${maxBytes} byte protocol limit.`);
+      }
+      filename = sanitizePutFilename(input.filename);
+      dataBase64 = bytes.toString("base64");
+    }
+
+    return serializeTerminalOp(resolved, async () => {
+      const fresh = await fetchLiveControlledAgent(resolved, signal, false);
+      if (
+        input.expectedTerminalInstanceId !== undefined &&
+        buildTerminalInstanceId(fresh) !== input.expectedTerminalInstanceId
+      ) {
+        throw new Error(
+          `Target terminal "${fresh.address}" changed instance before file delivery.`,
+        );
+      }
+      const res = await backend.putFile(
+        {
+          terminal: fresh.address,
+          filename,
+          dataBase64,
+        },
+        signal,
+      );
+      return {
+        address: fresh.address,
+        path: res.path,
+        bytes: res.bytes,
+      };
+    });
+  };
+
   const handle: HerdrPluginHandle = {
     getSnapshot: () => {
       assertActive();
@@ -1295,6 +1501,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     },
     readAgentChat: executeReadChat,
     readBlockedPrompt: executeReadBlockedPrompt,
+    putFileToAgent: executePutFileToAgent,
     sendToAgent: executeSendToAgent,
     respondBlocked: executeRespondBlocked,
     interruptAgent: executeInterruptAgent,

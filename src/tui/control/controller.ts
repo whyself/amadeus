@@ -1483,7 +1483,8 @@ export class TuiController {
     const expandedText = this.expandFoldedPastes(rawText).trim();
 
     if (this.state.herdrSession) {
-      if (expandedText.length === 0) return;
+      const attachments = [...this.state.attachments];
+      if (expandedText.length === 0 && attachments.length === 0) return;
       if (expandedText.startsWith("/")) {
         const spaceIdx = expandedText.indexOf(" ");
         const rawName = (spaceIdx === -1 ? expandedText.slice(1) : expandedText.slice(1, spaceIdx)).toLowerCase();
@@ -1507,8 +1508,10 @@ export class TuiController {
           return;
         }
       }
-      this.recordHistory(expandedText);
-      await this.herdrController.handleSubmit(rawText, expandedText, interrupt);
+      if (expandedText.length > 0) {
+        this.recordHistory(expandedText);
+      }
+      await this.herdrController.handleSubmit(rawText, expandedText, attachments, interrupt);
       return;
     }
 
@@ -2345,7 +2348,6 @@ export class TuiController {
   private handleEditorPaste(event: PasteEvent): void {
     const text = new TextDecoder("utf-8").decode(event.bytes);
     if (text.trim().length === 0) {
-      if (this.state.herdrSession !== null) return;
       event.preventDefault();
       void this.probeClipboardAttachments();
       return;
@@ -2371,12 +2373,20 @@ export class TuiController {
       return;
     }
 
-    if (this.state.herdrSession === null && looksLikeDroppedFilePathList(text)) {
+    if (looksLikeDroppedFilePathList(text)) {
       event.preventDefault();
       const beforeText = this.view.editor.plainText;
       const insertAt = this.getEditorCursorStringIndex();
+      const originSessionKey = this.state.herdrSession?.queueKey ?? null;
+      const originSessionVersion = this.herdrController.getSessionVersion();
       void this.platform.extractDroppedPaths(text).then((droppedPaths) => {
         if (this.disposed) return;
+        if (
+          (this.state.herdrSession?.queueKey ?? null) !== originSessionKey ||
+          this.herdrController.getSessionVersion() !== originSessionVersion
+        ) {
+          return;
+        }
         if (droppedPaths.length > 0) {
           for (const filePath of droppedPaths) {
             this.addFileAttachment(filePath);
@@ -2396,7 +2406,16 @@ export class TuiController {
   }
 
   private async probeClipboardAttachments(): Promise<void> {
+    const originSessionKey = this.state.herdrSession?.queueKey ?? null;
+    const originSessionVersion = this.herdrController.getSessionVersion();
     const clip = await this.platform.readClipboard();
+    if (this.disposed) return;
+    if (
+      (this.state.herdrSession?.queueKey ?? null) !== originSessionKey ||
+      this.herdrController.getSessionVersion() !== originSessionVersion
+    ) {
+      return;
+    }
     if (clip.error) {
       this.setTransientNote(clip.error, 3000);
       return;

@@ -28,7 +28,7 @@ import type { ModelProfileSummary } from "../../src/providers/models-config.ts";
 import type { ReasoningEffort } from "../../src/providers/types.ts";
 import type { PermissionMode } from "../../src/runtime/types.ts";
 import type { SessionEvent, SessionMetrics } from "../../src/session/types.ts";
-import { createTuiApp, createTuiPortRegistry } from "../../src/tui/app.ts";
+import { bindHerdrPort, createTuiApp, createTuiPortRegistry } from "../../src/tui/app.ts";
 import { arbitrateKeyPress } from "../../src/tui/control/arbiter.ts";
 import {
   HERDR_COMPENSATION_POLL_MS,
@@ -48,7 +48,9 @@ import type {
   TuiPreferencesStore,
 } from "../../src/tui/ports/types.ts";
 import {
+  buildHerdrClipboardFilename,
   canRenderFullHerdrBlockedPrompt,
+  formatHerdrMessageWithUploadedPaths,
   formatHerdrToolSummary,
   mergeOlderHerdrMessages,
   mergeRefreshedHerdrTail,
@@ -1185,7 +1187,7 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
     expect(readCount).toBe(1);
     expect(clock.activeTimerCount()).toBe(0);
 
-    await controller.handleSubmit("你好", "你好", false);
+    await controller.handleSubmit("你好", "你好", [], false);
     expect(state.herdrSession?.optimisticMessages.map((m) => m.text)).toEqual(["你好"]);
     expect(clock.activeTimerCount()).toBe(1);
 
@@ -1399,6 +1401,594 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
 
     controller.exitSession();
     expect(clock.activeTimerCount()).toBe(0);
+    controller.dispose();
+  });
+
+  test("Herdr 全屏会话附件纯函数、按键仲裁、草稿隔离、纯图直发、排队带图、失败防丢稿与防跨视角污染", async () => {
+    expect(buildHerdrClipboardFilename("image/png", 1)).toBe("clipboard-1.png");
+    expect(buildHerdrClipboardFilename("image/jpeg", 2)).toBe("clipboard-2.jpg");
+    expect(buildHerdrClipboardFilename("image/webp", 3)).toBe("clipboard-3.webp");
+    expect(buildHerdrClipboardFilename("image/gif", 4)).toBe("clipboard-4.gif");
+    expect(buildHerdrClipboardFilename("application/octet-stream", 5)).toBe("clipboard-5.png");
+    expect(formatHerdrMessageWithUploadedPaths("纯文字", [])).toBe("纯文字");
+    expect(formatHerdrMessageWithUploadedPaths("", ["/tmp/a.png", "/tmp/b.txt"])).toBe(
+      "/tmp/a.png\n/tmp/b.txt",
+    );
+    expect(formatHerdrMessageWithUploadedPaths("请看图", ["/tmp/a.png"])).toBe(
+      "请看图\n\n/tmp/a.png",
+    );
+
+    const baseHostState = new MockHost().getState();
+    let arbiterState = createInitialTuiState({ hostState: baseHostState });
+    arbiterState = reduceLocalAction(arbiterState, {
+      type: "herdr_session",
+      action: {
+        type: "enter_session",
+        terminal: makeTerminal({ address: "dev-att", name: "codex-att", status: "idle" }),
+      },
+    });
+    arbiterState = reduceLocalAction(arbiterState, {
+      type: "add_attachment",
+      item: {
+        id: "a1",
+        label: "shot.png",
+        kind: "image",
+        attachment: { kind: "image_path", path: "C:\\tmp\\shot.png" },
+      },
+    });
+    expect(
+      arbitrateKeyPress(
+        { name: "v", ctrl: false, meta: true, shift: false },
+        {
+          state: arbiterState,
+          composerText: "",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "read_clipboard_image" });
+    expect(
+      arbitrateKeyPress(
+        { name: "backspace", ctrl: false, meta: false, shift: false },
+        {
+          state: arbiterState,
+          composerText: "hi",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "remove_last_attachment" });
+    expect(
+      arbitrateKeyPress(
+        { name: "backspace", ctrl: false, meta: false, shift: false },
+        {
+          state: arbiterState,
+          composerText: "hi",
+          cursorAtStart: false,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "pass_to_editor" });
+
+    const testSetup = await createTestRenderer({ width: 100, height: 30, exitOnCtrlC: false });
+    const clock = new ManualClock();
+    const host = new MockHost();
+    const { preferencesStore, historyStore } = makeStores("paper");
+
+    const delayedClipGate: {
+      resolve: ((value: { readonly filePaths?: readonly string[] }) => void) | null;
+    } = { resolve: null };
+    let clipMode: "main_file" | "herdr_png" | "herdr_files" | "delayed_herdr_file" = "main_file";
+
+    const platform: TuiPlatform = {
+      openUrl: async () => true,
+      listWindowsRecentFiles: async () => [],
+      listPathCompletions: async () => [],
+      extractDroppedPaths: async (text) => {
+        if (text.includes("C:\\tmp\\shot.png")) {
+          return ["C:\\tmp\\shot.png", "C:\\tmp\\notes.txt"];
+        }
+        return [];
+      },
+      readClipboard: async () => {
+        if (clipMode === "main_file") {
+          return { filePaths: ["C:\\work\\main-doc.md"] };
+        }
+        if (clipMode === "herdr_png") {
+          return {
+            image: {
+              mediaType: "image/png",
+              dataBase64: Buffer.from("fake-png-bytes").toString("base64"),
+            },
+          };
+        }
+        if (clipMode === "herdr_files") {
+          return { filePaths: ["C:\\tmp\\shot.png", "C:\\tmp\\notes.txt"] };
+        }
+        return await new Promise((resolve) => {
+          delayedClipGate.resolve = resolve;
+        });
+      },
+      writeClipboardText: async () => true,
+    };
+
+    let terminalStatus: "idle" | "working" | "done" = "idle";
+    let failPutFile = false;
+    const putCalls: Array<{
+      readonly target: string;
+      readonly kind: "path" | "bytes";
+      readonly localPath?: string;
+      readonly filename?: string;
+      readonly dataBase64?: string;
+      readonly expectedTerminalInstanceId?: string;
+    }> = [];
+    const sentMessages: string[] = [];
+    const interruptedTargets: string[] = [];
+    let putSeq = 0;
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        localMachineName: "amadeus",
+        machines: [{ name: "amadeus", connected: true, isLocal: true }],
+        terminals: [
+          makeTerminal({
+            address: "dev-att",
+            terminalInstanceId: "inst-att-1",
+            name: "codex-att",
+            status: terminalStatus,
+            turn: 2,
+          }),
+        ],
+      }),
+      readChat: async () => ({
+        address: "dev-att",
+        terminalInstanceId: "inst-att-1",
+        available: true,
+        messages: [{ id: "m1", role: "assistant", text: "ready for attachments", toolCalls: [] }],
+        hasMore: false,
+        startIndex: 0,
+      }),
+      readBlockedPrompt: async () => ({
+        address: "dev-att",
+        terminalInstanceId: "inst-att-1",
+        turn: 2,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      putFile: async (target, input) => {
+        if (failPutFile) {
+          throw new Error("Sensitive local path is blocked from outbound upload");
+        }
+        putSeq += 1;
+        if (input.kind === "bytes") {
+          putCalls.push({
+            target,
+            kind: "bytes",
+            filename: input.filename,
+            dataBase64: input.dataBase64,
+            ...(input.expectedTerminalInstanceId
+              ? { expectedTerminalInstanceId: input.expectedTerminalInstanceId }
+              : {}),
+          });
+          return {
+            address: target,
+            path: `/tmp/herdr-att/${putSeq}-${input.filename}`,
+            bytes: Buffer.from(input.dataBase64, "base64").length,
+          };
+        }
+        putCalls.push({
+          target,
+          kind: "path",
+          localPath: input.localPath,
+          ...(input.expectedTerminalInstanceId
+            ? { expectedTerminalInstanceId: input.expectedTerminalInstanceId }
+            : {}),
+        });
+        const base = input.localPath.split(/[/\\]/).pop() ?? "file";
+        return {
+          address: target,
+          path: `/tmp/herdr-att/${putSeq}-${base}`,
+          bytes: 42,
+        };
+      },
+      sendMessage: async (_target, text) => {
+        sentMessages.push(text);
+        return { sent: true };
+      },
+      interrupt: async (target) => {
+        interruptedTargets.push(target);
+      },
+      focus: async () => ({ focused: true }),
+      close: async () => undefined,
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.mockInput.typeText("主会话草稿");
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(40);
+      expect(app.getState().attachments.map((a) => a.label)).toEqual(["main-doc.md"]);
+
+      await app.openOverlay("herdr");
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      expect(app.getState().herdrSession?.address).toBe("dev-att");
+      expect(app.getState().attachments).toHaveLength(0);
+
+      clipMode = "herdr_png";
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(40);
+      clipMode = "herdr_files";
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(40);
+      await testSetup.renderOnce();
+      expect(app.getState().attachments.map((a) => a.label)).toEqual([
+        "截图 1",
+        "shot.png",
+        "notes.txt",
+      ]);
+      const attFrame = testSetup.captureCharFrame();
+      expect(attFrame).toContain("[截图 1 ×]");
+      expect(attFrame).toContain("[shot.png ×]");
+      expect(attFrame).toContain("[notes.txt ×]");
+
+      testSetup.mockInput.pressBackspace();
+      await flush(20);
+      expect(app.getState().attachments.map((a) => a.label)).toEqual(["截图 1", "shot.png"]);
+
+      testSetup.mockInput.pressEnter();
+      await flush(50);
+      expect(putCalls).toHaveLength(2);
+      expect(putCalls[0]).toEqual({
+        target: "dev-att",
+        kind: "bytes",
+        filename: "clipboard-1.png",
+        dataBase64: Buffer.from("fake-png-bytes").toString("base64"),
+        expectedTerminalInstanceId: "inst-att-1",
+      });
+      expect(putCalls[1]).toEqual({
+        target: "dev-att",
+        kind: "path",
+        localPath: "C:\\tmp\\shot.png",
+        expectedTerminalInstanceId: "inst-att-1",
+      });
+      expect(sentMessages).toEqual([
+        "/tmp/herdr-att/1-clipboard-1.png\n/tmp/herdr-att/2-shot.png",
+      ]);
+      expect(app.getState().attachments).toHaveLength(0);
+
+      terminalStatus = "working";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(40);
+
+      clipMode = "herdr_png";
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(40);
+      await testSetup.mockInput.typeText("请看排队截图");
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      await testSetup.renderOnce();
+      expect(app.getState().herdrQueues["inst-att-1"]).toHaveLength(1);
+      expect(app.getState().herdrQueues["inst-att-1"]?.[0]?.attachments?.map((a) => a.label)).toEqual([
+        "截图 1",
+      ]);
+      expect(testSetup.captureCharFrame()).toContain("请看排队截图 [截图 1]");
+
+      testSetup.mockInput.pressArrow("up");
+      await flush(20);
+      expect(app.getState().herdrQueues["inst-att-1"]).toBeUndefined();
+      expect(app.getState().attachments.map((a) => a.label)).toEqual(["截图 1"]);
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+
+      failPutFile = true;
+      terminalStatus = "done";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(60);
+      expect(sentMessages).toHaveLength(1);
+      expect(app.getState().herdrQueues["inst-att-1"]).toHaveLength(1);
+
+      failPutFile = false;
+      clipMode = "herdr_png";
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(40);
+      testSetup.mockInput.pressEnter();
+      await flush(80);
+      expect(sentMessages).toEqual([
+        "/tmp/herdr-att/1-clipboard-1.png\n/tmp/herdr-att/2-shot.png",
+        "请看排队截图\n\n/tmp/herdr-att/3-clipboard-1.png",
+        "/tmp/herdr-att/4-clipboard-1.png",
+      ]);
+      expect(app.getState().herdrQueues["inst-att-1"]).toBeUndefined();
+
+      terminalStatus = "working";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(40);
+      failPutFile = true;
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(40);
+      await testSetup.mockInput.typeText("紧急插话带图");
+      testSetup.mockInput.pressKey("g", { ctrl: true });
+      await flush(50);
+      expect(interruptedTargets).toHaveLength(0);
+      expect(sentMessages).toHaveLength(3);
+      expect(app.getState().attachments.map((a) => a.label)).toEqual(["截图 1"]);
+
+      failPutFile = false;
+      testSetup.mockInput.pressKey("g", { ctrl: true });
+      await flush(60);
+      expect(interruptedTargets).toEqual(["dev-att"]);
+      expect(sentMessages[3]).toBe("紧急插话带图\n\n/tmp/herdr-att/5-clipboard-1.png");
+
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(40);
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      expect(app.getState().herdrQueues["inst-att-1"]).toHaveLength(1);
+      testSetup.mockInput.pressEscape();
+      await flush(120);
+      expect(app.getState().herdrQueues["inst-att-1"]).toBeUndefined();
+      expect(app.getState().attachments.map((a) => a.label)).toEqual(["截图 1"]);
+
+      clipMode = "delayed_herdr_file";
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(20);
+      expect(delayedClipGate.resolve).not.toBeNull();
+
+      testSetup.mockInput.pressKey("b", { meta: true });
+      await flush(40);
+      expect(app.getState().herdrSession).toBeNull();
+      expect(app.getState().attachments.map((a) => a.label)).toEqual(["main-doc.md"]);
+
+      await app.openOverlay("herdr");
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      expect(app.getState().herdrSession?.address).toBe("dev-att");
+      delayedClipGate.resolve?.({ filePaths: ["C:\\tmp\\late-herdr-leak.png"] });
+      await flush(40);
+      expect(app.getState().attachments).toHaveLength(0);
+
+      clipMode = "herdr_png";
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(40);
+      expect(app.getState().attachments.map((a) => a.label)).toEqual(["截图 1"]);
+      const sentBeforeSlash = sentMessages.length;
+      const putsBeforeSlash = putCalls.length;
+      await testSetup.mockInput.typeText("/herdr");
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      expect(app.getState().overlay?.kind).toBe("herdr");
+      expect(sentMessages.length).toBe(sentBeforeSlash);
+      expect(putCalls.length).toBe(putsBeforeSlash);
+      expect(app.getState().attachments.map((a) => a.label)).toEqual(["截图 1"]);
+      testSetup.mockInput.pressEscape();
+      await flush(120);
+
+      testSetup.mockInput.pressKey("b", { meta: true });
+      await flush(40);
+      expect(app.getState().herdrSession).toBeNull();
+      expect(app.getState().attachments.map((a) => a.label)).toEqual(["main-doc.md"]);
+      await testSetup.renderOnce();
+      const restoredMain = testSetup.captureCharFrame();
+      expect(restoredMain).toContain("主会话草稿");
+      expect(restoredMain).toContain("[main-doc.md ×]");
+
+      const forwardedPuts: Array<{ readonly target: string; readonly input: unknown }> = [];
+      const boundPort = bindHerdrPort(() => ({
+        getSnapshot: () => ({
+          connected: true,
+          machines: [],
+          spaces: [],
+          terminals: [],
+          templates: [],
+          programs: [],
+          updatedAtMs: 0,
+        }),
+        readAgentChat: async (target) => ({
+          address: target,
+          terminalInstanceId: "inst-1",
+          available: false,
+          messages: [],
+          hasMore: false,
+          fetchedAtMs: 0,
+        }),
+        readBlockedPrompt: async (target) => ({
+          address: target,
+          terminalInstanceId: "inst-1",
+          turn: 0,
+          status: "idle",
+          blocked: false,
+          text: "",
+          screenFingerprint: "",
+          complete: true,
+          fetchedAtMs: 0,
+        }),
+        sendToAgent: async () => ({ sent: true }),
+        putFileToAgent: async (target, input) => {
+          forwardedPuts.push({ target, input });
+          return { address: target, path: "/tmp/bound.png", bytes: 12 };
+        },
+        respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+        interruptAgent: async () => {},
+        focusAgent: async () => ({ focused: true }),
+        closeAgent: async (target) => ({ closed: true, address: target }),
+        reconnect: async () => true,
+      }));
+      const boundPutRes = await boundPort?.putFile?.("dev-att", {
+        kind: "bytes",
+        filename: "clip.png",
+        dataBase64: "YWJj",
+        expectedTerminalInstanceId: "inst-1",
+      });
+      expect(boundPutRes).toEqual({ path: "/tmp/bound.png", bytes: 12 });
+      expect(forwardedPuts).toHaveLength(1);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("Codex 复审回归：直发上传失败切走不丢稿，队头上传中 Esc 撤回后中止发送", async () => {
+    const clock = new ManualClock();
+    const host = new MockHost();
+    let state = createInitialTuiState({ hostState: host.getState() });
+    let editorText = "";
+    let statusA: "idle" | "working" | "done" = "idle";
+    const sent: string[] = [];
+    const putGate: { resolve: ((v: { readonly path: string; readonly bytes: number }) => void) | null; reject: ((e: Error) => void) | null } = {
+      resolve: null,
+      reject: null,
+    };
+    let seq = 0;
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        localMachineName: "amadeus",
+        machines: [{ name: "amadeus", connected: true, isLocal: true }],
+        terminals: [
+          makeTerminal({
+            address: "tA",
+            terminalInstanceId: "inst-A",
+            name: "tA",
+            status: statusA,
+            turn: 1,
+          }),
+          makeTerminal({
+            address: "tB",
+            terminalInstanceId: "inst-B",
+            name: "tB",
+            status: "idle",
+            turn: 1,
+          }),
+        ],
+      }),
+      readChat: async (target) => ({
+        address: target,
+        terminalInstanceId: target === "tA" ? "inst-A" : "inst-B",
+        available: true,
+        messages: [],
+        hasMore: false,
+        startIndex: 0,
+      }),
+      readBlockedPrompt: async (target) => ({
+        address: target,
+        terminalInstanceId: "inst-A",
+        turn: 1,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      putFile: async () =>
+        await new Promise((resolve, reject) => {
+          putGate.resolve = resolve;
+          putGate.reject = reject;
+        }),
+      sendMessage: async (_target, text) => {
+        sent.push(text);
+        return { sent: true };
+      },
+      interrupt: async () => {},
+      focus: async () => ({ focused: true }),
+      close: async () => {},
+      reconnect: async () => true,
+    };
+
+    const controller = new HerdrSessionController({
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      getState: () => state,
+      dispatchLocal: (action) => {
+        state = reduceLocalAction(state, action);
+      },
+      setTransientNote: () => {},
+      nextSeq: (prefix) => `${prefix}-${++seq}`,
+      getEditorText: () => editorText,
+      setEditorText: (text) => {
+        editorText = text;
+      },
+      clearEditor: () => {
+        editorText = "";
+      },
+      getViewportSize: () => ({ width: 120, height: 32 }),
+      isBlockedCardVisible: () => true,
+      isDisposed: () => false,
+      clock,
+    });
+
+    const sampleAtt = {
+      id: "att-1",
+      label: "diagram.png",
+      kind: "image" as const,
+      attachment: { kind: "image_path" as const, path: "C:\\tmp\\diagram.png" },
+    };
+
+    await controller.enterSession(
+      makeTerminal({ address: "tA", terminalInstanceId: "inst-A", name: "tA", status: "idle", turn: 1 }),
+    );
+    const directSendPromise = controller.handleSubmit("失败保留草稿", "失败保留草稿", [sampleAtt], false);
+    await flush(10);
+    await controller.enterSession(
+      makeTerminal({ address: "tB", terminalInstanceId: "inst-B", name: "tB", status: "idle", turn: 1 }),
+    );
+    putGate.reject?.(new Error("upload rejected"));
+    await directSendPromise;
+    expect(state.herdrQueues["inst-A"]).toHaveLength(1);
+    expect(state.herdrQueues["inst-A"]?.[0]?.text).toBe("失败保留草稿");
+    expect(state.herdrQueues["inst-A"]?.[0]?.attachments?.map((a) => a.label)).toEqual(["diagram.png"]);
+
+    await controller.enterSession(
+      makeTerminal({ address: "tA", terminalInstanceId: "inst-A", name: "tA", status: "idle", turn: 1 }),
+    );
+    controller.popQueuedIntoEditor();
+    expect(editorText).toBe("失败保留草稿");
+    expect(state.attachments.map((a) => a.label)).toEqual(["diagram.png"]);
+    editorText = "";
+    state = reduceLocalAction(state, { type: "clear_attachments" });
+
+    statusA = "working";
+    controller.handlePluginSignal();
+    await controller.handleSubmit("上传中撤回", "上传中撤回", [sampleAtt], false);
+    expect(state.herdrQueues["inst-A"]).toHaveLength(1);
+
+    statusA = "done";
+    controller.handlePluginSignal();
+    await flush(15);
+    expect(putGate.resolve).not.toBeNull();
+
+    await controller.abortCurrentAndReturnQueue();
+    expect(state.herdrQueues["inst-A"]).toBeUndefined();
+    expect(editorText).toBe("上传中撤回");
+    expect(state.attachments.map((a) => a.label)).toEqual(["diagram.png"]);
+
+    putGate.resolve?.({ path: "/tmp/late.png", bytes: 10 });
+    await flush(20);
+    expect(sent).toHaveLength(0);
+
     controller.dispose();
   });
 
