@@ -182,6 +182,12 @@ export function isSensitivePath(filePath: string): string | null {
   return null;
 }
 
+export function stripAllowedRootsPolicy(config?: PathPolicyConfig): PathPolicyConfig {
+  if (!config) return {};
+  const { allowedRoots: _ignored, ...rest } = config;
+  return rest;
+}
+
 export function evaluatePathAccess(
   targetPath: string,
   operation: "read" | "write",

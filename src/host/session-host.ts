@@ -28,6 +28,7 @@ import { createRuntimeBridge } from "../runtime/bridge.ts";
 import { createBuiltinToolsPlugin } from "../runtime/builtin-tools.ts";
 import type { BuiltinToolsOptions } from "../runtime/builtin-tools.ts";
 import { HookRunner } from "../runtime/hooks.ts";
+import { stripAllowedRootsPolicy } from "../runtime/path-policy.ts";
 import { PermissionGate } from "../runtime/permission.ts";
 import { ToolRegistry } from "../runtime/tool-registry.ts";
 import type {
@@ -3425,7 +3426,7 @@ export class DefaultSessionHost implements SessionHost {
           workspaceDir: this.config.workspaceDir,
           sessionDir: this.sessionDir,
           blobDir: this.blobDir,
-          pathPolicy: this.config.pathPolicy ?? {},
+          pathPolicy: stripAllowedRootsPolicy(this.config.pathPolicy),
           trustedChannel: trusted,
           fileOpener: this.fileOpener,
           ...(this.config.maxInlineAttachmentBytes !== undefined
@@ -4641,7 +4642,12 @@ export class DefaultSessionHost implements SessionHost {
       throw new Error(`Channel "${normalizedChannel}" is not allowed to list host files.`);
     }
     const segments = await this.store.loadAllSegments();
-    return extractRecentFilesFromSegments(segments, this.config.pathPolicy ?? {}, query, limit);
+    return extractRecentFilesFromSegments(
+      segments,
+      stripAllowedRootsPolicy(this.config.pathPolicy),
+      query,
+      limit,
+    );
   }
 
   listPlugins(): readonly PluginMeta[] {

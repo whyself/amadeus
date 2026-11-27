@@ -1447,6 +1447,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         fileOpener: getFileOpener(),
         ...(options.pathPolicy ? { pathPolicy: options.pathPolicy } : {}),
         ...(options.policy ? { policy: options.policy } : {}),
+        allowOutsideWorkspace: true,
         ...(signal ? { signal } : {}),
       });
       filename = sanitizePutFilename(snapshot.filename);

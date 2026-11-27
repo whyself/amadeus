@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AttachmentFileOpener } from "../../host/attachments.ts";
-import { evaluatePathAccess } from "../../runtime/path-policy.ts";
+import { evaluatePathAccess, stripAllowedRootsPolicy } from "../../runtime/path-policy.ts";
 import type { PathPolicyConfig } from "../../runtime/types.ts";
 import { MAX_PUT_FILE_BYTES } from "./types.ts";
 import type {
@@ -407,11 +407,14 @@ export async function readVerifiedPutFileSnapshot(params: {
   readonly fileOpener: AttachmentFileOpener;
   readonly pathPolicy?: PathPolicyConfig;
   readonly policy?: HerdrPolicyConfig;
+  readonly allowOutsideWorkspace?: boolean;
   readonly signal?: AbortSignal;
 }): Promise<VerifiedPutFileSnapshot> {
   const maxBytes = Math.min(params.policy?.maxPutBytes ?? MAX_PUT_FILE_BYTES, MAX_PUT_FILE_BYTES);
   const resolvedInput = path.resolve(params.filePath);
-  const effectivePathPolicy: PathPolicyConfig = params.pathPolicy ?? {};
+  const effectivePathPolicy: PathPolicyConfig = params.allowOutsideWorkspace
+    ? stripAllowedRootsPolicy(params.pathPolicy)
+    : (params.pathPolicy ?? {});
 
   if (isOutboundSensitivePath(resolvedInput, params.policy?.extraOutboundDenyPaths)) {
     throw new Error(`Refusing to send sensitive local path "${resolvedInput}" to an external agent.`);

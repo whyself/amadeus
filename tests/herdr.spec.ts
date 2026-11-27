@@ -2353,6 +2353,122 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
     }
   });
 
+  test("HerdrPluginHandle.putFileToAgent 放行工作区外普通图片并硬拒敏感与受保护路径，大模型 herdr_put_file 仍受 allowedRoots 约束", async () => {
+    const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-ws-"));
+    const externalDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-wechat-"));
+    try {
+      const externalImg = path.join(externalDir, "xwechat-photo.jpg");
+      const externalEnv = path.join(externalDir, ".env");
+      const externalModels = path.join(externalDir, "models.yaml");
+      const deniedDir = path.join(externalDir, "amadeus-data");
+      const deniedInside = path.join(deniedDir, "mcp.json");
+      const deniedPrefixBase = path.join(externalDir, "secret-family.yaml");
+      const deniedPrefixBackup = `${deniedPrefixBase}.bak`;
+
+      await mkdir(deniedDir, { recursive: true });
+      await writeFile(externalImg, Buffer.from("jpeg-image-payload"));
+      await writeFile(externalEnv, "SECRET=1", "utf8");
+      await writeFile(externalModels, "models: []", "utf8");
+      await writeFile(deniedInside, "{}", "utf8");
+      await writeFile(deniedPrefixBackup, "backup", "utf8");
+
+      const backend = new MockHerdrCoreBackend();
+      backend.terminals.set("t-ws", {
+        address: "t-ws",
+        machine: "local",
+        agent: "codex",
+        cwd: workspaceDir,
+        argv: ["codex", "--no-daemon"],
+        state: "live",
+        status: "idle",
+        turn: 1,
+        createdMs: 8_000,
+        labels: {},
+      });
+
+      const sharedPathPolicy = {
+        allowedRoots: [workspaceDir],
+        extraDenyPaths: [deniedDir],
+        extraDenyFilePrefixes: [deniedPrefixBase],
+      };
+
+      const { plugin, handle } = createHerdrPluginWithHandle({
+        backend,
+        enableAppBridge: false,
+        pathPolicy: sharedPathPolicy,
+        programsJsonPath: path.join(workspaceDir, "missing-programs.json"),
+      });
+
+      const scripted = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("c-put-outside", HERDR_PUT_FILE_TOOL_NAME, {
+              target: "t-ws",
+              localPath: externalImg,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("done")) yield c;
+          })(),
+      ]);
+      const host = createDefaultSessionHost(
+        makeHostConfig(workspaceDir, scripted.provider, {
+          plugins: [plugin],
+          permissionPolicy: makePolicy("full_access"),
+          pathPolicy: sharedPathPolicy,
+        }),
+      );
+      const { waitTurn } = attachTurnTracker(host);
+      await host.start();
+
+      const uploaded = await handle.putFileToAgent("t-ws", {
+        kind: "path",
+        localPath: externalImg,
+        expectedTerminalInstanceId: "local:t-ws:8000",
+      });
+      expect(uploaded.bytes).toBe(Buffer.from("jpeg-image-payload").length);
+      expect(backend.putCalls).toHaveLength(1);
+      expect(backend.putCalls[0]?.filename).toBe("xwechat-photo.jpg");
+
+      await expectRejects(
+        handle.putFileToAgent("t-ws", { kind: "path", localPath: externalEnv }),
+        /sensitive|blocked|outbound|denied/i,
+      );
+      await expectRejects(
+        handle.putFileToAgent("t-ws", { kind: "path", localPath: externalModels }),
+        /PathPolicy|denied|models\.yaml/i,
+      );
+      await expectRejects(
+        handle.putFileToAgent("t-ws", { kind: "path", localPath: deniedInside }),
+        /PathPolicy|denied|forbidden/i,
+      );
+      await expectRejects(
+        handle.putFileToAgent("t-ws", { kind: "path", localPath: deniedPrefixBackup }),
+        /PathPolicy|denied|forbidden/i,
+      );
+      expect(backend.putCalls).toHaveLength(1);
+
+      const receipt = await host.sendMessage({ text: "把工作区外图片传给 t-ws" });
+      await waitTurn(receipt.turnId);
+      const events = await host.getFullHistory();
+      const toolResult = events.find(
+        (e): e is ToolResultEvent =>
+          e.type === "tool_result" && e.toolName === HERDR_PUT_FILE_TOOL_NAME,
+      );
+      expect(toolResult?.isError).toBe(true);
+      expect(toolResult?.content).toMatch(/allowedRoots|PathPolicy|blocked/i);
+      expect(backend.putCalls).toHaveLength(1);
+
+      await host.stop();
+    } finally {
+      await rm(workspaceDir, { recursive: true, force: true });
+      await rm(externalDir, { recursive: true, force: true });
+    }
+  });
+
   test("Herdr 用户通知中文文案、优先展示 [Space] 名称并屏蔽非活跃 Space 无头后台终端噪声", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-notify-"));
     try {

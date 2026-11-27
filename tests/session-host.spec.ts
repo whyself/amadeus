@@ -978,20 +978,31 @@ describe("SessionHost 斜杠指令、近期文件与有界附件管线", () => {
       const largeFile = path.join(dirs.workspaceDir, "large.txt");
       const envSecret = path.join(dirs.workspaceDir, ".env");
       const outsideFile = path.join(dirs.rootDir, "outside.txt");
+      const outsideModelsYaml = path.join(dirs.rootDir, "models.yaml");
+      const deniedDir = path.join(dirs.rootDir, "private-denied");
+      const deniedFile = path.join(deniedDir, "token.txt");
       const pngFile = path.join(dirs.workspaceDir, "pixel.png");
 
+      await mkdir(deniedDir, { recursive: true });
       await Bun.write(smallFile, "small-text");
       await Bun.write(largeFile, "A".repeat(2_000));
       await Bun.write(envSecret, "API_KEY=secret");
       await Bun.write(outsideFile, "outside-root");
+      await Bun.write(outsideModelsYaml, "models: []");
+      await Bun.write(deniedFile, "denied-secret");
       await Bun.write(pngFile, VALID_PNG_BYTES);
 
       const { provider, calls } = createScriptedProvider([
+        () => yieldChunks(textChunks("ok-outside")),
         () => yieldChunks(textChunks("ok-valid")),
       ]);
 
       const host = createSessionHost(
         makeBaseConfig(dirs, provider, {
+          pathPolicy: {
+            allowedRoots: [dirs.workspaceDir, dirs.sessionDir],
+            extraDenyPaths: [deniedDir],
+          },
           maxInlineAttachmentBytes: 256,
           maxImageBytes: 1_024,
         }),
@@ -1015,13 +1026,32 @@ describe("SessionHost 斜杠指令、近期文件与有界附件管线", () => {
       const fSecret = await waitTurn(rSecret.turnId);
       expect(fSecret.outcome).toBe("failed");
 
+      const rModels = await host.sendMessage({
+        text: "attach models yaml",
+        channel: "cli",
+        attachments: [{ kind: "file", path: outsideModelsYaml }],
+      });
+      const fModels = await waitTurn(rModels.turnId);
+      expect(fModels.outcome).toBe("failed");
+
+      const rDenied = await host.sendMessage({
+        text: "attach extra denied",
+        channel: "cli",
+        attachments: [{ kind: "file", path: deniedFile }],
+      });
+      const fDenied = await waitTurn(rDenied.turnId);
+      expect(fDenied.outcome).toBe("failed");
+
       const rOutside = await host.sendMessage({
         text: "attach outside",
         channel: "cli",
         attachments: [{ kind: "file", path: outsideFile }],
       });
       const fOutside = await waitTurn(rOutside.turnId);
-      expect(fOutside.outcome).toBe("failed");
+      expect(fOutside.outcome).toBe("completed");
+      expect(calls[0]?.messages[0]?.content).toContain("outside-root");
+      const recentOutside = await host.listRecentFiles("outside", 10, "cli");
+      expect(recentOutside.some((r) => path.resolve(r.path) === path.resolve(outsideFile))).toBe(true);
 
       const rOversizedImg = await host.sendMessage({
         text: "oversized b64",
@@ -1048,7 +1078,7 @@ describe("SessionHost 斜杠指令、近期文件与有界附件管线", () => {
       const fValid = await waitTurn(rValid.turnId);
       expect(fValid.outcome).toBe("completed");
 
-      const userMsg = calls[0]?.messages[0];
+      const userMsg = calls[1]?.messages[calls[1]!.messages.length - 1];
       expect(userMsg?.role).toBe("user");
       expect(userMsg?.content).toContain("small-text");
       expect(userMsg?.content).toContain("exceeds inline budget");
