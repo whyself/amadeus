@@ -645,6 +645,7 @@ export {
   writeFileAtomic,
 } from "./plugins/mind/storage.ts";
 export {
+  DEFAULT_DAYDREAM_MAX_CORRECTION_RETRIES,
   DEFAULT_DAYDREAM_MAX_STEPS,
   DEFAULT_DAYDREAM_STEP_TIMEOUT_MS,
   DEFAULT_HISTORY_DECAY_FLOOR,
@@ -706,7 +707,7 @@ export type {
   TopicOutline,
   TopicSectionBlock,
 } from "./plugins/mind/types.ts";
-export { MindWriter } from "./plugins/mind/writer.ts";
+export { MindValidationError, MindWriter } from "./plugins/mind/writer.ts";
 export type { ApplyMindOpsInput } from "./plugins/mind/writer.ts";
 
 export {

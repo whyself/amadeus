@@ -27,8 +27,10 @@ import {
   MindFileLock,
   MindHistoryIndex,
   MindLockError,
+  MindValidationError,
   MindWriter,
   parseAnchor,
+  readCursor,
   readMemoryFile,
   readSoulText,
   reconcileTopicsIndex,
@@ -197,6 +199,7 @@ describe("Mind 存储、路径安全与串行写入器", () => {
         "",
         "## 用户画像与偏好",
         "- 手工写的无后缀偏好条目",
+        "- 存量带旧锚点的兼容条目 [2026-11-10 | src: amadeus:seg0#1]",
         "",
         "## 长期背景与关系",
         "",
@@ -226,7 +229,10 @@ describe("Mind 存储、路径安全与串行写入器", () => {
     expect(res.applied).toBe(1);
     const parsed = await readMemoryFile(mindDir);
     expect(parsed.rawText).toContain("- 手工写的无后缀偏好条目");
-    expect(parsed.rawText).toContain("- 常驻上海，偏好深夜阅读。 [2026-11-26 | src: amadeus:seg1#5]");
+    expect(parsed.rawText).toContain("- 存量带旧锚点的兼容条目 [2026-11-10 | src: amadeus:seg0#1]");
+    expect(parsed.sections.get("用户画像与偏好")?.some((e) => e.text === "存量带旧锚点的兼容条目")).toBe(true);
+    expect(parsed.rawText).toContain("- 常驻上海，偏好深夜阅读。 [2026-11-26]");
+    expect(parsed.rawText).not.toContain("src: amadeus:seg1#5");
     expect(parsed.rawText).not.toContain("fake:seg9#9");
     expect(parsed.rawText).not.toContain("forged:seg9#9");
   });
@@ -272,12 +278,7 @@ describe("Mind 存储、路径安全与串行写入器", () => {
         },
       ],
       actor: "daydream",
-      allowOpSource: true,
-      validSources: new Map([
-        ["amadeus:seg1#1", "2026-11-20"],
-        ["amadeus:seg1#3", "2026-11-21"],
-        ["amadeus:seg1#4", "2026-11-21"],
-      ]),
+      defaultDate: "2026-11-20",
       summary: "首批整理",
     });
     expect(r1.applied).toBe(2);
@@ -286,7 +287,8 @@ describe("Mind 存储、路径安全与串行写入器", () => {
 
     const memAfter1 = await readMemoryFile(mindDir);
     expect(memAfter1.rawText).toContain("[reading-notes](topics/reading-notes.md)");
-    expect(memAfter1.rawText).toContain("2026-11-20");
+    expect(memAfter1.rawText).toContain("- 偏好简洁中文回复 [2026-11-20]");
+    expect(memAfter1.rawText).not.toContain("src:");
 
     await expectRejected(
       writer.applyOperations({
@@ -1674,5 +1676,286 @@ describe("Codex 代码审核回归防线（P0 / P1 / P2）", () => {
       sub.unsubscribe();
       await host.stop();
     }
+  });
+
+  test("#17 新记忆条目去 src: 锚点仅留日期，Daydream 校验失败自动原地纠错重试（最多 3 次）且超限零脏写", async () => {
+    const root = await makeTempDir("amadeus-mind-retry-");
+    const mindDir = path.join(root, "mind");
+    await ensureMindLayout(mindDir);
+    const budgets = resolveMindBudgets();
+    const writer = new MindWriter(mindDir, budgets);
+
+    const seg1 = makeSegment(1, true, [
+      makeSessionEvent(1, new Date(2026, 10, 20, 12, 0, 0).toISOString(), {
+        type: "user_message",
+        channel: "cli",
+        content: "我平时习惯用深色编辑器，晚上十点后不看工作消息。",
+      }),
+      makeSessionEvent(2, new Date(2026, 10, 21, 12, 0, 0).toISOString(), {
+        type: "assistant_message",
+        content: "好的，已记住你的作息与编辑器习惯。",
+        stopReason: "stop",
+      }),
+    ]);
+
+    const recoverProvider = createScriptedProvider([
+      () => [
+        { type: "text_delta", text: "not valid json at all" },
+        {
+          type: "usage",
+          usage: {
+            uncachedInputTokens: 100,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 10,
+          },
+        },
+        { type: "finish", stopReason: "stop" },
+      ],
+      (params) => {
+        const lastUser = params.messages[params.messages.length - 1];
+        expect(lastUser?.role === "user" && lastUser.content).toContain("自动纠错重试 1/3");
+        return [
+          {
+            type: "text_delta",
+            text: JSON.stringify({
+              ops: [
+                {
+                  op: "add",
+                  target: "MEMORY",
+                  section: "不存在的小节",
+                  text: "习惯使用深色编辑器",
+                },
+              ],
+              summary: "错误小节名",
+            }),
+          },
+          {
+            type: "usage",
+            usage: {
+              uncachedInputTokens: 120,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              outputTokens: 20,
+            },
+          },
+          { type: "finish", stopReason: "stop" },
+        ];
+      },
+      (params) => {
+        const lastUser = params.messages[params.messages.length - 1];
+        expect(lastUser?.role === "user" && lastUser.content).toContain("自动纠错重试 2/3");
+        expect(lastUser?.role === "user" && lastUser.content).toContain("不存在的小节");
+        return [
+          {
+            type: "text_delta",
+            text: JSON.stringify({
+              ops: [
+                {
+                  op: "add",
+                  target: "MEMORY",
+                  section: "用户画像与偏好",
+                  text: "习惯使用深色编辑器，晚上十点后不看工作消息",
+                  source: "amadeus:seg1#1",
+                },
+              ],
+              summary: "修正后提交",
+            }),
+          },
+          {
+            type: "usage",
+            usage: {
+              uncachedInputTokens: 140,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              outputTokens: 30,
+            },
+          },
+          { type: "finish", stopReason: "stop" },
+        ];
+      },
+    ]);
+
+    const runner = new MindDaydreamRunner({
+      dataDir: mindDir,
+      modelProvider: recoverProvider.provider,
+      writer,
+      budgets,
+      trustedChannels: new Set(["cli"]),
+    });
+    const outcome = await runner.runOnSegments([seg1], new AbortController().signal);
+    expect(outcome.processedBatches).toBe(1);
+    expect(outcome.appliedOps).toBe(1);
+    expect(outcome.usage.uncachedInputTokens).toBe(360);
+    expect(outcome.usage.outputTokens).toBe(60);
+    expect(recoverProvider.calls).toHaveLength(3);
+
+    const memAfterRecover = await readMemoryFile(mindDir);
+    expect(memAfterRecover.rawText).toContain(
+      "- 习惯使用深色编辑器，晚上十点后不看工作消息 [2026-11-21]",
+    );
+    expect(memAfterRecover.rawText).not.toContain("src:");
+    expect(memAfterRecover.rawText).not.toContain("2026-11-20");
+
+    const cursorAfterSeg1 = await readCursor(mindDir);
+    expect(cursorAfterSeg1).toMatchObject({ segment: 1, lastSeq: 2 });
+    const journalLinesBeforeFail = (await readFile(getJournalPath(mindDir), "utf8"))
+      .trim()
+      .split("\n").length;
+
+    const seg2 = makeSegment(2, true, [
+      makeSessionEvent(1, new Date(2026, 10, 22, 12, 0, 0).toISOString(), {
+        type: "user_message",
+        channel: "cli",
+        content: "请更新我的偏好，不过模型接下来会连续输出错误。",
+      }),
+      makeSessionEvent(2, new Date(2026, 10, 22, 12, 1, 0).toISOString(), {
+        type: "assistant_message",
+        content: "好的。",
+        stopReason: "stop",
+      }),
+    ]);
+
+    const alwaysBadProvider = createScriptedProvider([
+      () => [
+        {
+          type: "text_delta",
+          text: JSON.stringify({
+            ops: [
+              {
+                op: "add",
+                target: "MEMORY",
+                section: "用户画像与偏好",
+                text: "不应落盘的脏条目",
+              },
+              {
+                op: "edit",
+                target: "MEMORY",
+                match: "绝对找不到的旧条目",
+                text: "不会生效",
+              },
+            ],
+            summary: "持续失败",
+          }),
+        },
+        { type: "finish", stopReason: "stop" },
+      ],
+    ]);
+
+    const failingRunner = new MindDaydreamRunner({
+      dataDir: mindDir,
+      modelProvider: alwaysBadProvider.provider,
+      writer,
+      budgets,
+      trustedChannels: new Set(["cli"]),
+      maxCorrectionRetries: 10,
+    });
+    await expectRejected(
+      failingRunner.runOnSegments([seg1, seg2], new AbortController().signal),
+      MindValidationError,
+    );
+    expect(alwaysBadProvider.calls).toHaveLength(4);
+    const memAfterFail = await readMemoryFile(mindDir);
+    expect(memAfterFail.rawText).not.toContain("不应落盘的脏条目");
+    expect(await readCursor(mindDir)).toMatchObject({ segment: 1, lastSeq: 2 });
+    const journalLinesAfterFail = (await readFile(getJournalPath(mindDir), "utf8"))
+      .trim()
+      .split("\n").length;
+    expect(journalLinesAfterFail).toBe(journalLinesBeforeFail);
+
+    const truncatedProvider = createScriptedProvider([
+      () => [
+        { type: "text_delta", text: '{"ops": [' },
+        { type: "finish", stopReason: "max_tokens" },
+      ],
+    ]);
+    const truncatedRunner = new MindDaydreamRunner({
+      dataDir: mindDir,
+      modelProvider: truncatedProvider.provider,
+      writer,
+      budgets,
+      trustedChannels: new Set(["cli"]),
+    });
+    await expectRejected(
+      truncatedRunner.runOnSegments([seg1, seg2], new AbortController().signal),
+      /stopReason=max_tokens/,
+    );
+    expect(truncatedProvider.calls).toHaveLength(1);
+    expect(await readCursor(mindDir)).toMatchObject({ segment: 1, lastSeq: 2 });
+
+    const memWithContinuation = memAfterFail.rawText.replace(
+      "## 长期背景与关系\n",
+      "## 长期背景与关系\n- 手工维护的长期项目基线 [2026-11-18]\n  人工补充的续行说明不可覆盖\n",
+    );
+    await writeFile(getMemoryPath(mindDir), memWithContinuation, "utf8");
+
+    const continuationRecoverProvider = createScriptedProvider([
+      () => [
+        {
+          type: "text_delta",
+          text: JSON.stringify({
+            ops: [
+              {
+                op: "edit",
+                target: "MEMORY",
+                match: "手工维护的长期项目基线",
+                text: "试图改写含续行条目",
+              },
+              {
+                op: "add",
+                target: "MEMORY",
+                section: "近期动态与待跟进",
+                text: "本周完成记忆模块收尾验证",
+              },
+            ],
+            summary: "触发手工续行保护",
+          }),
+        },
+        { type: "finish", stopReason: "stop" },
+      ],
+      (params) => {
+        const lastUser = params.messages[params.messages.length - 1];
+        expect(lastUser?.role === "user" && lastUser.content).toContain("手工续行");
+        return [
+          {
+            type: "text_delta",
+            text: JSON.stringify({
+              ops: [
+                {
+                  op: "add",
+                  target: "MEMORY",
+                  section: "近期动态与待跟进",
+                  text: "本周完成记忆模块收尾验证",
+                },
+              ],
+              summary: "撤掉续行修改后提交",
+            }),
+          },
+          { type: "finish", stopReason: "stop" },
+        ];
+      },
+    ]);
+
+    const lateAbortController = new AbortController();
+    const abortAfterCommitRunner = new MindDaydreamRunner({
+      dataDir: mindDir,
+      modelProvider: continuationRecoverProvider.provider,
+      writer,
+      budgets,
+      trustedChannels: new Set(["cli"]),
+      onAppliedChanges: () => {
+        lateAbortController.abort();
+      },
+    });
+    await expectRejected(
+      abortAfterCommitRunner.runOnSegments([seg1, seg2], lateAbortController.signal),
+      /Aborted/,
+    );
+    expect(continuationRecoverProvider.calls).toHaveLength(2);
+    const memAfterContinuation = await readMemoryFile(mindDir);
+    expect(memAfterContinuation.rawText).toContain("- 手工维护的长期项目基线 [2026-11-18]");
+    expect(memAfterContinuation.rawText).toContain("  人工补充的续行说明不可覆盖");
+    expect(memAfterContinuation.rawText).toContain("- 本周完成记忆模块收尾验证 [2026-11-22]");
+    expect(await readCursor(mindDir)).toMatchObject({ segment: 2, lastSeq: 2 });
   });
 });

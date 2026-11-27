@@ -62,6 +62,7 @@ export const DEFAULT_MAX_BATCH_CHARS = 16_000;
 export const DEFAULT_MAX_SINGLE_MESSAGE_CHARS = 12_000;
 export const DEFAULT_MAX_OPS_PER_BATCH = 30;
 export const DEFAULT_DAYDREAM_MAX_STEPS = 12;
+export const DEFAULT_DAYDREAM_MAX_CORRECTION_RETRIES = 3;
 export const DEFAULT_DAYDREAM_STEP_TIMEOUT_MS = 120_000;
 export const DEFAULT_HISTORY_HALF_LIFE_DAYS = 45;
 export const DEFAULT_HISTORY_DECAY_FLOOR = 0.35;
@@ -97,6 +98,7 @@ export interface MindPluginOptions {
   readonly maxSingleMessageChars?: number;
   readonly maxOpsPerBatch?: number;
   readonly daydreamMaxSteps?: number;
+  readonly daydreamMaxCorrectionRetries?: number;
   readonly daydreamStepTimeoutMs?: number;
   readonly lockTimeoutMs?: number;
   readonly now?: () => Date;
@@ -328,4 +330,11 @@ export interface MindPluginHandle {
   getStatus(): Promise<MindStatusView>;
   syncNow(signal?: AbortSignal): Promise<DaydreamBatchOutcome>;
   setToggles(patch: Partial<MindToggles>): MindToggles;
+}
+
+export class MindValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MindValidationError";
+  }
 }

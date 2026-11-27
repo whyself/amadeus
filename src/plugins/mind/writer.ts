@@ -29,7 +29,12 @@ import {
   updateTopicFrontmatterUpdated,
   writeFileAtomic,
 } from "./storage.ts";
-import { DEFAULT_LOCK_TIMEOUT_MS, DEFAULT_MAX_OPS_PER_BATCH, MEMORY_SECTIONS } from "./types.ts";
+import {
+  DEFAULT_LOCK_TIMEOUT_MS,
+  DEFAULT_MAX_OPS_PER_BATCH,
+  MEMORY_SECTIONS,
+  MindValidationError,
+} from "./types.ts";
 import type {
   MindBudgets,
   MindEntry,
@@ -38,6 +43,8 @@ import type {
   MindWriteOp,
   MindWriteResult,
 } from "./types.ts";
+
+export { MindValidationError };
 
 export interface ApplyMindOpsInput {
   readonly ops: readonly MindWriteOp[];
@@ -64,6 +71,14 @@ function isEnoent(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
+function sanitizeValidatedSingleLine(raw: string, label: string): string {
+  try {
+    return sanitizeSingleLineText(raw, label);
+  } catch (error) {
+    throw new MindValidationError(error instanceof Error ? error.message : String(error));
+  }
+}
+
 function parseTarget(
   rawTarget: string,
 ): { readonly kind: "memory" } | { readonly kind: "topic"; readonly slug: string } {
@@ -72,16 +87,18 @@ function parseTarget(
     return { kind: "memory" };
   }
   if (trimmed.toUpperCase() === "SOUL" || trimmed.toUpperCase() === "SOUL.MD") {
-    throw new Error("SOUL.md 为只读人格文件，禁止任何工具或后台写入。");
+    throw new MindValidationError("SOUL.md 为只读人格文件，禁止任何工具或后台写入。");
   }
   if (trimmed.startsWith("topic:")) {
     const slug = trimmed.slice(6).trim();
     if (!isValidTopicSlug(slug)) {
-      throw new Error(`非法专题目标 "${rawTarget}"：slug 仅允许 2~49 位小写字母、数字与连字符。`);
+      throw new MindValidationError(
+        `非法专题目标 "${rawTarget}"：slug 仅允许 2~49 位小写字母、数字与连字符。`,
+      );
     }
     return { kind: "topic", slug };
   }
-  throw new Error(`非法写入目标 "${rawTarget}"：仅支持 "MEMORY" 或 "topic:<slug>"。`);
+  throw new MindValidationError(`非法写入目标 "${rawTarget}"：仅支持 "MEMORY" 或 "topic:<slug>"。`);
 }
 
 function findSingleMatchEntry(
@@ -91,7 +108,7 @@ function findSingleMatchEntry(
 ): MindEntry {
   const matchKey = normalizeEntryKey(rawMatch);
   if (matchKey.length === 0) {
-    throw new Error(`目标 ${targetLabel} 的 match 不能为空。`);
+    throw new MindValidationError(`目标 ${targetLabel} 的 match 不能为空。`);
   }
 
   const exact: MindEntry[] = [];
@@ -104,7 +121,7 @@ function findSingleMatchEntry(
     return exact[0]!;
   }
   if (exact.length > 1) {
-    throw new Error(
+    throw new MindValidationError(
       `目标 ${targetLabel} 中精确匹配 "${rawMatch}" 命中 ${exact.length} 条，请提供更具体的文本。`,
     );
   }
@@ -119,9 +136,9 @@ function findSingleMatchEntry(
     return substr[0]!;
   }
   if (substr.length === 0) {
-    throw new Error(`目标 ${targetLabel} 中未找到匹配条目 "${rawMatch}"。`);
+    throw new MindValidationError(`目标 ${targetLabel} 中未找到匹配条目 "${rawMatch}"。`);
   }
-  throw new Error(
+  throw new MindValidationError(
     `目标 ${targetLabel} 中子串 "${rawMatch}" 命中 ${substr.length} 条存在歧义，请提供更长且唯一的片段。`,
   );
 }
@@ -153,7 +170,9 @@ export class MindWriter {
     }
     if (input.ops.length > this.maxOpsPerBatch) {
       return Promise.reject(
-        new Error(`单批操作数 (${input.ops.length}) 超过上限 (${this.maxOpsPerBatch})。`),
+        new MindValidationError(
+          `单批操作数 (${input.ops.length}) 超过上限 (${this.maxOpsPerBatch})。`,
+        ),
       );
     }
 
@@ -172,9 +191,10 @@ export class MindWriter {
       throw new DOMException("Aborted", "AbortError");
     }
 
-    const today = input.defaultDate ?? formatIsoDate(this.now());
+    const currentDate = formatIsoDate(this.now());
+    const entryDate = input.defaultDate ?? currentDate;
     let memoryRaw = (await readMemoryFile(this.dataDir)).rawText;
-    const existingTopics = await listAllTopics(this.dataDir, today);
+    const existingTopics = await listAllTopics(this.dataDir, currentDate);
 
     const topicStates = new Map<string, MutableTopicState>();
     for (const topic of existingTopics) {
@@ -199,7 +219,7 @@ export class MindWriter {
       }
       const topicEntries = new Map<string, MindEntry[]>();
       for (const state of topicStates.values()) {
-        const parsed = parseTopicMarkdown(state.slug, state.rawText, today);
+        const parsed = parseTopicMarkdown(state.slug, state.rawText, currentDate);
         const flat: MindEntry[] = [];
         for (const sec of parsed.sections) {
           flat.push(...sec.entries);
@@ -227,37 +247,16 @@ export class MindWriter {
       return keys;
     };
 
-    const resolveSourceAndDate = (
-      rawSource: string | undefined,
-    ): { readonly date: string; readonly source?: string } => {
-      if (input.allowOpSource) {
-        const trimmed = rawSource?.trim();
-        if (input.validSources && input.validSources.size > 0) {
-          if (!trimmed || !input.validSources.has(trimmed)) {
-            throw new Error(`无效来源锚点 "${rawSource ?? ""}"：必须引用本批对话真实存在的锚点。`);
-          }
-          return { date: input.validSources.get(trimmed) ?? today, source: trimmed };
-        }
-        const chosen = trimmed && trimmed.length > 0 ? trimmed : input.defaultSource;
-        return {
-          date: today,
-          ...(chosen ? { source: chosen } : {}),
-        };
-      }
-      return {
-        date: today,
-        ...(input.defaultSource ? { source: input.defaultSource } : {}),
-      };
-    };
-
     const validateEntryText = (rawText: string): string => {
-      const clean = stripEntryMetadataSuffix(sanitizeSingleLineText(rawText, "记忆正文"));
+      const clean = stripEntryMetadataSuffix(sanitizeValidatedSingleLine(rawText, "记忆正文"));
       if (clean.length === 0) {
-        throw new Error("剥离元信息后缀后记忆正文为空。");
+        throw new MindValidationError("剥离元信息后缀后记忆正文为空。");
       }
       const len = unicodeLength(clean);
       if (len > this.budgets.maxEntryChars) {
-        throw new Error(`单条记忆长度 (${len}) 超过上限 (${this.budgets.maxEntryChars})。`);
+        throw new MindValidationError(
+          `单条记忆长度 (${len}) 超过上限 (${this.budgets.maxEntryChars})。`,
+        );
       }
       return clean;
     };
@@ -279,13 +278,13 @@ export class MindWriter {
           skippedDuplicates++;
           continue;
         }
-        const { date, source } = resolveSourceAndDate(op.source);
-        const rawLine = formatEntryLine(cleanText, date, source);
+        const date = entryDate;
+        const rawLine = formatEntryLine(cleanText, date);
 
         if (target.kind === "memory") {
           const sectionRaw = op.section?.trim() ?? "";
           if (!isMemorySectionName(sectionRaw)) {
-            throw new Error(
+            throw new MindValidationError(
               `MEMORY 新增操作必须指定合法区块之一 (${MEMORY_SECTIONS.join(" / ")})，收到 "${sectionRaw}"。`,
             );
           }
@@ -300,7 +299,6 @@ export class MindWriter {
             target: "MEMORY",
             section: sectionRaw,
             after: rawLine,
-            ...(source ? { source } : {}),
             ...(input.summary ? { summary: input.summary } : {}),
           });
         } else {
@@ -308,16 +306,18 @@ export class MindWriter {
           if (!state) {
             const alias = await findCaseInsensitiveTopicAlias(this.dataDir, target.slug);
             if (alias) {
-              throw new Error(
+              throw new MindValidationError(
                 `专题目录下已存在大小写别名文件 "${alias}"，拒绝新建 "${target.slug}.md" 以免覆盖现有文件。`,
               );
             }
             if (topicStates.size >= this.budgets.maxTopics) {
-              throw new Error(`专题总数已达上限 (${this.budgets.maxTopics})，无法新建 "${target.slug}"。`);
+              throw new MindValidationError(
+                `专题总数已达上限 (${this.budgets.maxTopics})，无法新建 "${target.slug}"。`,
+              );
             }
-            const title = sanitizeSingleLineText(op.title ?? target.slug, "专题标题");
-            const summary = sanitizeSingleLineText(op.summary ?? title, "专题摘要");
-            const heading = sanitizeSingleLineText(op.section ?? "记录", "专题小节名");
+            const title = sanitizeValidatedSingleLine(op.title ?? target.slug, "专题标题");
+            const summary = sanitizeValidatedSingleLine(op.summary ?? title, "专题摘要");
+            const heading = sanitizeValidatedSingleLine(op.section ?? "记录", "专题小节名");
             const initialRaw = renderTopicMarkdown({
               title,
               summary,
@@ -330,7 +330,6 @@ export class MindWriter {
                       rawLine,
                       text: cleanText,
                       date,
-                      ...(source ? { source } : {}),
                       section: heading,
                     },
                   ],
@@ -347,7 +346,7 @@ export class MindWriter {
             };
             topicStates.set(target.slug, state);
           } else {
-            const heading = sanitizeSingleLineText(op.section ?? "记录", "专题小节名");
+            const heading = sanitizeValidatedSingleLine(op.section ?? "记录", "专题小节名");
             const lines = state.rawText.split("\n");
             const fmEnd = lines[0]?.trim() === "---" ? lines.indexOf("---", 1) : -1;
             const bodyStart = fmEnd >= 0 ? fmEnd + 1 : 0;
@@ -366,9 +365,8 @@ export class MindWriter {
             actor: input.actor,
             op: "add",
             target: `topic:${target.slug}`,
-            section: sanitizeSingleLineText(op.section ?? "记录", "专题小节名"),
+            section: sanitizeValidatedSingleLine(op.section ?? "记录", "专题小节名"),
             after: rawLine,
-            ...(source ? { source } : {}),
             ...(input.summary ? { summary: input.summary } : {}),
           });
         }
@@ -377,7 +375,7 @@ export class MindWriter {
 
       if (op.op === "edit") {
         const cleanText = validateEntryText(op.text);
-        const { date, source } = resolveSourceAndDate(op.source);
+        const date = entryDate;
 
         if (target.kind === "memory") {
           const { memoryEntries } = collectAllEntries();
@@ -390,9 +388,9 @@ export class MindWriter {
               normalizeEntryKey(cleanText),
             )
           ) {
-            throw new Error(`MEMORY 修改后的条目与已有记忆重复: "${cleanText}"。`);
+            throw new MindValidationError(`MEMORY 修改后的条目与已有记忆重复: "${cleanText}"。`);
           }
-          const rawLine = formatEntryLine(cleanText, date, source);
+          const rawLine = formatEntryLine(cleanText, date);
           memoryRaw = replaceLineInRaw(memoryRaw, matched.lineIndex, matched.rawLine, rawLine, "MEMORY");
           memoryDirty = true;
           touchedTargets.add("MEMORY");
@@ -405,13 +403,12 @@ export class MindWriter {
             section: matched.section,
             before: matched.rawLine,
             after: rawLine,
-            ...(source ? { source } : {}),
             ...(input.summary ? { summary: input.summary } : {}),
           });
         } else {
           const state = topicStates.get(target.slug);
           if (!state) {
-            throw new Error(`专题 "topic:${target.slug}" 不存在，无法执行 edit。`);
+            throw new MindValidationError(`专题 "topic:${target.slug}" 不存在，无法执行 edit。`);
           }
           const { topicEntries } = collectAllEntries();
           const matched = findSingleMatchEntry(
@@ -427,9 +424,11 @@ export class MindWriter {
               normalizeEntryKey(cleanText),
             )
           ) {
-            throw new Error(`专题 "topic:${target.slug}" 修改后的条目与已有记忆重复: "${cleanText}"。`);
+            throw new MindValidationError(
+              `专题 "topic:${target.slug}" 修改后的条目与已有记忆重复: "${cleanText}"。`,
+            );
           }
-          const rawLine = formatEntryLine(cleanText, date, source);
+          const rawLine = formatEntryLine(cleanText, date);
           state.rawText = updateTopicFrontmatterUpdated(
             replaceLineInRaw(
               state.rawText,
@@ -453,7 +452,6 @@ export class MindWriter {
             section: matched.section,
             before: matched.rawLine,
             after: rawLine,
-            ...(source ? { source } : {}),
             ...(input.summary ? { summary: input.summary } : {}),
           });
         }
@@ -483,7 +481,7 @@ export class MindWriter {
         } else {
           const state = topicStates.get(target.slug);
           if (!state) {
-            throw new Error(`专题 "topic:${target.slug}" 不存在，无法执行 remove。`);
+            throw new MindValidationError(`专题 "topic:${target.slug}" 不存在，无法执行 remove。`);
           }
           const { topicEntries } = collectAllEntries();
           const matched = findSingleMatchEntry(
@@ -496,9 +494,9 @@ export class MindWriter {
           }
           state.rawText = updateTopicFrontmatterUpdated(
             removeLineInRaw(state.rawText, matched.lineIndex, matched.rawLine, `topic:${target.slug}`),
-            today,
+            entryDate,
           );
-          state.updated = today;
+          state.updated = entryDate;
           state.dirty = true;
           state.hadRemove = true;
           memoryDirty = true;
@@ -532,7 +530,11 @@ export class MindWriter {
     const activeOutlines = [];
 
     for (const state of topicStates.values()) {
-      const parsed = parseTopicMarkdown(state.slug, state.rawText, today);
+      const parsed = parseTopicMarkdown(
+        state.slug,
+        state.rawText,
+        state.dirty ? state.updated : currentDate,
+      );
       const entryCount = parsed.sections.reduce((acc, s) => acc + s.entries.length, 0);
       if (state.hadRemove && entryCount === 0 && !hasRemainingTopicUserContent(state.rawText)) {
         removedTopics.push(state.slug);
@@ -541,7 +543,7 @@ export class MindWriter {
       if (state.dirty) {
         const charCount = unicodeLength(state.rawText);
         if (charCount > this.budgets.maxTopicChars) {
-          throw new Error(
+          throw new MindValidationError(
             `专题 "topic:${state.slug}" 写入后长度 (${charCount}) 超过上限 (${this.budgets.maxTopicChars})，请先合并或精简旧条目。`,
           );
         }
@@ -554,12 +556,12 @@ export class MindWriter {
     const parsedNextMemory = parseMemoryMarkdown(nextMemoryRaw);
     if (memoryDirty) {
       if (parsedNextMemory.lineCount > this.budgets.maxMemoryLines) {
-        throw new Error(
+        throw new MindValidationError(
           `MEMORY.md 写入后行数 (${parsedNextMemory.lineCount}) 超过上限 (${this.budgets.maxMemoryLines})，请先合并或下沉条目到专题。`,
         );
       }
       if (parsedNextMemory.charCount > this.budgets.maxMemoryChars) {
-        throw new Error(
+        throw new MindValidationError(
           `MEMORY.md 写入后长度 (${parsedNextMemory.charCount}) 超过上限 (${this.budgets.maxMemoryChars})，请先合并或下沉条目到专题。`,
         );
       }
@@ -609,7 +611,7 @@ export class MindWriter {
     } catch (error) {
       if (anyDiskMutation) {
         try {
-          const currentTopics = await listAllTopics(this.dataDir, today);
+          const currentTopics = await listAllTopics(this.dataDir, currentDate);
           const outlines = currentTopics.map((t) => buildTopicOutline(t, this.budgets.maxTopicChars));
           const latestMem = await readMemoryFile(this.dataDir);
           const syncedMem = replaceTopicsSectionInMemoryRaw(latestMem.rawText, outlines);

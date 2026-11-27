@@ -25,6 +25,7 @@ import {
   DEFAULT_MAX_TOPIC_CHARS,
   DEFAULT_MAX_TOPICS,
   MEMORY_SECTIONS,
+  MindValidationError,
 } from "./types.ts";
 import type {
   CuratedSearchHit,
@@ -639,7 +640,9 @@ export function replaceLineInRaw(
     throw new Error(`目标 ${targetLabel} 原文行已变化，无法安全就地修改。`);
   }
   if (hasContinuationLineAfter(lines, lineIndex)) {
-    throw new Error(`目标 ${targetLabel} 匹配条目包含手工续行，为防止丢失人工内容已拒绝自动修改。`);
+    throw new MindValidationError(
+      `目标 ${targetLabel} 匹配条目包含手工续行，为防止丢失人工内容已拒绝自动修改。`,
+    );
   }
   lines[lineIndex] = nextLine;
   return `${lines.join("\n").replace(/\n+$/, "")}\n`;
@@ -658,7 +661,9 @@ export function removeLineInRaw(
     throw new Error(`目标 ${targetLabel} 原文行已变化，无法安全就地删除。`);
   }
   if (hasContinuationLineAfter(lines, lineIndex)) {
-    throw new Error(`目标 ${targetLabel} 匹配条目包含手工续行，为防止丢失人工内容已拒绝自动删除。`);
+    throw new MindValidationError(
+      `目标 ${targetLabel} 匹配条目包含手工续行，为防止丢失人工内容已拒绝自动删除。`,
+    );
   }
   lines.splice(lineIndex, 1);
   return `${lines.join("\n").replace(/\n+$/, "")}\n`;

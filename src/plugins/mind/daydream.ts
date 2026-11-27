@@ -14,6 +14,7 @@ import {
   writeCursorAtomic,
 } from "./storage.ts";
 import {
+  DEFAULT_DAYDREAM_MAX_CORRECTION_RETRIES,
   DEFAULT_DAYDREAM_MAX_STEPS,
   DEFAULT_DAYDREAM_STEP_TIMEOUT_MS,
   DEFAULT_MAX_BATCH_CHARS,
@@ -28,6 +29,7 @@ import type {
   MindCursor,
   MindWriteOp,
 } from "./types.ts";
+import { MindValidationError } from "./writer.ts";
 import type { MindWriter } from "./writer.ts";
 
 export const DAYDREAM_READ_TOPIC_TOOL_NAME = "read_topic";
@@ -62,7 +64,6 @@ export const DAYDREAM_SYSTEM_PROMPT = `你是 Amadeus 的后台记忆整理模�
 - 单条 \`text\` 保持客观精炼、一事实一条，不超过 300 字符，不要在 \`text\` 中自行拼接日期或来源标记。
 - 新增到专题时，优先复用已有 \`topic:<slug>\` 及其已有 \`## 小节\`；确无合适专题再新建（\`slug\` 仅允许小写字母、数字与连字符，并附 \`title\` 与一句话 \`summary\`）。
 - 当 \`MEMORY\` 接近容量上限时，主动通过 \`edit\` 合并同类项，或将长细节移入对应专题并 \`remove\` 主文件旧条目。
-- 每条 \`add\` / \`edit\` 必须引用本批对话中真实存在的 \`source\` 锚点（如 \`amadeus:seg5#42\`），严禁编造。
 
 ## 输出格式
 查重完毕后，仅输出严格 JSON（宁缺毋滥，能合并的条目勿拆分）：
@@ -72,8 +73,7 @@ export const DAYDREAM_SYSTEM_PROMPT = `你是 Amadeus 的后台记忆整理模�
       "op": "add",
       "target": "MEMORY",
       "section": "用户画像与偏好",
-      "text": "简洁事实正文",
-      "source": "amadeus:seg5#42"
+      "text": "简洁事实正文"
     },
     {
       "op": "add",
@@ -81,15 +81,13 @@ export const DAYDREAM_SYSTEM_PROMPT = `你是 Amadeus 的后台记忆整理模�
       "section": "正在读",
       "title": "仅新建专题时提供",
       "summary": "仅新建专题时提供",
-      "text": "简洁事实正文",
-      "source": "amadeus:seg5#45"
+      "text": "简洁事实正文"
     },
     {
       "op": "edit",
       "target": "MEMORY",
       "match": "待替换旧条目的原文或唯一子串",
-      "text": "更新后的完整事实正文",
-      "source": "amadeus:seg5#48"
+      "text": "更新后的完整事实正文"
     },
     {
       "op": "remove",
@@ -124,7 +122,7 @@ function optionalNonEmptyString(rec: Record<string, unknown>, key: string): stri
   const val = rec[key];
   if (val === undefined) return undefined;
   if (typeof val !== "string") {
-    throw new Error(`字段 "${key}" 必须为字符串。`);
+    throw new MindValidationError(`字段 "${key}" 必须为字符串。`);
   }
   const trimmed = val.trim();
   return trimmed.length > 0 ? trimmed : undefined;
@@ -133,14 +131,21 @@ function optionalNonEmptyString(rec: Record<string, unknown>, key: string): stri
 function requireNonEmptyString(rec: Record<string, unknown>, key: string): string {
   const val = optionalNonEmptyString(rec, key);
   if (!val) {
-    throw new Error(`字段 "${key}" 必须为非空字符串。`);
+    throw new MindValidationError(`字段 "${key}" 必须为非空字符串。`);
   }
   return val;
 }
 
+function optionalSourceString(rec: Record<string, unknown>): string | undefined {
+  const val = rec["source"];
+  if (typeof val !== "string") return undefined;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function parseMindWriteOp(raw: unknown): MindWriteOp {
   if (!isPlainRecord(raw)) {
-    throw new Error("单条操作必须为 JSON 对象。");
+    throw new MindValidationError("单条操作必须为 JSON 对象。");
   }
   const op = raw["op"];
   const target = requireNonEmptyString(raw, "target");
@@ -149,7 +154,7 @@ export function parseMindWriteOp(raw: unknown): MindWriteOp {
     const section = optionalNonEmptyString(raw, "section");
     const title = optionalNonEmptyString(raw, "title");
     const summary = optionalNonEmptyString(raw, "summary");
-    const source = optionalNonEmptyString(raw, "source");
+    const source = optionalSourceString(raw);
     return {
       op: "add",
       target,
@@ -161,7 +166,7 @@ export function parseMindWriteOp(raw: unknown): MindWriteOp {
     };
   }
   if (op === "edit") {
-    const source = optionalNonEmptyString(raw, "source");
+    const source = optionalSourceString(raw);
     return {
       op: "edit",
       target,
@@ -177,7 +182,7 @@ export function parseMindWriteOp(raw: unknown): MindWriteOp {
       match: requireNonEmptyString(raw, "match"),
     };
   }
-  throw new Error(`非法操作类型 "${String(op)}"：仅支持 add / edit / remove。`);
+  throw new MindValidationError(`非法操作类型 "${String(op)}"：仅支持 add / edit / remove。`);
 }
 
 export function parseDaydreamResponseJson(
@@ -210,20 +215,30 @@ export function parseDaydreamResponseJson(
   }
 
   if (!isPlainRecord(parsed)) {
-    throw new Error(`Daydream 输出不是合法 JSON 对象: ${lastError}`);
+    throw new MindValidationError(`Daydream 输出不是合法 JSON 对象: ${lastError}`);
   }
 
   const rawOps = parsed["ops"];
   if (!Array.isArray(rawOps)) {
-    throw new Error('Daydream 输出缺少数组字段 "ops"。');
+    throw new MindValidationError('Daydream 输出缺少数组字段 "ops"。');
   }
   if (rawOps.length > maxOpsPerBatch) {
-    throw new Error(`Daydream 单批操作数 (${rawOps.length}) 超过上限 (${maxOpsPerBatch})。`);
+    throw new MindValidationError(
+      `Daydream 单批操作数 (${rawOps.length}) 超过上限 (${maxOpsPerBatch})。`,
+    );
   }
 
   const ops = rawOps.map(parseMindWriteOp);
   const summary = typeof parsed["summary"] === "string" ? parsed["summary"].trim() : "";
   return { ops, summary };
+}
+
+function resolveBatchDefaultDate(batch: CleanedBatch, fallbackDate: string): string {
+  let latestDate: string | undefined;
+  for (const date of batch.validSources.values()) {
+    latestDate = date;
+  }
+  return latestDate ?? fallbackDate;
 }
 
 export interface DaydreamRunnerConfig {
@@ -236,6 +251,7 @@ export interface DaydreamRunnerConfig {
   readonly maxSingleMessageChars?: number;
   readonly maxOpsPerBatch?: number;
   readonly maxSteps?: number;
+  readonly maxCorrectionRetries?: number;
   readonly stepTimeoutMs?: number;
   readonly now?: () => Date;
   readonly onAppliedChanges?: () => void;
@@ -246,6 +262,7 @@ export class MindDaydreamRunner {
   private readonly maxSingleMessageChars: number;
   private readonly maxOpsPerBatch: number;
   private readonly maxSteps: number;
+  private readonly maxCorrectionRetries: number;
   private readonly stepTimeoutMs: number;
   private readonly now: () => Date;
 
@@ -255,6 +272,14 @@ export class MindDaydreamRunner {
       config.maxSingleMessageChars ?? DEFAULT_MAX_SINGLE_MESSAGE_CHARS;
     this.maxOpsPerBatch = config.maxOpsPerBatch ?? DEFAULT_MAX_OPS_PER_BATCH;
     this.maxSteps = config.maxSteps ?? DEFAULT_DAYDREAM_MAX_STEPS;
+    const rawMaxCorrectionRetries = config.maxCorrectionRetries;
+    this.maxCorrectionRetries =
+      rawMaxCorrectionRetries !== undefined && Number.isFinite(rawMaxCorrectionRetries)
+        ? Math.min(
+            DEFAULT_DAYDREAM_MAX_CORRECTION_RETRIES,
+            Math.max(0, Math.floor(rawMaxCorrectionRetries)),
+          )
+        : DEFAULT_DAYDREAM_MAX_CORRECTION_RETRIES;
     this.stepTimeoutMs = config.stepTimeoutMs ?? DEFAULT_DAYDREAM_STEP_TIMEOUT_MS;
     this.now = config.now ?? (() => new Date());
   }
@@ -314,33 +339,24 @@ export class MindDaydreamRunner {
         continue;
       }
 
-      const batchResult = await this.processSingleBatch(batch, signal);
-      totalUsage = addUsage(totalUsage, batchResult.usage);
+      const batchOutcome = await this.processAndCommitSingleBatch(batch, signal);
+      totalUsage = addUsage(totalUsage, batchOutcome.usage);
+      appliedOps += batchOutcome.applied;
+      skippedDuplicates += batchOutcome.skippedDuplicates;
 
-      if (signal.aborted) {
-        throw new DOMException("Aborted", "AbortError");
-      }
-
-      if (batchResult.ops.length > 0) {
-        const writeOutcome = await this.config.writer.applyOperations({
-          ops: batchResult.ops,
-          actor: "daydream",
-          summary: batchResult.summary,
-          allowOpSource: true,
-          validSources: batch.validSources,
-          usage: batchResult.usage,
-          signal,
-        });
-        appliedOps += writeOutcome.applied;
-        skippedDuplicates += writeOutcome.skippedDuplicates;
-        if (writeOutcome.changed) {
+      try {
+        await writeCursorAtomic(this.config.dataDir, batch.endCursor);
+        cursor = batch.endCursor;
+        processedBatches++;
+      } finally {
+        if (batchOutcome.changed) {
           this.config.onAppliedChanges?.();
         }
       }
 
-      await writeCursorAtomic(this.config.dataDir, batch.endCursor);
-      cursor = batch.endCursor;
-      processedBatches++;
+      if (signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
     }
 
     return {
@@ -382,17 +398,20 @@ export class MindDaydreamRunner {
     ].join("\n");
   }
 
-  private async processSingleBatch(
+  private async processAndCommitSingleBatch(
     batch: CleanedBatch,
     signal: AbortSignal,
   ): Promise<{
-    readonly ops: readonly MindWriteOp[];
-    readonly summary: string;
+    readonly applied: number;
+    readonly skippedDuplicates: number;
+    readonly changed: boolean;
     readonly usage: LlmUsage;
   }> {
     const userPrompt = await this.buildUserPrompt(batch);
     const messages: LlmMessage[] = [{ role: "user", content: userPrompt }];
+    const batchDefaultDate = resolveBatchDefaultDate(batch, formatIsoDate(this.now()));
     let totalUsage: LlmUsage = emptyUsage();
+    let correctionRetries = 0;
 
     for (let step = 0; step < this.maxSteps; step++) {
       if (signal.aborted) {
@@ -426,12 +445,57 @@ export class MindDaydreamRunner {
             `Daydream 响应未以 stop 正常结束 (stopReason=${String(turn.stopReason)})，拒绝解析并提交。`,
           );
         }
-        const parsed = parseDaydreamResponseJson(turn.assistantText, this.maxOpsPerBatch);
-        return {
-          ops: parsed.ops,
-          summary: parsed.summary,
-          usage: totalUsage,
-        };
+
+        try {
+          const parsed = parseDaydreamResponseJson(turn.assistantText, this.maxOpsPerBatch);
+          if (signal.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+          }
+          if (parsed.ops.length === 0) {
+            return {
+              applied: 0,
+              skippedDuplicates: 0,
+              changed: false,
+              usage: totalUsage,
+            };
+          }
+          const writeOutcome = await this.config.writer.applyOperations({
+            ops: parsed.ops,
+            actor: "daydream",
+            summary: parsed.summary,
+            defaultDate: batchDefaultDate,
+            usage: totalUsage,
+            signal,
+          });
+          return {
+            applied: writeOutcome.applied,
+            skippedDuplicates: writeOutcome.skippedDuplicates,
+            changed: writeOutcome.changed,
+            usage: totalUsage,
+          };
+        } catch (error) {
+          if (
+            !(error instanceof MindValidationError) ||
+            signal.aborted ||
+            correctionRetries >= this.maxCorrectionRetries ||
+            step + 1 >= this.maxSteps
+          ) {
+            throw error;
+          }
+          correctionRetries++;
+          const assistantContent =
+            turn.assistantText.trim().length > 0 ? turn.assistantText : "(空输出)";
+          messages.push({ role: "assistant", content: assistantContent });
+          messages.push({
+            role: "user",
+            content: [
+              `上一轮输出未通过确定性校验（自动纠错重试 ${correctionRetries}/${this.maxCorrectionRetries}），未写入任何文件：`,
+              `错误原因：${error.message}`,
+              `请根据上述错误原地修正（如需核对专题旧文可再次调用 ${DAYDREAM_READ_TOPIC_TOOL_NAME}），然后重新输出完整的严格 JSON（若无需更新可直接返回 {"ops": [], "summary": ""}）。`,
+            ].join("\n"),
+          });
+          continue;
+        }
       }
 
       if (turn.stopReason !== "tool_use" && turn.stopReason !== "stop") {

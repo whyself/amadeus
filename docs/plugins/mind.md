@@ -94,7 +94,7 @@ flowchart TB
 1. **目录结构、容量预算与只读隔离**
    - 默认数据根目录位于 `%USERPROFILE%\.amadeus\`，由应用入口解析绝对路径后注入 `createMindPlugin`，并将受管路径（`SOUL.md`、`MEMORY.md`、`topics/`、`runtime/`）注入宿主 `pathPolicy.protectedWritePaths`（写保护与插件启停解耦，且不误伤 `~/.amadeus/` 下同级插件目录如 `downloads/`）；受管目录读写拒绝符号链接与 Windows junction。
    - `SOUL.md` 仅在缺失时独占创建留白模板（`wx`），永久排除在 `mind_write` 与 Daydream 的合法写目标之外。
-   - `MEMORY.md` 固定包含 `用户画像与偏好`、`长期背景与关系`、`近期动态与待跟进` 与代码自动维护的 `Topics` 四个二级区块，硬预算 `<= 120` 行且 `<= 6,000` Unicode code points，单条 `<= 300` 字符；条目格式为 `- <正文> [YYYY-MM-DD | src: amadeus:seg<N>#<seq>]`（日期取对应原始消息时间，兼容无后缀人工手写条目）。
+   - `MEMORY.md` 固定包含 `用户画像与偏好`、`长期背景与关系`、`近期动态与待跟进` 与代码自动维护的 `Topics` 四个二级区块，硬预算 `<= 120` 行且 `<= 6,000` Unicode code points，单条 `<= 300` 字符；新写入与更新的条目格式为 `- <正文> [YYYY-MM-DD]`（Daydream 取本批最后一条有效消息日期，`mind_write` 取最新可信用户消息或当日日期，不写入 `src:` 来源锚点；若模型顺手携带任意 `source` 字段则完全静默忽略），解析器向后兼容磁盘存量带 `[YYYY-MM-DD | src: ...]` 的旧条目及无后缀人工手写条目。
    - `topics/<slug>.md` 含 `title` / `summary` / `updated` 三字段 Frontmatter 与自由二级小节，单篇 `<= 16,000` 字符，最多 `40` 篇，`slug` 匹配 `^[a-z0-9][a-z0-9-]{1,48}$`；插件激活时自动核对修复 `MEMORY.md` 的 `## Topics` 目录。
    - `runtime/` 存放 `history.sqlite`、`cursor.json`（单主会话 `{ segment, lastSeq }`）、Append-Only `journal.jsonl` 与跨进程独占锁 `mind.lock`。
 
@@ -107,7 +107,8 @@ flowchart TB
 
 3. **共享串行写入器与锁内预演**
    - `mind_write` 与 Daydream 共用同一实例内串行队列与跨进程短持有锁 `mind.lock`（原子获锁、核验持有者释放、超时报错并输出残锁诊断路径）。
-   - Daydream 在锁外调用模型；提交时在锁内重读磁盘并对整批操作（单批上限 `30` 项）执行内存预演、全库规范化去重、两级确定性定位（整条精确相等优先，其次唯一子串包含；0 命中或多命中拒绝）与硬预算校验；全部通过后依次单文件 `.tmp` + `rename` 落盘并追加 `journal.jsonl`，任一校验失败则零文件改写。
+   - Daydream 在锁外调用模型；提交时在锁内重读磁盘并对整批操作（单批上限 `30` 项）执行内存预演、全库规范化去重、两级确定性定位（整条精确相等优先，其次唯一子串包含；0 命中或多命中拒绝）与硬预算校验；全部通过后依次单文件 `.tmp` + `rename` 落盘并追加 `journal.jsonl`，任一校验失败则零文件改写并立即释放文件锁。
+   - **Daydream 确定性校验自动纠错重试**：单批输出若遇 JSON 解析/结构非法或锁内预演校验失败（如非法 `target`/`section`、`match` 0 命中或多命中、命中含手工续行保护的条目、超单条或总预算），Daydream 将具体错误原因回传同一对话循环，要求模型原地修正（可再次调用 `read_topic` 核对）并重新输出完整合法 JSON，单批最多自动纠错重试 `3` 次（硬上限 `3` 次，可配置更低值但不可突破；同时受单批步数预算、单步模型流式调用超时 `stepTimeoutMs` 与 `AbortSignal` 约束；连续失败则明确报错且零脏写、不推进游标）。非校验类异常（如异常 `stopReason`、残锁超时、路径越界与取消信号）直接失败不重试；批次成功落盘后优先收尾推进该批游标，再响应迟到的取消信号，防止记忆已提交但游标滞后。
 
 4. **确定性清洗、跨段回合拼接与阶段 B 触发 Daydream**
    - 清洗器按原始 `(segment, seq)` 去重并利用 `carriedFrom` 拼接跨物理切段的完整逻辑回合，仅保留 `trustedChannels` 的已闭合回合（暂缓尚未闭合的活跃尾轮），整块剥离 `reasoning`、`toolCalls` 与 `tool_result`，日常对话原文不裁（仅对超 `12,000` 字符异常单条与超 `16,000` 字符单回合做头尾防爆裁剪）。

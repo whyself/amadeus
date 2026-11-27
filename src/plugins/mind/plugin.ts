@@ -5,7 +5,7 @@ import { emptyUsage } from "../../core/types.ts";
 import type { SystemBlock } from "../../core/types.ts";
 import type { HostEvent, HostExtensionApi, HostPlugin } from "../../host/types.ts";
 import type { ToolDefinition } from "../../runtime/types.ts";
-import { extractHistoryWindow, formatAnchor, parseAnchor } from "./cleaner.ts";
+import { extractHistoryWindow, parseAnchor } from "./cleaner.ts";
 import { getNextSegmentQueryStart, MindDaydreamRunner, parseMindWriteOp } from "./daydream.ts";
 import { redactSecrets } from "./external/sanitize.ts";
 import { ExternalSessionsSynchronizer } from "./external/sync.ts";
@@ -32,6 +32,7 @@ import {
   unicodeLength,
 } from "./storage.ts";
 import {
+  DEFAULT_DAYDREAM_MAX_CORRECTION_RETRIES,
   DEFAULT_DAYDREAM_MAX_STEPS,
   DEFAULT_DAYDREAM_STEP_TIMEOUT_MS,
   DEFAULT_LOCK_TIMEOUT_MS,
@@ -258,6 +259,8 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
     options.maxSingleMessageChars ?? DEFAULT_MAX_SINGLE_MESSAGE_CHARS;
   const maxOpsPerBatch = options.maxOpsPerBatch ?? DEFAULT_MAX_OPS_PER_BATCH;
   const daydreamMaxSteps = options.daydreamMaxSteps ?? DEFAULT_DAYDREAM_MAX_STEPS;
+  const daydreamMaxCorrectionRetries =
+    options.daydreamMaxCorrectionRetries ?? DEFAULT_DAYDREAM_MAX_CORRECTION_RETRIES;
   const daydreamStepTimeoutMs =
     options.daydreamStepTimeoutMs ?? DEFAULT_DAYDREAM_STEP_TIMEOUT_MS;
   const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
@@ -592,9 +595,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
     }
   };
 
-  const resolveLatestTrustedUserSource = async (
-    rt: ActiveMindRuntime,
-  ): Promise<{ readonly source?: string; readonly date: string }> => {
+  const resolveLatestTrustedUserDate = async (rt: ActiveMindRuntime): Promise<string> => {
     const fallbackDate = formatIsoDate(now());
     try {
       const segments = await rt.api.readSegments();
@@ -606,17 +607,13 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
           if (!ev || ev.carriedFrom || ev.type !== "user_message") continue;
           if (!trustedChannels.has(ev.channel)) continue;
           const parsedDate = new Date(ev.ts);
-          const date = Number.isNaN(parsedDate.getTime()) ? fallbackDate : formatIsoDate(parsedDate);
-          return {
-            source: formatAnchor(seg.segment, ev.seq),
-            date,
-          };
+          return Number.isNaN(parsedDate.getTime()) ? fallbackDate : formatIsoDate(parsedDate);
         }
       }
     } catch {
       void 0;
     }
-    return { date: fallbackDate };
+    return fallbackDate;
   };
 
   const computeStatus = async (): Promise<MindStatusView> => {
@@ -740,6 +737,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
         maxSingleMessageChars,
         maxOpsPerBatch,
         maxSteps: daydreamMaxSteps,
+        maxCorrectionRetries: daydreamMaxCorrectionRetries,
         stepTimeoutMs: daydreamStepTimeoutMs,
         now,
         onAppliedChanges: () => {
@@ -1172,15 +1170,13 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
           concurrencySafe: false,
           execute: async (args, ctx) => {
             const parsedOp = parseMindWriteOp(args);
-            const { source, date } = await resolveLatestTrustedUserSource(rt);
+            const date = await resolveLatestTrustedUserDate(rt);
             const summaryNote =
               typeof args["summaryNote"] === "string" ? args["summaryNote"].trim() : undefined;
             const result = await rt.writer.applyOperations({
               ops: [parsedOp],
               actor: "user_explicit",
-              allowOpSource: false,
               defaultDate: date,
-              ...(source ? { defaultSource: source } : {}),
               ...(summaryNote ? { summary: summaryNote } : {}),
               signal: ctx.signal,
             });
