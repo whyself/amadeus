@@ -8,11 +8,14 @@ import { createInterface } from "node:readline/promises";
 import {
   createBrowserPlugin,
   createDefaultSessionHost,
+  createDsWebToolsPluginWithHandle,
   createHerdrPlugin,
   createMcpPlugin,
   createMindPlugin,
   createModelProvider,
   createSchedulerPluginWithHandle,
+  DEFAULT_DS_WEB_TOOLS_BASE_URL,
+  DS_WEB_SEARCH_TOOL_NAME,
   FileMcpTokenStore,
   formatIsoDate,
   getMemoryPath,
@@ -27,10 +30,14 @@ import {
   resolveDefaultMindDataDir,
   sanitizeTerminalAndMetaText,
   totalInputTokens,
+  validateDsWebBaseUrl,
+  validateDsWebPolicyConfig,
 } from "../src/index.ts";
 import type {
   ApprovalRequestView,
   BrowserTabGroupColor,
+  DsWebToolsConflictPolicy,
+  DsWebToolsPluginHandle,
   HostEvent,
   HostPlugin,
   HostSubscription,
@@ -78,6 +85,11 @@ const BROWSER_SUBCOMMANDS: readonly string[] = [
 ];
 const MIND_SUBCOMMANDS: readonly string[] = ["status", "sync", "toggle"];
 const MIND_TOGGLE_TARGETS: readonly string[] = ["soul", "memory", "daydream", "external"];
+const DSWEB_SUBCOMMANDS: readonly string[] = ["status"];
+const DS_WEB_CONFLICT_POLICIES: readonly DsWebToolsConflictPolicy[] = [
+  "yield_to_native",
+  "force_plugin",
+];
 const BROWSER_GROUP_COLORS: readonly BrowserTabGroupColor[] = [
   "grey",
   "blue",
@@ -104,6 +116,12 @@ const PLUGIN_CONFIG_KEYS: Readonly<Record<CliPluginId, readonly string[]>> = {
     "allowedDomains",
     "allowPrivateNetwork",
   ],
+  "ds-web-tools": [
+    "conflictPolicy",
+    "allowedDomains",
+    "denyDomains",
+    "localization",
+  ],
 };
 const AT_TRAILING_PUNCT_RE = /[.,;:!?)\]}>]+$/;
 const AT_STOP_CHAR_RE = /[\s，。；：！？（）【】《》、]/;
@@ -122,9 +140,9 @@ const CORE_SYSTEM_PROMPT = [
   "始终以当前声明的工具定义为准（优先于较早轮次的对话假设），涉及本地文件、当前时间、MCP 服务或网页浏览时直接调用可用工具。",
 ].join("\n");
 
-export type CliPluginId = "mind" | "mcp" | "browser";
+export type CliPluginId = "mind" | "mcp" | "browser" | "ds-web-tools";
 
-const KNOWN_PLUGIN_IDS: readonly CliPluginId[] = ["mind", "mcp", "browser"];
+const KNOWN_PLUGIN_IDS: readonly CliPluginId[] = ["mind", "mcp", "browser", "ds-web-tools"];
 
 export interface CliMindPluginConfig {
   readonly dataDir: string;
@@ -148,6 +166,13 @@ export interface CliBrowserPluginConfig {
   readonly allowPrivateNetwork: boolean;
 }
 
+export interface CliDsWebToolsPluginConfig {
+  readonly conflictPolicy: DsWebToolsConflictPolicy;
+  readonly allowedDomains?: readonly string[];
+  readonly denyDomains?: readonly string[];
+  readonly localization?: string;
+}
+
 export type CliPluginEntry =
   | {
       readonly id: "mind";
@@ -163,6 +188,11 @@ export type CliPluginEntry =
       readonly id: "browser";
       readonly enabled: boolean;
       readonly config: CliBrowserPluginConfig;
+    }
+  | {
+      readonly id: "ds-web-tools";
+      readonly enabled: boolean;
+      readonly config: CliDsWebToolsPluginConfig;
     };
 
 export interface CliPluginsConfig {
@@ -179,7 +209,14 @@ interface CliArgs {
 }
 
 interface EnvConfig {
+  readonly protocol: ProviderProtocol;
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly modelId: string;
+  readonly sendReasoningContent: boolean;
+  readonly requestedNativeWebSearch: boolean;
   readonly providerConfig: ModelProviderConfig;
+  readonly nativeWebSearch: boolean;
   readonly permissionMode: PermissionMode;
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
@@ -188,6 +225,9 @@ interface EnvConfig {
   readonly pluginsConfigPath: string;
   readonly mcpConfigPath: string;
   readonly mcpTokenPath: string;
+  readonly dsWebApiKey: string;
+  readonly dsWebBaseUrl: string;
+  readonly dsWebTimeoutMs?: number;
   readonly mindDefaults: {
     readonly enabled: boolean;
     readonly config: CliMindPluginConfig;
@@ -200,10 +240,14 @@ interface EnvConfig {
     readonly enabled: boolean;
     readonly config: CliMcpPluginConfig;
   };
+  readonly dsWebDefaults: {
+    readonly enabled: boolean;
+    readonly config: CliDsWebToolsPluginConfig;
+  };
 }
 
 function isCliPluginId(raw: string): raw is CliPluginId {
-  return raw === "mind" || raw === "mcp" || raw === "browser";
+  return raw === "mind" || raw === "mcp" || raw === "browser" || raw === "ds-web-tools";
 }
 
 function parseCliPluginId(raw: string, flagName: string): CliPluginId {
@@ -335,6 +379,153 @@ function parseCsvList(raw: string | undefined): readonly string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
+function parseDsWebConflictPolicy(
+  raw: string | undefined,
+  label = "AMADEUS_DS_WEB_TOOLS_CONFLICT_POLICY",
+): DsWebToolsConflictPolicy {
+  const value = raw?.trim().toLowerCase() || "yield_to_native";
+  if (value === "yield_to_native" || value === "force_plugin") {
+    return value;
+  }
+  throw new Error(
+    `Invalid ${label} "${value}": expected one of ${DS_WEB_CONFLICT_POLICIES.join(" | ")}.`,
+  );
+}
+
+function buildModelProviderConfigFromParts(parts: {
+  readonly protocol: ProviderProtocol;
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly modelId: string;
+  readonly maxOutputTokens: number;
+  readonly sendReasoningContent: boolean;
+  readonly nativeWebSearch: boolean;
+}): { readonly providerConfig: ModelProviderConfig; readonly nativeWebSearch: boolean } {
+  switch (parts.protocol) {
+    case "anthropic-messages":
+      return {
+        providerConfig: {
+          protocol: parts.protocol,
+          baseUrl: parts.baseUrl,
+          apiKey: parts.apiKey,
+          modelId: parts.modelId,
+          maxOutputTokens: parts.maxOutputTokens,
+          ...(parts.nativeWebSearch ? { nativeWebSearch: true } : {}),
+        },
+        nativeWebSearch: parts.nativeWebSearch,
+      };
+    case "openai-completions":
+      if (parts.nativeWebSearch) {
+        throw new Error(
+          'AMADEUS_NATIVE_WEB_SEARCH=true requires AMADEUS_PROTOCOL="anthropic-messages" or "openai-responses".',
+        );
+      }
+      return {
+        providerConfig: {
+          protocol: parts.protocol,
+          baseUrl: parts.baseUrl,
+          apiKey: parts.apiKey,
+          modelId: parts.modelId,
+          maxOutputTokens: parts.maxOutputTokens,
+          sendReasoningContent: parts.sendReasoningContent,
+        },
+        nativeWebSearch: false,
+      };
+    case "openai-responses":
+      return {
+        providerConfig: {
+          protocol: parts.protocol,
+          baseUrl: parts.baseUrl,
+          apiKey: parts.apiKey,
+          modelId: parts.modelId,
+          maxOutputTokens: parts.maxOutputTokens,
+          ...(parts.nativeWebSearch ? { nativeWebSearch: true } : {}),
+        },
+        nativeWebSearch: parts.nativeWebSearch,
+      };
+  }
+}
+
+function resolveEffectiveEnvConfig(env: EnvConfig, pluginsConfig: CliPluginsConfig): EnvConfig {
+  const dsWebEntry = pluginsConfig.plugins.find((entry) => entry.id === "ds-web-tools");
+  const suppressNativeWebSearch =
+    dsWebEntry?.id === "ds-web-tools" &&
+    dsWebEntry.enabled &&
+    env.dsWebApiKey.length > 0 &&
+    dsWebEntry.config.conflictPolicy === "force_plugin";
+  const effectiveNative = suppressNativeWebSearch ? false : env.requestedNativeWebSearch;
+  const { providerConfig, nativeWebSearch } = buildModelProviderConfigFromParts({
+    protocol: env.protocol,
+    baseUrl: env.baseUrl,
+    apiKey: env.apiKey,
+    modelId: env.modelId,
+    maxOutputTokens: env.maxOutputTokens,
+    sendReasoningContent: env.sendReasoningContent,
+    nativeWebSearch: effectiveNative,
+  });
+  return {
+    ...env,
+    providerConfig,
+    nativeWebSearch,
+  };
+}
+
+export function createDynamicNativeWebSearchProvider(
+  withoutNative: ModelProvider,
+  withNative: ModelProvider | null,
+  shouldUseNative: () => boolean,
+): ModelProvider {
+  return {
+    modelId: withoutNative.modelId,
+    stream(params) {
+      const target = withNative && shouldUseNative() ? withNative : withoutNative;
+      return target.stream(params);
+    },
+  };
+}
+
+function buildProviderPair(
+  env: EnvConfig,
+  pluginsConfig: CliPluginsConfig,
+): {
+  readonly effectiveEnv: EnvConfig;
+  readonly withoutNative: ModelProvider;
+  readonly withNative: ModelProvider | null;
+} {
+  const effectiveEnv = resolveEffectiveEnvConfig(env, pluginsConfig);
+  const baseBuilt = buildModelProviderConfigFromParts({
+    protocol: env.protocol,
+    baseUrl: env.baseUrl,
+    apiKey: env.apiKey,
+    modelId: env.modelId,
+    maxOutputTokens: env.maxOutputTokens,
+    sendReasoningContent: env.sendReasoningContent,
+    nativeWebSearch: false,
+  });
+  const withoutNative = createModelProvider(baseBuilt.providerConfig);
+  const canEnableNative =
+    env.requestedNativeWebSearch &&
+    (env.protocol === "anthropic-messages" || env.protocol === "openai-responses");
+  const withNative = canEnableNative
+    ? createModelProvider(
+        buildModelProviderConfigFromParts({
+          protocol: env.protocol,
+          baseUrl: env.baseUrl,
+          apiKey: env.apiKey,
+          modelId: env.modelId,
+          maxOutputTokens: env.maxOutputTokens,
+          sendReasoningContent: env.sendReasoningContent,
+          nativeWebSearch: true,
+        }).providerConfig,
+      )
+    : null;
+  return {
+    effectiveEnv,
+    withoutNative,
+    withNative,
+  };
+}
+
 function readEnvConfig(cli: CliArgs): EnvConfig {
   const protocol = parseProtocol(process.env["AMADEUS_PROTOCOL"]);
   const baseUrl = process.env["AMADEUS_BASE_URL"]?.trim() ?? "";
@@ -365,45 +556,42 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
   const mcpTokenPath =
     process.env["AMADEUS_MCP_TOKEN_STORE"]?.trim() || resolveDefaultMcpTokenPath();
 
-  const nativeWebSearch = parseBooleanEnv("AMADEUS_NATIVE_WEB_SEARCH", false);
-  let providerConfig: ModelProviderConfig;
-  switch (protocol) {
-    case "anthropic-messages":
-      providerConfig = {
-        protocol,
-        baseUrl,
-        apiKey,
-        modelId,
-        maxOutputTokens,
-        ...(nativeWebSearch ? { nativeWebSearch } : {}),
-      };
-      break;
-    case "openai-completions":
-      if (nativeWebSearch) {
-        throw new Error(
-          'AMADEUS_NATIVE_WEB_SEARCH=true requires AMADEUS_PROTOCOL="anthropic-messages" or "openai-responses".',
-        );
-      }
-      providerConfig = {
-        protocol,
-        baseUrl,
-        apiKey,
-        modelId,
-        maxOutputTokens,
-        sendReasoningContent: parseBooleanEnv("AMADEUS_SEND_REASONING", false),
-      };
-      break;
-    case "openai-responses":
-      providerConfig = {
-        protocol,
-        baseUrl,
-        apiKey,
-        modelId,
-        maxOutputTokens,
-        ...(nativeWebSearch ? { nativeWebSearch } : {}),
-      };
-      break;
+  const requestedNativeWebSearch = parseBooleanEnv("AMADEUS_NATIVE_WEB_SEARCH", false);
+  const sendReasoningContent = parseBooleanEnv("AMADEUS_SEND_REASONING", false);
+  if (protocol === "openai-completions" && requestedNativeWebSearch) {
+    throw new Error(
+      'AMADEUS_NATIVE_WEB_SEARCH=true requires AMADEUS_PROTOCOL="anthropic-messages" or "openai-responses".',
+    );
   }
+
+  const dsWebEnabled = parseBooleanEnv("AMADEUS_DS_WEB_TOOLS_ENABLED", true);
+  const dsWebApiKey = process.env["AMADEUS_DS_WEB_TOOLS_API_KEY"]?.trim() ?? "";
+  const dsWebBaseUrl = validateDsWebBaseUrl(
+    process.env["AMADEUS_DS_WEB_TOOLS_BASE_URL"]?.trim() || DEFAULT_DS_WEB_TOOLS_BASE_URL,
+  );
+  const dsWebConflictPolicy = parseDsWebConflictPolicy(
+    process.env["AMADEUS_DS_WEB_TOOLS_CONFLICT_POLICY"],
+  );
+  const dsWebAllowedDomains = parseCsvList(process.env["AMADEUS_DS_WEB_TOOLS_ALLOWED_DOMAINS"]);
+  const dsWebDenyDomains = parseCsvList(process.env["AMADEUS_DS_WEB_TOOLS_DENY_DOMAINS"]);
+  validateDsWebPolicyConfig({
+    ...(dsWebAllowedDomains ? { allowedDomains: dsWebAllowedDomains } : {}),
+    ...(dsWebDenyDomains ? { denyDomains: dsWebDenyDomains } : {}),
+  });
+  const dsWebLocalization = process.env["AMADEUS_DS_WEB_TOOLS_LOCALIZATION"]?.trim() || undefined;
+  const dsWebTimeoutMs = process.env["AMADEUS_DS_WEB_TOOLS_TIMEOUT_MS"]?.trim()
+    ? parsePositiveIntEnv("AMADEUS_DS_WEB_TOOLS_TIMEOUT_MS", 20_000)
+    : undefined;
+
+  const { providerConfig, nativeWebSearch } = buildModelProviderConfigFromParts({
+    protocol,
+    baseUrl,
+    apiKey,
+    modelId,
+    maxOutputTokens,
+    sendReasoningContent,
+    nativeWebSearch: false,
+  });
 
   const mindEnabled = parseBooleanEnv("AMADEUS_MIND_ENABLED", true);
   const mindDataDir = resolveDefaultMindDataDir(process.env);
@@ -425,7 +613,14 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
   const browserAllowPrivate = parseBooleanEnv("AMADEUS_BROWSER_ALLOW_PRIVATE_NETWORK", false);
 
   return {
+    protocol,
+    baseUrl,
+    apiKey,
+    modelId,
+    sendReasoningContent,
+    requestedNativeWebSearch,
     providerConfig,
+    nativeWebSearch,
     permissionMode,
     contextWindow,
     maxOutputTokens,
@@ -434,6 +629,9 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     pluginsConfigPath,
     mcpConfigPath,
     mcpTokenPath,
+    dsWebApiKey,
+    dsWebBaseUrl,
+    ...(dsWebTimeoutMs !== undefined ? { dsWebTimeoutMs } : {}),
     mindDefaults: {
       enabled: mindEnabled,
       config: {
@@ -460,6 +658,15 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
         groupColor: browserGroupColor,
         ...(browserAllowedDomains ? { allowedDomains: browserAllowedDomains } : {}),
         allowPrivateNetwork: browserAllowPrivate,
+      },
+    },
+    dsWebDefaults: {
+      enabled: dsWebEnabled,
+      config: {
+        conflictPolicy: dsWebConflictPolicy,
+        ...(dsWebAllowedDomains ? { allowedDomains: dsWebAllowedDomains } : {}),
+        ...(dsWebDenyDomains ? { denyDomains: dsWebDenyDomains } : {}),
+        ...(dsWebLocalization ? { localization: dsWebLocalization } : {}),
       },
     },
   };
@@ -490,6 +697,11 @@ function createDefaultPluginsConfig(env: EnvConfig): CliPluginsConfig {
         id: "browser",
         enabled: env.browserDefaults.enabled,
         config: env.browserDefaults.config,
+      },
+      {
+        id: "ds-web-tools",
+        enabled: env.dsWebDefaults.enabled,
+        config: env.dsWebDefaults.config,
       },
     ],
   };
@@ -680,6 +892,85 @@ function parseBrowserPluginConfigObject(
   };
 }
 
+function parseDsWebToolsPluginConfigObject(
+  raw: unknown,
+  fallback: CliDsWebToolsPluginConfig,
+  fieldPath: string,
+): CliDsWebToolsPluginConfig {
+  if (raw === undefined) return fallback;
+  if (!isPlainRecord(raw)) {
+    throw new Error(`Expected object at ${fieldPath}.`);
+  }
+  assertAllowedKeys(raw, PLUGIN_CONFIG_KEYS["ds-web-tools"], fieldPath);
+
+  let conflictPolicy = fallback.conflictPolicy;
+  if (raw["conflictPolicy"] !== undefined) {
+    if (typeof raw["conflictPolicy"] !== "string") {
+      throw new Error(`Expected string at ${fieldPath}.conflictPolicy.`);
+    }
+    conflictPolicy = parseDsWebConflictPolicy(raw["conflictPolicy"], `${fieldPath}.conflictPolicy`);
+  }
+
+  let allowedDomains = fallback.allowedDomains;
+  if ("allowedDomains" in raw) {
+    const rawDomains = raw["allowedDomains"];
+    if (rawDomains === undefined || rawDomains === null) {
+      allowedDomains = undefined;
+    } else if (
+      Array.isArray(rawDomains) &&
+      rawDomains.every((item) => typeof item === "string" && item.trim().length > 0)
+    ) {
+      const cleaned = rawDomains.map((item) => item.trim());
+      allowedDomains = cleaned.length > 0 ? cleaned : undefined;
+    } else {
+      throw new Error(`Expected array of non-empty strings at ${fieldPath}.allowedDomains.`);
+    }
+  }
+
+  let denyDomains = fallback.denyDomains;
+  if ("denyDomains" in raw) {
+    const rawDomains = raw["denyDomains"];
+    if (rawDomains === undefined || rawDomains === null) {
+      denyDomains = undefined;
+    } else if (
+      Array.isArray(rawDomains) &&
+      rawDomains.every((item) => typeof item === "string" && item.trim().length > 0)
+    ) {
+      const cleaned = rawDomains.map((item) => item.trim());
+      denyDomains = cleaned.length > 0 ? cleaned : undefined;
+    } else {
+      throw new Error(`Expected array of non-empty strings at ${fieldPath}.denyDomains.`);
+    }
+  }
+
+  validateDsWebPolicyConfig({
+    ...(allowedDomains ? { allowedDomains } : {}),
+    ...(denyDomains ? { denyDomains } : {}),
+  });
+
+  let localization = fallback.localization;
+  if ("localization" in raw) {
+    if (
+      raw["localization"] === undefined ||
+      raw["localization"] === null ||
+      raw["localization"] === ""
+    ) {
+      localization = undefined;
+    } else if (typeof raw["localization"] === "string" && raw["localization"].trim().length > 0) {
+      localization = raw["localization"].trim();
+    } else {
+      throw new Error(`Expected non-empty string or null at ${fieldPath}.localization.`);
+    }
+  }
+
+  return {
+    conflictPolicy,
+    ...(allowedDomains ? { allowedDomains } : {}),
+    ...(denyDomains ? { denyDomains } : {}),
+    ...(localization ? { localization } : {}),
+  };
+}
+
 export function parseCliPluginsYaml(
   rawText: string,
   defaults: CliPluginsConfig,
@@ -759,6 +1050,16 @@ export function parseCliPluginsYaml(
           `${itemPath}.config`,
         ),
       });
+    } else if (id === "ds-web-tools" && fallbackEntry.id === "ds-web-tools") {
+      resolved.push({
+        id: "ds-web-tools",
+        enabled,
+        config: parseDsWebToolsPluginConfigObject(
+          item["config"],
+          fallbackEntry.config,
+          `${itemPath}.config`,
+        ),
+      });
     }
   }
 
@@ -794,6 +1095,19 @@ export function serializeCliPluginsYaml(config: CliPluginsConfig): string {
           config: {
             configFile: entry.config.configFile,
           },
+        };
+      }
+      if (entry.id === "ds-web-tools") {
+        const dsCfg: Record<string, unknown> = {
+          conflictPolicy: entry.config.conflictPolicy,
+          allowedDomains: entry.config.allowedDomains ? [...entry.config.allowedDomains] : [],
+          denyDomains: entry.config.denyDomains ? [...entry.config.denyDomains] : [],
+          localization: entry.config.localization ?? null,
+        };
+        return {
+          id: entry.id,
+          enabled: entry.enabled,
+          config: dsCfg,
         };
       }
       const cfg: Record<string, unknown> = {
@@ -931,6 +1245,71 @@ export function updateCliPluginSetting(
       config: { configFile: value },
     };
     summary = `mcp.configFile = ${value}`;
+  } else if (entry.id === "ds-web-tools") {
+    switch (key) {
+      case "conflictPolicy": {
+        const policy = parseDsWebConflictPolicy(value, "ds-web-tools.conflictPolicy");
+        nextEntry = {
+          ...entry,
+          config: { ...entry.config, conflictPolicy: policy },
+        };
+        summary = `ds-web-tools.conflictPolicy = ${policy}`;
+        break;
+      }
+      case "allowedDomains": {
+        const domains = clearRequested ? undefined : parseCsvList(value);
+        validateDsWebPolicyConfig({
+          ...(domains ? { allowedDomains: domains } : {}),
+          ...(entry.config.denyDomains ? { denyDomains: entry.config.denyDomains } : {}),
+        });
+        const nextCfg: CliDsWebToolsPluginConfig = {
+          conflictPolicy: entry.config.conflictPolicy,
+          ...(domains ? { allowedDomains: domains } : {}),
+          ...(entry.config.denyDomains ? { denyDomains: entry.config.denyDomains } : {}),
+          ...(entry.config.localization ? { localization: entry.config.localization } : {}),
+        };
+        nextEntry = { ...entry, config: nextCfg };
+        summary = domains
+          ? `ds-web-tools.allowedDomains = [${domains.join(", ")}]`
+          : "ds-web-tools.allowedDomains = []";
+        break;
+      }
+      case "denyDomains": {
+        const domains = clearRequested ? undefined : parseCsvList(value);
+        validateDsWebPolicyConfig({
+          ...(entry.config.allowedDomains ? { allowedDomains: entry.config.allowedDomains } : {}),
+          ...(domains ? { denyDomains: domains } : {}),
+        });
+        const nextCfg: CliDsWebToolsPluginConfig = {
+          conflictPolicy: entry.config.conflictPolicy,
+          ...(entry.config.allowedDomains ? { allowedDomains: entry.config.allowedDomains } : {}),
+          ...(domains ? { denyDomains: domains } : {}),
+          ...(entry.config.localization ? { localization: entry.config.localization } : {}),
+        };
+        nextEntry = { ...entry, config: nextCfg };
+        summary = domains
+          ? `ds-web-tools.denyDomains = [${domains.join(", ")}]`
+          : "ds-web-tools.denyDomains = []";
+        break;
+      }
+      case "localization": {
+        const nextCfg: CliDsWebToolsPluginConfig = {
+          conflictPolicy: entry.config.conflictPolicy,
+          ...(entry.config.allowedDomains ? { allowedDomains: entry.config.allowedDomains } : {}),
+          ...(entry.config.denyDomains ? { denyDomains: entry.config.denyDomains } : {}),
+          ...(!clearRequested ? { localization: value } : {}),
+        };
+        nextEntry = { ...entry, config: nextCfg };
+        summary = clearRequested
+          ? "ds-web-tools.localization = (default)"
+          : `ds-web-tools.localization = ${value}`;
+        break;
+      }
+      default:
+        throw new Error(
+          `Unknown setting "${key}" for plugin "ds-web-tools". Supported keys: ${PLUGIN_CONFIG_KEYS["ds-web-tools"].join(", ")}.`,
+        );
+    }
   } else {
     switch (key) {
       case "defaultMode": {
@@ -1154,6 +1533,7 @@ interface BuiltPluginResult {
   readonly plugin: HostPlugin | null;
   readonly reason?: string;
   readonly mcpServerCount?: number;
+  readonly dsWebHandle?: DsWebToolsPluginHandle;
 }
 
 async function loadMcpConfigForEntry(
@@ -1246,6 +1626,42 @@ async function buildConfiguredPlugin(
     };
   }
 
+  if (entry.id === "ds-web-tools") {
+    const canModelUseNativeSearch =
+      env.requestedNativeWebSearch &&
+      (env.protocol === "anthropic-messages" || env.protocol === "openai-responses");
+    const bundle = createDsWebToolsPluginWithHandle({
+      ...(env.dsWebApiKey.length > 0 ? { apiKey: env.dsWebApiKey } : {}),
+      baseUrl: env.dsWebBaseUrl,
+      ...(env.dsWebTimeoutMs !== undefined ? { timeoutMs: env.dsWebTimeoutMs } : {}),
+      ...(entry.config.localization ? { localization: entry.config.localization } : {}),
+      conflictPolicy: entry.config.conflictPolicy,
+      nativeCapabilities: {
+        webSearch: canModelUseNativeSearch,
+        webFetch: false,
+      },
+      ...(entry.config.allowedDomains || entry.config.denyDomains
+        ? {
+            policy: {
+              ...(entry.config.allowedDomains
+                ? { allowedDomains: entry.config.allowedDomains }
+                : {}),
+              ...(entry.config.denyDomains ? { denyDomains: entry.config.denyDomains } : {}),
+            },
+          }
+        : {}),
+      onError: (source, error) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`${ANSI_RED}[${source}] ${detail}${ANSI_RESET}\n`);
+      },
+    });
+    return {
+      ...(env.dsWebApiKey.length === 0 ? { reason: "API key not configured (standby)" } : {}),
+      plugin: bundle.plugin,
+      dsWebHandle: bundle,
+    };
+  }
+
   return {
     plugin: createBrowserPlugin({
       cdp: {
@@ -1327,6 +1743,7 @@ async function buildSessionHost(
   readonly sessionDir: string;
   readonly protectedMindDataDir: string;
   readonly pluginNotes: ReadonlyMap<CliPluginId, string>;
+  readonly dsWebHandle?: DsWebToolsPluginHandle;
   readonly attachSchedulerHost?: (host: SessionHost) => () => void;
 }> {
   const sessionDir = path.join(env.dataDir, "sessions", sessionName);
@@ -1339,6 +1756,7 @@ async function buildSessionHost(
   const extraPlugins: HostPlugin[] = [];
   const disabledPlugins: string[] = [];
   const pluginNotes = new Map<CliPluginId, string>();
+  let dsWebHandle: DsWebToolsPluginHandle | undefined;
   const { pathPolicy: sharedPathPolicy, protectedMindDataDir } = buildSharedPathPolicy(
     env,
     pluginsConfig,
@@ -1351,11 +1769,16 @@ async function buildSessionHost(
     const built = await buildConfiguredPlugin(entry, env, provider, sharedPathPolicy);
     if (built.plugin) {
       extraPlugins.push(built.plugin);
+      if (built.dsWebHandle) {
+        dsWebHandle = built.dsWebHandle;
+      }
       if (!entry.enabled) {
         disabledPlugins.push(entry.id);
       }
       if (entry.id === "mcp" && built.mcpServerCount !== undefined) {
         pluginNotes.set(entry.id, `${built.mcpServerCount} server(s)`);
+      } else if (built.reason) {
+        pluginNotes.set(entry.id, built.reason);
       }
     } else if (built.reason) {
       pluginNotes.set(entry.id, built.reason);
@@ -1424,6 +1847,7 @@ async function buildSessionHost(
     sessionDir,
     protectedMindDataDir,
     pluginNotes,
+    ...(dsWebHandle ? { dsWebHandle } : {}),
     ...(attachSchedulerHost ? { attachSchedulerHost } : {}),
   };
 }
@@ -1598,11 +2022,30 @@ export function completeCliInput(
             if (pluginArg === "browser" && (keyArg === "executablePath" || keyArg === "allowedDomains")) {
               return [["clear"].filter((val) => val.startsWith(lower)), partial];
             }
+            if (pluginArg === "ds-web-tools" && keyArg === "conflictPolicy") {
+              return [
+                DS_WEB_CONFLICT_POLICIES.filter((policy) => policy.startsWith(lower)),
+                partial,
+              ];
+            }
+            if (
+              pluginArg === "ds-web-tools" &&
+              (keyArg === "allowedDomains" ||
+                keyArg === "denyDomains" ||
+                keyArg === "localization")
+            ) {
+              return [["clear"].filter((val) => val.startsWith(lower)), partial];
+            }
           }
         }
       }
 
       return [[], rest];
+    }
+    if (cmd === "/dsweb" && !/\s/.test(rest)) {
+      const lower = rest.toLowerCase();
+      const hits = DSWEB_SUBCOMMANDS.filter((sub) => sub.startsWith(lower));
+      return [hits, rest];
     }
     if (cmd === "/mcp" && !/\s/.test(rest)) {
       const lower = rest.toLowerCase();
@@ -1890,7 +2333,9 @@ function formatPluginEntrySummary(
       ? `mode=${entry.config.defaultMode} color=${entry.config.groupColor} privateNet=${entry.config.allowPrivateNetwork}`
       : entry.id === "mind"
         ? `dataDir=${entry.config.dataDir} soul=${entry.config.injectSoul} memory=${entry.config.injectMemory} daydream=${entry.config.autoDaydream} external=${entry.config.indexExternalSessions}`
-        : `config=${entry.config.configFile}`;
+        : entry.id === "ds-web-tools"
+          ? `conflictPolicy=${entry.config.conflictPolicy}`
+          : `config=${entry.config.configFile}`;
   const runtimePart = meta
     ? `tools=${meta.toolNames.length} cmds=${meta.commandNames.length}`
     : "not mounted";
@@ -1900,11 +2345,25 @@ function formatPluginEntrySummary(
 
 async function main(): Promise<void> {
   const cli = parseCliArgs(process.argv.slice(2));
-  const env = readEnvConfig(cli);
-  const provider = createModelProvider(env.providerConfig);
-  const defaultPluginsConfig = createDefaultPluginsConfig(env);
-  const loadedPlugins = await loadCliPluginsConfig(env.pluginsConfigPath, defaultPluginsConfig);
+  const rawEnv = readEnvConfig(cli);
+  const defaultPluginsConfig = createDefaultPluginsConfig(rawEnv);
+  const loadedPlugins = await loadCliPluginsConfig(rawEnv.pluginsConfigPath, defaultPluginsConfig);
   let pluginsConfig = applyCliPluginOverrides(loadedPlugins.config, cli);
+  const { effectiveEnv: env, withoutNative, withNative } = buildProviderPair(rawEnv, pluginsConfig);
+  let activeDsWebHandle: DsWebToolsPluginHandle | null = null;
+  const isNativeWebSearchEffective = (): boolean => {
+    if (!withNative) return false;
+    const status = activeDsWebHandle?.getStatus();
+    if (status?.active && status.registeredTools.includes(DS_WEB_SEARCH_TOOL_NAME)) {
+      return false;
+    }
+    return true;
+  };
+  const provider = createDynamicNativeWebSearchProvider(
+    withoutNative,
+    withNative,
+    isNativeWebSearchEffective,
+  );
   let pluginsConfigOnDisk = loadedPlugins.existsOnDisk;
   let attached: AttachedSession | null = null;
   let recentFilesCache: readonly string[] = [];
@@ -2175,6 +2634,7 @@ async function main(): Promise<void> {
       provider,
       pluginsConfig,
     );
+    activeDsWebHandle = built.dsWebHandle ?? null;
     const host = built.host;
 
     let subRef: HostSubscription | null = null;
@@ -2472,15 +2932,23 @@ async function main(): Promise<void> {
 
     if (entry.id === "mcp" && built.mcpServerCount !== undefined) {
       session.pluginNotes.set(entry.id, `${built.mcpServerCount} server(s)`);
+    } else if (built.reason) {
+      session.pluginNotes.set(entry.id, built.reason);
     } else {
       session.pluginNotes.delete(entry.id);
     }
 
     if (currentMeta) {
       await session.host.unloadPlugin(entry.id, { channel: "cli" });
+      if (entry.id === "ds-web-tools") {
+        activeDsWebHandle = null;
+      }
     }
     if (entry.enabled) {
       await session.host.loadPlugin(built.plugin, { channel: "cli" });
+      if (entry.id === "ds-web-tools") {
+        activeDsWebHandle = built.dsWebHandle ?? null;
+      }
       return { mounted: true, active: true };
     }
     return { mounted: false, active: false };
@@ -2548,7 +3016,6 @@ async function main(): Promise<void> {
       }
       const enable = sub === "enable";
       const normalizedId = targetName.toLowerCase();
-      const existingMeta = session.host.listPlugins().find((meta) => meta.name === targetName);
 
       if (!isCliPluginId(normalizedId)) {
         const result = await session.host.runCommand("plugins", `${sub} ${targetName}`, {
@@ -2558,6 +3025,8 @@ async function main(): Promise<void> {
         process.stdout.write(`${color}${result.output}${ANSI_RESET}\n`);
         return;
       }
+
+      const existingMeta = session.host.listPlugins().find((meta) => meta.name === normalizedId);
 
       const entry = pluginsConfig.plugins.find((item) => item.id === normalizedId);
       if (!entry) {
@@ -2604,6 +3073,9 @@ async function main(): Promise<void> {
           return;
         }
         await session.host.loadPlugin(built.plugin, { channel: "cli" });
+        if (built.dsWebHandle) {
+          activeDsWebHandle = built.dsWebHandle;
+        }
         if (normalizedId === "mcp" && built.mcpServerCount !== undefined) {
           session.pluginNotes.set(normalizedId, `${built.mcpServerCount} server(s)`);
         } else {
@@ -2638,7 +3110,7 @@ async function main(): Promise<void> {
       const settingValue = parts.slice(3).join(" ").trim();
       if (!isCliPluginId(targetIdRaw) || settingKey.length === 0 || settingValue.length === 0) {
         process.stdout.write(
-          `${ANSI_YELLOW}Usage: /plugins set <mind|mcp|browser> <key> <value>\n  mind keys   : ${PLUGIN_CONFIG_KEYS.mind.join(", ")}\n  mcp keys    : ${PLUGIN_CONFIG_KEYS.mcp.join(", ")}\n  browser keys: ${PLUGIN_CONFIG_KEYS.browser.join(", ")}${ANSI_RESET}\n`,
+          `${ANSI_YELLOW}Usage: /plugins set <${KNOWN_PLUGIN_IDS.join("|")}> <key> <value>\n  mind keys        : ${PLUGIN_CONFIG_KEYS.mind.join(", ")}\n  mcp keys         : ${PLUGIN_CONFIG_KEYS.mcp.join(", ")}\n  browser keys     : ${PLUGIN_CONFIG_KEYS.browser.join(", ")}\n  ds-web-tools keys: ${PLUGIN_CONFIG_KEYS["ds-web-tools"].join(", ")}${ANSI_RESET}\n`,
         );
         return;
       }
@@ -2733,10 +3205,7 @@ async function main(): Promise<void> {
       .map((entry) => `${entry.id}[${initialMetas.get(entry.id)?.active ? "on" : "off"}]`)
       .join(", ");
 
-    const webSearchBanner =
-      env.providerConfig.protocol !== "openai-completions" && env.providerConfig.nativeWebSearch
-        ? " | web_search=on"
-        : "";
+    const webSearchBanner = isNativeWebSearchEffective() ? " | web_search=on" : "";
 
     process.stdout.write(
       [

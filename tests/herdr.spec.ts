@@ -23,6 +23,7 @@ import {
   isForbiddenShellCommand,
   isLiveControlledAgentTerminal,
   isOutboundSensitivePath,
+  parseHerdrTerminalInfo,
   resolveSpawnPlan,
   SCHEDULER_CREATE_TRIGGER_TOOL_NAME,
   stripAnsiAndControlChars,
@@ -214,6 +215,9 @@ class MockHerdrCoreBackend implements HerdrCoreBackend {
 
   readonly terminals = new Map<string, HerdrTerminalInfo>();
   readonly screens = new Map<string, string>();
+  readonly screenComplete = new Map<string, boolean>();
+  onReadScreen: ((terminal: string) => void) | null = null;
+  rawScreenMode = false;
   machines: HerdrMachineInfo[] = [{ name: "local", state: "connected", coreId: "core-mock-1" }];
   templates: HerdrTemplateInfo[] = [
     { name: "fix-bug", command: "claude", description: "Fix repo bug" },
@@ -278,13 +282,14 @@ class MockHerdrCoreBackend implements HerdrCoreBackend {
   }
 
   async readScreen(terminal: string): Promise<HerdrReadScreenResult> {
+    this.onReadScreen?.(terminal);
     const raw = this.screens.get(terminal) ?? "Agent ready >";
-    const text = stripAnsiAndControlChars(raw);
+    const text = this.rawScreenMode ? raw : stripAnsiAndControlChars(raw);
     return {
       address: terminal,
       text,
       screenFingerprint: computeScreenFingerprint(text),
-      complete: true,
+      complete: this.screenComplete.get(terminal) ?? true,
       how: "screen",
     };
   }
@@ -846,19 +851,43 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
       expect(focusRemoteRes?.content).toContain("forbidden from untrusted channels");
 
       const term = core.terminals.get("sp-t-1")!;
+      const nonBlockedPrompt = await handle.readBlockedPrompt("sp-t-1");
+      expect(nonBlockedPrompt.blocked).toBe(false);
+      expect(nonBlockedPrompt.text).toBe("");
+      expect(nonBlockedPrompt.screenFingerprint).toBe("");
+
       core.terminals.set("sp-t-1", { ...term, status: "blocked" });
-      core.screens.set("sp-t-1", "Approve file edit? [y/N]");
-      const fp = computeScreenFingerprint("Approve file edit? [y/N]");
+      core.screens.set("sp-t-1", "\u001b[33mApprove file edit?\u001b[0m\nRun git status [y/N]");
+      const blockedPrompt = await handle.readBlockedPrompt("sp-t-1");
+      expect(blockedPrompt.blocked).toBe(true);
+      expect(blockedPrompt.text).toBe("Approve file edit?\nRun git status [y/N]");
+      expect(blockedPrompt.screenFingerprint).toBe(
+        computeScreenFingerprint("Approve file edit?\nRun git status [y/N]"),
+      );
+      expect(blockedPrompt.terminalInstanceId.length).toBeGreaterThan(0);
 
       await expectRejects(handle.sendToAgent("sp-t-1", "continue"), /blocked/);
       await expectRejects(
-        handle.respondBlocked("sp-t-1", { keys: ["y", "Enter"], expectedScreenFingerprint: "wrong-fp" }),
+        handle.respondBlocked("sp-t-1", {
+          keys: ["y", "Enter"],
+          expectedScreenFingerprint: "wrong-fp",
+          expectedTerminalInstanceId: blockedPrompt.terminalInstanceId,
+        }),
         /screen changed/i,
+      );
+      await expectRejects(
+        handle.respondBlocked("sp-t-1", {
+          keys: ["y", "Enter"],
+          expectedScreenFingerprint: blockedPrompt.screenFingerprint,
+          expectedTerminalInstanceId: "wrong-instance",
+        }),
+        /changed instance/i,
       );
 
       const resp = await handle.respondBlocked("sp-t-1", {
         keys: ["y", "Enter"],
-        expectedScreenFingerprint: fp,
+        expectedScreenFingerprint: blockedPrompt.screenFingerprint,
+        expectedTerminalInstanceId: blockedPrompt.terminalInstanceId,
       });
       expect(resp.responded).toBe(true);
       expect(core.keysCalls.at(-1)).toEqual({ terminal: "sp-t-1", keys: ["y", "Enter"] });
@@ -1021,12 +1050,24 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
       await host.start();
       await waitForCondition(() => core.isConnected());
 
-      setTimeout(() => {
-        core.simulateDisconnect("core_restarted");
-      }, 60);
+      let disconnectTriggered = false;
+      const waitSub = host.subscribe((ev) => {
+        if (
+          !disconnectTriggered &&
+          ev.type === "loop_event" &&
+          ev.event.type === "tool_exec_start" &&
+          ev.event.call.name === HERDR_WAIT_AGENT_TOOL_NAME
+        ) {
+          disconnectTriggered = true;
+          setTimeout(() => {
+            core.simulateDisconnect("core_restarted");
+          }, 25);
+        }
+      });
 
       const receipt = await host.sendMessage({ text: "wait for w1", channel: "tui" });
       await waitTurn(receipt.turnId);
+      waitSub.unsubscribe();
 
       const events = await host.getFullHistory();
       const waitRes = events.find(
@@ -1341,6 +1382,359 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
 
       approvalSub.unsubscribe();
       await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Codex 复审回归：readBlockedPrompt/respondBlocked 竞态双复核、不吞事件、剥离 CR/C1 控制字符与拦截不完整快照", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-blocked-review-"));
+    try {
+      const dirty = "Allow safe?\rDELETE ALL\u0085Next\u009b31mRed\r\nLine2";
+      const cleaned = stripAnsiAndControlChars(dirty);
+      expect(cleaned).not.toContain("\r");
+      expect(cleaned).not.toContain("\u0085");
+      expect(cleaned).not.toContain("\u009b");
+      expect(cleaned).toBe("Allow safe?DELETE ALLNextRed\nLine2");
+
+      const core = new MockHerdrCoreBackend();
+      core.rawScreenMode = true;
+      core.terminals.set("rb-1", {
+        address: "rb-1",
+        machine: "local",
+        agent: "claude",
+        cwd: tmpDir,
+        argv: ["claude"],
+        state: "live",
+        status: "working",
+        turn: 1,
+        createdMs: 1_000,
+        labels: { "amadeus.managed": "true" },
+        foreground: { program: "claude", pid: 901 },
+      });
+
+      const { plugin, handle } = createHerdrPluginWithHandle({ backend: core });
+      const { provider } = createScriptedProvider([]);
+      const host = createDefaultSessionHost(makeHostConfig(tmpDir, provider, { plugins: [plugin] }));
+      const statusEvents: string[] = [];
+      const sub = host.subscribe((ev) => {
+        if (ev.type === "plugin_event" && ev.topic === HERDR_AGENT_STATUS_CHANGED_TOPIC) {
+          const st = ev.payload?.["status"];
+          if (typeof st === "string") {
+            statusEvents.push(st);
+          }
+        }
+      });
+
+      await host.start();
+      await waitForCondition(() => core.isConnected());
+
+      core.terminals.set("rb-1", {
+        ...core.terminals.get("rb-1")!,
+        status: "blocked",
+      });
+      core.screens.set("rb-1", dirty);
+
+      const promptView = await handle.readBlockedPrompt("rb-1");
+      expect(promptView.blocked).toBe(true);
+      expect(promptView.text).toBe(cleaned);
+      expect(promptView.screenFingerprint).toBe(computeScreenFingerprint(cleaned));
+
+      core.emit({ type: "terminal_status", address: "rb-1", status: "blocked" });
+      expect(statusEvents).toEqual(["blocked"]);
+
+      core.screenComplete.set("rb-1", false);
+      await expectRejects(
+        handle.respondBlocked("rb-1", {
+          keys: ["y", "Enter"],
+          expectedScreenFingerprint: promptView.screenFingerprint,
+          expectedTerminalInstanceId: promptView.terminalInstanceId,
+        }),
+        /incomplete/i,
+      );
+      expect(core.keysCalls).toHaveLength(0);
+      core.screenComplete.set("rb-1", true);
+
+      core.onReadScreen = (addr) => {
+        const cur = core.terminals.get(addr)!;
+        core.terminals.set(addr, { ...cur, createdMs: 2_000 });
+      };
+      const swappedRead = await handle.readBlockedPrompt("rb-1");
+      expect(swappedRead.blocked).toBe(false);
+      expect(swappedRead.text).toBe("");
+      core.onReadScreen = null;
+
+      const latestPrompt = await handle.readBlockedPrompt("rb-1");
+      expect(latestPrompt.blocked).toBe(true);
+
+      core.onReadScreen = (addr) => {
+        const cur = core.terminals.get(addr)!;
+        core.terminals.set(addr, { ...cur, foreground: { program: "powershell.exe", pid: 9999 } });
+      };
+      await expectRejects(
+        handle.respondBlocked("rb-1", {
+          keys: ["y", "Enter"],
+          expectedScreenFingerprint: latestPrompt.screenFingerprint,
+          expectedTerminalInstanceId: latestPrompt.terminalInstanceId,
+        }),
+        /not a live controlled coding agent/i,
+      );
+      expect(core.keysCalls).toHaveLength(0);
+      core.onReadScreen = null;
+
+      core.terminals.set("rb-1", {
+        ...core.terminals.get("rb-1")!,
+        foreground: { program: "claude", pid: 902 },
+        turn: 2,
+      });
+      core.onReadScreen = (addr) => {
+        const cur = core.terminals.get(addr)!;
+        core.terminals.set(addr, { ...cur, turn: cur.turn + 1, foreground: { program: "claude", pid: 903 } });
+      };
+      const driftedRead = await handle.readBlockedPrompt("rb-1");
+      expect(driftedRead.blocked).toBe(false);
+      core.onReadScreen = null;
+
+      const freshBeforeDrift = await handle.readBlockedPrompt("rb-1");
+      expect(freshBeforeDrift.blocked).toBe(true);
+      core.terminals.set("rb-1", {
+        ...core.terminals.get("rb-1")!,
+        turn: freshBeforeDrift.turn + 1,
+        foreground: { program: "claude", pid: (freshBeforeDrift.foregroundPid ?? 900) + 10 },
+      });
+      await expectRejects(
+        handle.respondBlocked("rb-1", {
+          keys: ["y", "Enter"],
+          expectedScreenFingerprint: freshBeforeDrift.screenFingerprint,
+          expectedTerminalInstanceId: freshBeforeDrift.terminalInstanceId,
+          expectedTurn: freshBeforeDrift.turn,
+          ...(freshBeforeDrift.foregroundPid !== undefined
+            ? { expectedForegroundPid: freshBeforeDrift.foregroundPid }
+            : {}),
+          ...(freshBeforeDrift.foregroundProgram !== undefined
+            ? { expectedForegroundProgram: freshBeforeDrift.foregroundProgram }
+            : {}),
+        }),
+        /advanced turn/i,
+      );
+      expect(core.keysCalls).toHaveLength(0);
+
+      const latestBeforeInlineDrift = await handle.readBlockedPrompt("rb-1");
+      expect(latestBeforeInlineDrift.blocked).toBe(true);
+      core.onReadScreen = (addr) => {
+        const cur = core.terminals.get(addr)!;
+        core.terminals.set(addr, { ...cur, turn: cur.turn + 1, foreground: { program: "claude", pid: 904 } });
+      };
+      await expectRejects(
+        handle.respondBlocked("rb-1", {
+          keys: ["y", "Enter"],
+          expectedScreenFingerprint: latestBeforeInlineDrift.screenFingerprint,
+          expectedTerminalInstanceId: latestBeforeInlineDrift.terminalInstanceId,
+          expectedTurn: latestBeforeInlineDrift.turn,
+          ...(latestBeforeInlineDrift.foregroundPid !== undefined
+            ? { expectedForegroundPid: latestBeforeInlineDrift.foregroundPid }
+            : {}),
+          ...(latestBeforeInlineDrift.foregroundProgram !== undefined
+            ? { expectedForegroundProgram: latestBeforeInlineDrift.foregroundProgram }
+            : {}),
+        }),
+        /turn, or foreground process/i,
+      );
+      expect(core.keysCalls).toHaveLength(0);
+      core.onReadScreen = null;
+
+      core.screens.set("rb-1", "   \n  ");
+      const emptyRead = await handle.readBlockedPrompt("rb-1");
+      expect(emptyRead.blocked).toBe(true);
+      expect(emptyRead.complete).toBe(false);
+      expect(emptyRead.screenFingerprint).toBe("");
+      await expectRejects(
+        handle.respondBlocked("rb-1", {
+          keys: ["y", "Enter"],
+          expectedScreenFingerprint: computeScreenFingerprint(""),
+          expectedTerminalInstanceId: emptyRead.terminalInstanceId,
+        }),
+        /empty/i,
+      );
+      expect(core.keysCalls).toHaveLength(0);
+
+      sub.unsubscribe();
+      await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("兼容 herdr-core 真实 status.app 与 foreground.name/argv、超 64KB Codex session_meta 与 Antigravity summaries 工作区匹配", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-realcompat-"));
+    try {
+      const parsedCodex = parseHerdrTerminalInfo({
+        address: "t6q",
+        argv: ["powershell.exe", "-NoExit", "-Command", "& 'codex' '--no-daemon'"],
+        created_ms: 1_795_746_881_350,
+        cwd: "D:\\Projects\\blog",
+        foreground: {
+          argv: [
+            "C:\\Program Files\\nodejs\\node.exe",
+            "C:\\Users\\me\\AppData\\Roaming\\npm/node_modules/@openai/codex/bin/codex.js",
+            "--no-daemon",
+          ],
+          cwd: "D:\\Projects\\blog",
+          name: "node.exe",
+          pid: 235356,
+        },
+        state: "live",
+        status: { app: "codex", state: "done" },
+        status_ms: 1_795_747_443_896,
+        turn: 4,
+      });
+      expect(parsedCodex).not.toBeNull();
+      expect(parsedCodex?.agent).toBe("codex");
+      expect(parsedCodex?.foreground?.program).toBe("node.exe");
+      expect(parsedCodex?.status).toBe("done");
+      expect(isLiveControlledAgentTerminal(parsedCodex!)).toBe(true);
+
+      const fallenBackShell = parseHerdrTerminalInfo({
+        address: "t6q",
+        argv: ["powershell.exe", "-NoExit", "-Command", "& 'codex' '--no-daemon'"],
+        created_ms: 1_795_746_881_350,
+        cwd: "D:\\Projects\\blog",
+        foreground: {
+          argv: ["powershell.exe"],
+          cwd: "D:\\Projects\\blog",
+          name: "powershell.exe",
+          pid: 235357,
+        },
+        state: "live",
+        status: { app: "codex", state: "idle" },
+        turn: 4,
+      });
+      expect(isLiveControlledAgentTerminal(fallenBackShell!)).toBe(false);
+
+      const codexRoot = path.join(tmpDir, "codex");
+      await mkdir(path.join(codexRoot, "2026", "11", "27"), { recursive: true });
+      const workCwd = path.join(tmpDir, "blog");
+      const nowMs = Date.now();
+      const hugeInstructions = "x".repeat(80_000);
+      const codexFile = path.join(codexRoot, "2026", "11", "27", "rollout-big.jsonl");
+      await writeFile(
+        codexFile,
+        [
+          JSON.stringify({
+            timestamp: new Date(nowMs).toISOString(),
+            type: "session_meta",
+            payload: {
+              id: "cx-big-1",
+              cwd: workCwd,
+              timestamp: new Date(nowMs).toISOString(),
+              base_instructions: { text: hugeInstructions },
+            },
+          }),
+          JSON.stringify({
+            timestamp: new Date(nowMs + 100).toISOString(),
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text: "<environment_context>hidden</environment_context>" }],
+            },
+          }),
+          JSON.stringify({
+            timestamp: new Date(nowMs + 200).toISOString(),
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "user",
+              content: [{ type: "input_text", text: "Reply HERDR_OK" }],
+            },
+          }),
+          JSON.stringify({
+            timestamp: new Date(nowMs + 300).toISOString(),
+            type: "response_item",
+            payload: {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "HERDR_OK" }],
+            },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const agyAppDir = path.join(tmpDir, "antigravity");
+      const agyBrain = path.join(agyAppDir, "brain");
+      const agyLogDir = path.join(agyBrain, "conv-agy-real", ".system_generated", "logs");
+      await mkdir(agyLogDir, { recursive: true });
+      const { Database } = await import("bun:sqlite");
+      const db = new Database(path.join(agyAppDir, "conversation_summaries.db"));
+      db.exec(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)",
+      );
+      db.query(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+      ).run("conv-agy-real", "Real Task", JSON.stringify([workCwd]), "", 0);
+      db.close();
+
+      await writeFile(
+        path.join(agyLogDir, "transcript.jsonl"),
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            created_at: new Date(nowMs - 86_400_000).toISOString(),
+            content: "<USER_REQUEST>\nFix login bug\n</USER_REQUEST>",
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            created_at: new Date(nowMs - 86_399_000).toISOString(),
+            content: "Fixed login bug.",
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const mapper = new HerdrTranscriptMapper({
+        codex: [codexRoot],
+        antigravity: [agyBrain],
+      });
+
+      const codexView = await mapper.readChatView({
+        address: "t-big",
+        machine: "local",
+        agent: "codex",
+        cwd: workCwd,
+        argv: ["powershell.exe", "-NoExit", "-Command", "& 'codex' '--no-daemon'"],
+        state: "live",
+        status: "done",
+        turn: 1,
+        createdMs: nowMs - 2_000,
+        labels: {},
+        foreground: { program: "node.exe", pid: 1001, argv: ["node.exe", "codex.js"] },
+      });
+      expect(codexView.available).toBe(true);
+      expect(codexView.sessionId).toBe("cx-big-1");
+      expect(codexView.messages).toHaveLength(2);
+      expect(codexView.messages[0]?.text).toBe("Reply HERDR_OK");
+      expect(codexView.messages[1]?.text).toBe("HERDR_OK");
+
+      const agyView = await mapper.readChatView({
+        address: "t-agy",
+        machine: "local",
+        agent: "antigravity",
+        cwd: workCwd,
+        argv: ["agy", "--continue"],
+        state: "live",
+        status: "idle",
+        turn: 0,
+        createdMs: nowMs,
+        labels: {},
+        foreground: { program: "agy.EXE", pid: 1002 },
+      });
+      expect(agyView.available).toBe(true);
+      expect(agyView.sessionId).toBe("conv-agy-real");
+      expect(agyView.messages[0]?.text).toBe("Fix login bug");
+      expect(agyView.messages[1]?.text).toBe("Fixed login bug.");
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }

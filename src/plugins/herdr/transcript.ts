@@ -1,6 +1,8 @@
-import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { Database } from "bun:sqlite";
+import { lstat, mkdtemp, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   HerdrChatMessage,
   HerdrChatToolCall,
@@ -12,18 +14,24 @@ import type {
 export type SupportedTranscriptAgent = "claude-code" | "codex" | "antigravity";
 
 const MAX_TRANSCRIPT_READ_BYTES = 16 * 1024 * 1024;
+const MAX_SUMMARIES_DB_BYTES = 32 * 1024 * 1024;
 const MAX_MESSAGE_TEXT_CHARS = 12_000;
 const MAX_THINKING_CHARS = 8_000;
 const MAX_TOOL_SUMMARY_CHARS = 800;
 const MATCH_TIME_WINDOW_MS = 10 * 60 * 1_000;
+const ACTIVE_CLOCK_SKEW_MS = 30_000;
 const AMBIGUITY_MARGIN_MS = 15_000;
 const MAX_SCAN_FILES_PER_ROOT = 400;
+const INITIAL_HEAD_SCAN_BYTES = 32 * 1024;
+const MAX_HEAD_SCAN_BYTES = 512 * 1024;
 
 interface CandidateTranscript {
   readonly agent: SupportedTranscriptAgent;
   readonly filePath: string;
   readonly sessionId: string;
   readonly cwd?: string;
+  readonly workspacePaths?: readonly string[];
+  readonly isSubagent?: boolean;
   readonly startedMs: number;
   readonly mtimeMs: number;
 }
@@ -34,6 +42,11 @@ interface CachedTranscriptBinding {
   readonly agent: SupportedTranscriptAgent;
   readonly filePath: string;
   readonly sessionId: string;
+}
+
+interface AntigravitySummaryRow {
+  readonly workspacePaths: readonly string[];
+  readonly isSubagent: boolean;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -65,6 +78,65 @@ function sanitizeDisplayText(raw: string, maxChars: number): string {
   return `${trimmed.slice(0, maxChars - 16)}\n...[truncated]`;
 }
 
+function stripTaggedBlocks(raw: string, tags: readonly string[]): string {
+  let out = raw;
+  for (const tag of tags) {
+    const re = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, "gi");
+    out = out.replace(re, "");
+  }
+  return out;
+}
+
+function unwrapTagContent(raw: string, re: RegExp): string | null {
+  let match: RegExpExecArray | null = null;
+  let last: string | null = null;
+  re.lastIndex = 0;
+  while ((match = re.exec(raw)) !== null) {
+    if (match[1] !== undefined) {
+      last = match[1];
+    }
+  }
+  return last;
+}
+
+function cleanAntigravityUserText(raw: string): string {
+  let body = raw;
+  const upper = unwrapTagContent(body, /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/g);
+  if (upper !== null) body = upper;
+  body = stripTaggedBlocks(body, [
+    "t3_code_instructions",
+    "runtime_info",
+    "ADDITIONAL_METADATA",
+    "USER_SETTINGS_CHANGE",
+    "CONTEXT_SUMMARY",
+    "assistant_citations",
+  ]);
+  const lower = unwrapTagContent(body, /<user_request>([\s\S]*?)<\/user_request>/gi);
+  if (lower !== null) body = lower;
+  body = stripTaggedBlocks(body, [
+    "t3_code_instructions",
+    "runtime_info",
+    "ADDITIONAL_METADATA",
+    "USER_SETTINGS_CHANGE",
+    "CONTEXT_SUMMARY",
+    "assistant_citations",
+  ]);
+  return body.trim();
+}
+
+function isCodexSystemInjectedUserText(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return true;
+  if (trimmed.startsWith("# AGENTS.md instructions for ")) return true;
+  const stripped = stripTaggedBlocks(trimmed, [
+    "permissions instructions",
+    "environment_context",
+    "collaboration_mode",
+    "INSTRUCTIONS",
+  ]).trim();
+  return stripped.length === 0;
+}
+
 export function mapHerdrAgentToTranscriptAgent(agent: string | undefined): SupportedTranscriptAgent | null {
   if (!agent) return null;
   const lower = agent.trim().toLowerCase();
@@ -88,6 +160,22 @@ function buildForegroundKey(terminal: HerdrTerminalInfo): string {
   return `${terminal.agent ?? ""}:${terminal.foreground?.program ?? ""}:${terminal.foreground?.pid ?? ""}`;
 }
 
+function hasResumeOrContinueArg(terminal: HerdrTerminalInfo): boolean {
+  const combined = [...terminal.argv, ...(terminal.foreground?.argv ?? [])];
+  for (const token of combined) {
+    const lower = token.trim().toLowerCase();
+    if (
+      lower === "--continue" ||
+      lower === "-c" ||
+      lower === "--resume" ||
+      lower.startsWith("--resume=")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function isInsideRealRoot(rootDir: string, targetPath: string): Promise<boolean> {
   try {
     const realRoot = await realpath(rootDir);
@@ -97,6 +185,65 @@ async function isInsideRealRoot(rootDir: string, targetPath: string): Promise<bo
   } catch {
     return false;
   }
+}
+
+async function walkAntigravityTranscripts(
+  rootDir: string,
+  signal?: AbortSignal,
+): Promise<Array<{ readonly path: string; readonly mtimeMs: number; readonly birthtimeMs: number }>> {
+  let rootStat;
+  try {
+    rootStat = await lstat(rootDir);
+  } catch {
+    return [];
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return [];
+  }
+
+  let entries;
+  try {
+    entries = await readdir(rootDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const dirsWithTime: Array<{ readonly name: string; readonly mtimeMs: number }> = [];
+  for (const entry of entries) {
+    if (signal?.aborted) break;
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    const dirPath = path.join(rootDir, entry.name);
+    try {
+      const st = await lstat(dirPath);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      dirsWithTime.push({ name: entry.name, mtimeMs: Math.floor(st.mtimeMs) });
+    } catch {
+    }
+  }
+
+  dirsWithTime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const results: Array<{ readonly path: string; readonly mtimeMs: number; readonly birthtimeMs: number }> = [];
+
+  for (const dir of dirsWithTime) {
+    if (signal?.aborted || results.length >= MAX_SCAN_FILES_PER_ROOT) break;
+    const fullPath = path.join(rootDir, dir.name, ".system_generated", "logs", "transcript.jsonl");
+    try {
+      const st = await lstat(fullPath);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_TRANSCRIPT_READ_BYTES) {
+        continue;
+      }
+      if (!(await isInsideRealRoot(rootDir, fullPath))) {
+        continue;
+      }
+      results.push({
+        path: fullPath,
+        mtimeMs: Math.floor(st.mtimeMs),
+        birthtimeMs: Math.floor(st.birthtimeMs || st.ctimeMs || st.mtimeMs),
+      });
+    } catch {
+    }
+  }
+  return results;
 }
 
 async function walkJsonlFiles(
@@ -126,18 +273,27 @@ async function walkJsonlFiles(
     } catch {
       continue;
     }
+    const subdirs: string[] = [];
+    const fileNames: string[] = [];
     for (const entry of entries) {
-      if (results.length >= MAX_SCAN_FILES_PER_ROOT) break;
-      const fullPath = path.join(dir, entry.name);
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         if (!skipDirs.has(entry.name)) {
-          stack.push(fullPath);
+          subdirs.push(entry.name);
         }
-        continue;
+      } else if (entry.isFile()) {
+        fileNames.push(entry.name);
       }
-      if (!entry.isFile()) continue;
-      if (!predicate(entry.name, fullPath)) continue;
+    }
+    subdirs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const name of subdirs) {
+      stack.push(path.join(dir, name));
+    }
+    fileNames.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+    for (const name of fileNames) {
+      if (results.length >= MAX_SCAN_FILES_PER_ROOT) break;
+      const fullPath = path.join(dir, name);
+      if (!predicate(name, fullPath)) continue;
       try {
         const st = await lstat(fullPath);
         if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_TRANSCRIPT_READ_BYTES) {
@@ -155,23 +311,208 @@ async function walkJsonlFiles(
   return results;
 }
 
-const MAX_HEAD_SCAN_BYTES = 64 * 1024;
-
 async function readHeadLines(filePath: string, maxLines = 12): Promise<string[]> {
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
     handle = await open(filePath, "r");
     const st = await handle.stat();
-    if (!st.isFile()) return [];
-    const readSize = Math.min(st.size, MAX_HEAD_SCAN_BYTES);
-    if (readSize <= 0) return [];
-    const buf = Buffer.alloc(readSize);
-    const { bytesRead } = await handle.read(buf, 0, readSize, 0);
-    return buf.subarray(0, bytesRead).toString("utf8").split(/\r?\n/).slice(0, maxLines);
+    if (!st.isFile() || st.size <= 0) return [];
+    let readSize = Math.min(st.size, INITIAL_HEAD_SCAN_BYTES);
+    let buf = Buffer.alloc(readSize);
+    let { bytesRead } = await handle.read(buf, 0, readSize, 0);
+    if (bytesRead < st.size && !buf.subarray(0, bytesRead).includes(0x0a) && readSize < MAX_HEAD_SCAN_BYTES) {
+      readSize = Math.min(st.size, MAX_HEAD_SCAN_BYTES);
+      buf = Buffer.alloc(readSize);
+      ({ bytesRead } = await handle.read(buf, 0, readSize, 0));
+    }
+    const chunk = buf.subarray(0, bytesRead).toString("utf8");
+    const rawLines = chunk.split(/\r?\n/);
+    if (bytesRead < st.size && rawLines.length > 1) {
+      rawLines.pop();
+    }
+    return rawLines.slice(0, maxLines);
   } catch {
     return [];
   } finally {
     await handle?.close().catch(() => {});
+  }
+}
+
+async function readBoundedFileBytes(filePath: string, maxBytes: number): Promise<Uint8Array | null> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    const stLink = await lstat(filePath);
+    if (stLink.isSymbolicLink() || !stLink.isFile() || stLink.size > maxBytes) {
+      return null;
+    }
+    handle = await open(filePath, "r");
+    const st = await handle.stat();
+    if (!st.isFile() || st.size > maxBytes) {
+      return null;
+    }
+    const buf = Buffer.alloc(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const { bytesRead } = await handle.read(buf, offset, st.size - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    return new Uint8Array(buf.buffer, buf.byteOffset, offset);
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+function parseWorkspaceUriToLocalPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  return trimmed;
+}
+
+function parseWorkspaceUrisColumn(raw: string): readonly string[] {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return [];
+  const items: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        if (typeof entry === "string") {
+          const local = parseWorkspaceUriToLocalPath(entry);
+          if (local) items.push(local);
+        }
+      }
+      return items;
+    }
+  } catch {
+  }
+  for (const part of trimmed.split(/[\r\n,]+/)) {
+    const local = parseWorkspaceUriToLocalPath(part);
+    if (local) items.push(local);
+  }
+  return items;
+}
+
+function queryAntigravitySummaries(db: Database): Map<string, AntigravitySummaryRow> {
+  const map = new Map<string, AntigravitySummaryRow>();
+  db.exec("PRAGMA query_only = ON;");
+  db.exec("PRAGMA trusted_schema = OFF;");
+
+  const tableRow = db
+    .query<{ readonly name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'",
+    )
+    .get();
+  if (!tableRow) return map;
+
+  const colRows = db
+    .query<{ readonly name: string }, []>("PRAGMA table_info(conversation_summaries)")
+    .all();
+  const cols = new Set(colRows.map((c) => c.name));
+  if (!cols.has("conversation_id")) return map;
+
+  const hasWorkspace = cols.has("workspace_uris");
+  const hasParent = cols.has("parent_conversation_id");
+  const hasDepth = cols.has("nesting_depth");
+
+  const sql = `
+    SELECT
+      conversation_id,
+      ${hasWorkspace ? "workspace_uris" : "'' AS workspace_uris"},
+      ${hasParent ? "parent_conversation_id" : "'' AS parent_conversation_id"},
+      ${hasDepth ? "nesting_depth" : "0 AS nesting_depth"}
+    FROM conversation_summaries
+  `;
+
+  const rows = db
+    .query<
+      {
+        readonly conversation_id: string;
+        readonly workspace_uris: string;
+        readonly parent_conversation_id: string;
+        readonly nesting_depth: number;
+      },
+      []
+    >(sql)
+    .all();
+
+  for (const row of rows) {
+    if (typeof row.conversation_id !== "string" || row.conversation_id.trim().length === 0) {
+      continue;
+    }
+    const workspacePaths =
+      typeof row.workspace_uris === "string" ? parseWorkspaceUrisColumn(row.workspace_uris) : [];
+    const parentId =
+      typeof row.parent_conversation_id === "string" ? row.parent_conversation_id.trim() : "";
+    const depth = typeof row.nesting_depth === "number" ? row.nesting_depth : 0;
+    map.set(row.conversation_id.trim(), {
+      workspacePaths,
+      isSubagent: depth > 0 || parentId.length > 0,
+    });
+  }
+  return map;
+}
+
+async function loadAntigravitySummariesForBrainRoot(
+  brainRoot: string,
+): Promise<ReadonlyMap<string, AntigravitySummaryRow>> {
+  const appDataDir = path.dirname(path.resolve(brainRoot));
+  const dbPath = path.join(appDataDir, "conversation_summaries.db");
+  if (!(await isInsideRealRoot(appDataDir, dbPath))) {
+    return new Map();
+  }
+  const dbBytes = await readBoundedFileBytes(dbPath, MAX_SUMMARIES_DB_BYTES);
+  if (!dbBytes || dbBytes.byteLength < 100) {
+    return new Map();
+  }
+  const walPath = `${dbPath}-wal`;
+  const walBytes = (await isInsideRealRoot(appDataDir, walPath))
+    ? await readBoundedFileBytes(walPath, MAX_SUMMARIES_DB_BYTES)
+    : null;
+
+  if (walBytes && walBytes.byteLength > 0) {
+    let snapDir: string | null = null;
+    let db: Database | null = null;
+    try {
+      snapDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-agy-"));
+      const snapDb = path.join(snapDir, "summaries.db");
+      await writeFile(snapDb, dbBytes);
+      await writeFile(`${snapDb}-wal`, walBytes);
+      db = new Database(snapDb, { readonly: true });
+      return queryAntigravitySummaries(db);
+    } catch {
+      return new Map();
+    } finally {
+      db?.close(false);
+      if (snapDir) {
+        await rm(snapDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  }
+
+  const copy = new Uint8Array(dbBytes.byteLength);
+  copy.set(dbBytes);
+  if (copy[18] === 2 && copy[19] === 2) {
+    copy[18] = 1;
+    copy[19] = 1;
+  }
+  let db: Database | null = null;
+  try {
+    db = Database.deserialize(copy, { readonly: true });
+    return queryAntigravitySummaries(db);
+  } catch {
+    return new Map();
+  } finally {
+    db?.close(false);
   }
 }
 
@@ -259,6 +600,7 @@ async function inspectCandidateMeta(
   filePath: string,
   mtimeMs: number,
   birthtimeMs: number,
+  agySummary?: AntigravitySummaryRow,
 ): Promise<CandidateTranscript> {
   const lines = await readHeadLines(filePath, 10);
   let sessionId = path.basename(filePath, ".jsonl");
@@ -322,11 +664,18 @@ async function inspectCandidateMeta(
     }
   }
 
+  const workspacePaths = agySummary?.workspacePaths;
+  if (!cwd && workspacePaths && workspacePaths.length > 0) {
+    cwd = workspacePaths[0];
+  }
+
   return {
     agent,
     filePath,
     sessionId,
     ...(cwd !== undefined ? { cwd } : {}),
+    ...(workspacePaths && workspacePaths.length > 0 ? { workspacePaths } : {}),
+    ...(agySummary?.isSubagent ? { isSubagent: true } : {}),
     startedMs,
     mtimeMs,
   };
@@ -497,7 +846,11 @@ function parseCodexTranscriptLines(lines: readonly string[]): HerdrChatMessage[]
           }
         }
       }
-      const text = sanitizeDisplayText(parts.join("\n"), MAX_MESSAGE_TEXT_CHARS);
+      const joined = parts.join("\n");
+      if (roleRaw === "user" && isCodexSystemInjectedUserText(joined)) {
+        continue;
+      }
+      const text = sanitizeDisplayText(joined, MAX_MESSAGE_TEXT_CHARS);
       const attachedTools = roleRaw === "assistant" && pendingTools.length > 0 ? pendingTools.splice(0) : [];
       if (text.length === 0 && attachedTools.length === 0) continue;
       messages.push({
@@ -542,7 +895,8 @@ function parseAntigravityTranscriptLines(lines: readonly string[]): HerdrChatMes
 
     if (stepType === "USER_INPUT") {
       const content = typeof parsed["content"] === "string" ? parsed["content"] : "";
-      const text = sanitizeDisplayText(content, MAX_MESSAGE_TEXT_CHARS);
+      const cleaned = cleanAntigravityUserText(content);
+      const text = sanitizeDisplayText(cleaned, MAX_MESSAGE_TEXT_CHARS);
       if (text.length === 0) continue;
       messages.push({
         id,
@@ -589,6 +943,46 @@ function parseAntigravityTranscriptLines(lines: readonly string[]): HerdrChatMes
     }
   }
   return messages;
+}
+
+function candidateMatchesCwd(candidate: CandidateTranscript, targetCwd: string): boolean {
+  if (!targetCwd) return false;
+  if (candidate.cwd && normalizePathKey(candidate.cwd) === targetCwd) {
+    return true;
+  }
+  if (candidate.workspacePaths) {
+    for (const wp of candidate.workspacePaths) {
+      if (normalizePathKey(wp) === targetCwd) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function selectBestCandidate(
+  pool: readonly CandidateTranscript[],
+  terminalCreatedMs: number,
+):
+  | { readonly kind: "matched"; readonly candidate: CandidateTranscript }
+  | { readonly kind: "ambiguous" }
+  | { readonly kind: "none" } {
+  if (pool.length === 0) {
+    return { kind: "none" };
+  }
+  const ranked = [...pool].sort((a, b) => {
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    return Math.abs(a.startedMs - terminalCreatedMs) - Math.abs(b.startedMs - terminalCreatedMs);
+  });
+  if (ranked.length === 1) {
+    return { kind: "matched", candidate: ranked[0]! };
+  }
+  const first = ranked[0]!;
+  const second = ranked[1]!;
+  if (Math.abs(first.mtimeMs - second.mtimeMs) <= AMBIGUITY_MARGIN_MS) {
+    return { kind: "ambiguous" };
+  }
+  return { kind: "matched", candidate: first };
 }
 
 export class HerdrTranscriptMapper {
@@ -777,25 +1171,48 @@ export class HerdrTranscriptMapper {
     const candidates: CandidateTranscript[] = [];
     const skipDirs = new Set<string>(agent === "claude-code" ? ["subagents"] : []);
 
+    const targetCwd = terminal.cwd ? normalizePathKey(terminal.cwd) : "";
+
     for (const root of roots) {
       if (signal?.aborted) break;
-      const files = await walkJsonlFiles(
-        root,
-        (fileName, fullPath) => {
-          if (agent === "antigravity") {
-            return (
-              fileName === "transcript.jsonl" &&
-              fullPath.replaceAll("\\", "/").includes("/.system_generated/logs/")
+      const agySummaries =
+        agent === "antigravity" ? await loadAntigravitySummariesForBrainRoot(root) : null;
+      const files =
+        agent === "antigravity"
+          ? await walkAntigravityTranscripts(root, signal)
+          : await walkJsonlFiles(
+              root,
+              (fileName) => fileName.endsWith(".jsonl"),
+              skipDirs,
+              signal,
             );
-          }
-          return fileName.endsWith(".jsonl");
-        },
-        skipDirs,
-        signal,
-      );
       for (const file of files) {
         if (signal?.aborted) break;
-        const meta = await inspectCandidateMeta(agent, file.path, file.mtimeMs, file.birthtimeMs);
+        const convId =
+          agent === "antigravity"
+            ? path.basename(path.dirname(path.dirname(path.dirname(file.path))))
+            : "";
+        if (explicitSessionId && agent === "antigravity" && convId !== explicitSessionId) {
+          continue;
+        }
+        const summary = agySummaries && convId ? agySummaries.get(convId) : undefined;
+        if (agent === "antigravity" && !explicitSessionId && summary) {
+          if (summary.isSubagent) continue;
+          if (
+            targetCwd &&
+            summary.workspacePaths.length > 0 &&
+            !summary.workspacePaths.some((wp) => normalizePathKey(wp) === targetCwd)
+          ) {
+            continue;
+          }
+        }
+        const meta = await inspectCandidateMeta(
+          agent,
+          file.path,
+          file.mtimeMs,
+          file.birthtimeMs,
+          summary,
+        );
         candidates.push(meta);
       }
     }
@@ -815,31 +1232,26 @@ export class HerdrTranscriptMapper {
       return { kind: "none" };
     }
 
-    const targetCwd = terminal.cwd ? normalizePathKey(terminal.cwd) : "";
-    const cwdMatched = candidates.filter((c) => {
-      if (!targetCwd || !c.cwd) return false;
-      return normalizePathKey(c.cwd) === targetCwd;
-    });
-
-    const pool = cwdMatched.length > 0 ? cwdMatched : [];
-    if (pool.length === 0) {
+    const cwdMatched = candidates.filter(
+      (c) => !c.isSubagent && candidateMatchesCwd(c, targetCwd),
+    );
+    if (cwdMatched.length === 0) {
       return { kind: "none" };
     }
 
-    const scored = pool
-      .map((candidate) => ({
-        candidate,
-        deltaMs: Math.abs(candidate.startedMs - terminal.createdMs),
-      }))
-      .filter((item) => item.deltaMs <= MATCH_TIME_WINDOW_MS)
-      .sort((a, b) => a.deltaMs - b.deltaMs);
+    const activeAfterStart = cwdMatched.filter(
+      (c) =>
+        c.mtimeMs >= terminal.createdMs - ACTIVE_CLOCK_SKEW_MS ||
+        Math.abs(c.startedMs - terminal.createdMs) <= MATCH_TIME_WINDOW_MS,
+    );
+    if (activeAfterStart.length > 0) {
+      return selectBestCandidate(activeAfterStart, terminal.createdMs);
+    }
 
-    if (scored.length === 0) {
-      return { kind: "none" };
+    if (hasResumeOrContinueArg(terminal)) {
+      return selectBestCandidate(cwdMatched, terminal.createdMs);
     }
-    if (scored.length > 1 && scored[1]!.deltaMs - scored[0]!.deltaMs <= AMBIGUITY_MARGIN_MS) {
-      return { kind: "ambiguous" };
-    }
-    return { kind: "matched", candidate: scored[0]!.candidate };
+
+    return { kind: "none" };
   }
 }

@@ -10,6 +10,7 @@
     "check:arch": "bun run scripts/verify-arch.ts",
     "check:arch-docs": "bun run scripts/verify-arch-docs.ts",
     "chat": "bun run scripts/chat.ts",
+    "tui": "bun run scripts/tui.ts",
     "test": "bun test"
   },
   "devDependencies": {
@@ -22,6 +23,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@opentui/core": "^0.9.9",
     "playwright-core": "^1.65.1"
   }
 }

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import path from "node:path";
 import { createPlatformAttachmentOpener } from "../../host/attachments.ts";
 import type { AttachmentFileOpener } from "../../host/attachments.ts";
 import type {
@@ -10,6 +11,7 @@ import type { ToolDefinition } from "../../runtime/types.ts";
 import { HerdrAppCliBridge } from "./app-bridge.ts";
 import { HcConnectBackend } from "./core-client.ts";
 import {
+  computeScreenFingerprint,
   computeTemplateDigest,
   isLiveControlledAgentTerminal,
   loadHerdrProgramsConfig,
@@ -49,6 +51,7 @@ import {
 import type {
   HerdrAgentStatus,
   HerdrAppBridge,
+  HerdrBlockedPromptView,
   HerdrChatView,
   HerdrCoreBackend,
   HerdrCoreEvent,
@@ -80,6 +83,15 @@ export const HERDR_STATIC_GUIDANCE_TEXT = [
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sameLiveBlockedContext(before: HerdrTerminalInfo, after: HerdrTerminalInfo): boolean {
+  return (
+    buildTerminalInstanceId(before) === buildTerminalInstanceId(after) &&
+    before.turn === after.turn &&
+    before.foreground?.pid === after.foreground?.pid &&
+    (before.foreground?.program ?? "") === (after.foreground?.program ?? "")
+  );
 }
 
 function parseSpacesFromDoc(machine: string, data: unknown): HerdrSpaceInfo[] {
@@ -477,6 +489,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
           ...prev,
           status: event.status,
           ...(event.message !== undefined ? { statusMessage: event.message } : {}),
+          ...(event.app !== undefined && !prev.agent ? { agent: event.app } : {}),
         };
         terminals.set(event.address, nextTerm);
         updatedAtMs = now().getTime();
@@ -665,9 +678,10 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     return task;
   };
 
-  const verifyLiveControlledAgent = async (
+  const fetchLiveControlledAgent = async (
     target: string,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    updateMirror: boolean,
   ): Promise<HerdrTerminalInfo> => {
     if (!connected || !backend.isConnected()) {
       throw new Error("herdr-core is not connected.");
@@ -678,7 +692,9 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     if (!fresh) {
       throw new Error(`Terminal "${target}" was not found on herdr-core.`);
     }
-    terminals.set(fresh.address, fresh);
+    if (updateMirror) {
+      terminals.set(fresh.address, fresh);
+    }
     if (!isLiveControlledAgentTerminal(fresh, options.policy)) {
       throw new Error(
         `Refusing operation on "${fresh.address}": terminal is not a live controlled coding agent (state=${fresh.state}, agent=${fresh.agent ?? "unknown"}, foreground=${fresh.foreground?.program ?? "unknown"}).`,
@@ -686,6 +702,11 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     }
     return fresh;
   };
+
+  const verifyLiveControlledAgent = async (
+    target: string,
+    signal?: AbortSignal,
+  ): Promise<HerdrTerminalInfo> => fetchLiveControlledAgent(target, signal, true);
 
   const executeSendToAgent = async (
     target: string,
@@ -721,19 +742,44 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       readonly text?: string;
       readonly expectedScreenFingerprint: string;
       readonly expectedTerminalInstanceId?: string;
+      readonly expectedTurn?: number;
+      readonly expectedForegroundPid?: number;
+      readonly expectedForegroundProgram?: string;
     },
     signal?: AbortSignal,
   ): Promise<{ readonly responded: boolean; readonly screenFingerprint: string }> => {
     assertActive();
     const resolved = resolveTerminalFromMirror(target)?.address ?? target.trim();
     return serializeTerminalOp(resolved, async () => {
-      const fresh = await verifyLiveControlledAgent(resolved, signal);
+      const fresh = await fetchLiveControlledAgent(resolved, signal, false);
+      const beforeInstanceId = buildTerminalInstanceId(fresh);
       if (
         params.expectedTerminalInstanceId !== undefined &&
-        buildTerminalInstanceId(fresh) !== params.expectedTerminalInstanceId
+        beforeInstanceId !== params.expectedTerminalInstanceId
       ) {
         throw new Error(
           `Target terminal "${fresh.address}" changed instance before blocked response delivery; re-read screen and re-confirm with user.`,
+        );
+      }
+      if (params.expectedTurn !== undefined && fresh.turn !== params.expectedTurn) {
+        throw new Error(
+          `Target terminal "${fresh.address}" advanced turn before blocked response delivery (expected ${params.expectedTurn}, got ${fresh.turn}); re-read screen and re-confirm with user.`,
+        );
+      }
+      if (
+        params.expectedForegroundPid !== undefined &&
+        fresh.foreground?.pid !== params.expectedForegroundPid
+      ) {
+        throw new Error(
+          `Target terminal "${fresh.address}" changed foreground pid before blocked response delivery; re-read screen and re-confirm with user.`,
+        );
+      }
+      if (
+        params.expectedForegroundProgram !== undefined &&
+        (fresh.foreground?.program ?? "") !== params.expectedForegroundProgram
+      ) {
+        throw new Error(
+          `Target terminal "${fresh.address}" changed foreground program before blocked response delivery; re-read screen and re-confirm with user.`,
         );
       }
       if (fresh.status !== "blocked") {
@@ -742,9 +788,32 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         );
       }
       const screen = await backend.readScreen(fresh.address, signal);
-      if (screen.screenFingerprint !== params.expectedScreenFingerprint) {
+      if (!screen.complete) {
         throw new Error(
-          `Blocked prompt screen changed before delivery (expected fingerprint ${params.expectedScreenFingerprint}, got ${screen.screenFingerprint}). Re-read screen and re-confirm with user.`,
+          `Blocked prompt screen snapshot for "${fresh.address}" is incomplete; inspect and confirm directly in herdr-app.`,
+        );
+      }
+      const cleanedText = stripAnsiAndControlChars(screen.text);
+      if (cleanedText.trim().length === 0) {
+        throw new Error(
+          `Blocked prompt screen for "${fresh.address}" is empty; inspect and confirm directly in herdr-app.`,
+        );
+      }
+      const normalizedFingerprint = computeScreenFingerprint(cleanedText);
+      if (normalizedFingerprint !== params.expectedScreenFingerprint) {
+        throw new Error(
+          `Blocked prompt screen changed before delivery (expected fingerprint ${params.expectedScreenFingerprint}, got ${normalizedFingerprint}). Re-read screen and re-confirm with user.`,
+        );
+      }
+      const after = await fetchLiveControlledAgent(fresh.address, signal, false);
+      if (!sameLiveBlockedContext(fresh, after)) {
+        throw new Error(
+          `Target terminal "${fresh.address}" changed instance, turn, or foreground process during blocked screen re-check; re-read screen and re-confirm with user.`,
+        );
+      }
+      if (after.status !== "blocked") {
+        throw new Error(
+          `Terminal "${fresh.address}" left blocked state during re-check (current status=${after.status ?? "unknown"}).`,
         );
       }
       if (params.keys && params.keys.length > 0) {
@@ -757,7 +826,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       } else {
         throw new Error("Either keys or text must be provided to respond to a blocked prompt.");
       }
-      return { responded: true, screenFingerprint: screen.screenFingerprint };
+      return { responded: true, screenFingerprint: normalizedFingerprint };
     });
   };
 
@@ -834,13 +903,92 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
   ): Promise<HerdrChatView> => {
     assertActive();
     const resolved = resolveTerminalFromMirror(target);
-    const term =
+    let term =
       resolved ?? (connected && backend.isConnected() ? await backend.getTerminal(target.trim(), signal) : null);
     if (!term) {
       throw new Error(`Terminal "${target}" not found.`);
     }
     terminals.set(term.address, term);
-    return transcriptMapper.readChatView(term, opts, signal);
+    const firstView = await transcriptMapper.readChatView(term, opts, signal);
+    if (!firstView.available && resolved && connected && backend.isConnected()) {
+      const fresh = await backend.getTerminal(term.address, signal).catch(() => null);
+      if (fresh) {
+        terminals.set(fresh.address, fresh);
+        term = fresh;
+        return transcriptMapper.readChatView(term, opts, signal);
+      }
+    }
+    return firstView;
+  };
+
+  const executeReadBlockedPrompt = async (
+    target: string,
+    signal?: AbortSignal,
+  ): Promise<HerdrBlockedPromptView> => {
+    assertActive();
+    if (!connected || !backend.isConnected()) {
+      throw new Error("herdr-core is not connected.");
+    }
+    const resolved = resolveTerminalFromMirror(target)?.address ?? target.trim();
+    const fresh = await backend.getTerminal(resolved, signal);
+    if (!fresh) {
+      throw new Error(`Terminal "${target}" was not found on herdr-core.`);
+    }
+    const beforeInstanceId = buildTerminalInstanceId(fresh);
+    const beforeStatus = fresh.status ?? "unknown";
+    if (fresh.status !== "blocked" || !isLiveControlledAgentTerminal(fresh, options.policy)) {
+      return {
+        address: fresh.address,
+        terminalInstanceId: beforeInstanceId,
+        turn: fresh.turn,
+        ...(fresh.foreground?.pid !== undefined ? { foregroundPid: fresh.foreground.pid } : {}),
+        ...(fresh.foreground?.program ? { foregroundProgram: fresh.foreground.program } : {}),
+        status: beforeStatus,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+        fetchedAtMs: now().getTime(),
+      };
+    }
+    const screen = await backend.readScreen(fresh.address, signal);
+    const after = await backend.getTerminal(fresh.address, signal);
+    if (
+      !after ||
+      !sameLiveBlockedContext(fresh, after) ||
+      after.status !== "blocked" ||
+      !isLiveControlledAgentTerminal(after, options.policy)
+    ) {
+      return {
+        address: after?.address ?? fresh.address,
+        terminalInstanceId: after ? buildTerminalInstanceId(after) : beforeInstanceId,
+        turn: after?.turn ?? fresh.turn,
+        ...(after?.foreground?.pid !== undefined ? { foregroundPid: after.foreground.pid } : {}),
+        ...(after?.foreground?.program ? { foregroundProgram: after.foreground.program } : {}),
+        status: after?.status ?? "unknown",
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+        fetchedAtMs: now().getTime(),
+      };
+    }
+    const cleanedText = stripAnsiAndControlChars(screen.text);
+    const nonEmpty = cleanedText.trim().length > 0;
+    const normalizedFingerprint = nonEmpty ? computeScreenFingerprint(cleanedText) : "";
+    return {
+      address: after.address,
+      terminalInstanceId: beforeInstanceId,
+      turn: after.turn,
+      ...(after.foreground?.pid !== undefined ? { foregroundPid: after.foreground.pid } : {}),
+      ...(after.foreground?.program ? { foregroundProgram: after.foreground.program } : {}),
+      status: after.status,
+      blocked: true,
+      text: cleanedText,
+      screenFingerprint: normalizedFingerprint,
+      complete: screen.complete && nonEmpty,
+      fetchedAtMs: now().getTime(),
+    };
   };
 
   const handle: HerdrPluginHandle = {
@@ -849,6 +997,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       return buildSnapshot();
     },
     readAgentChat: executeReadChat,
+    readBlockedPrompt: executeReadBlockedPrompt,
     sendToAgent: executeSendToAgent,
     respondBlocked: executeRespondBlocked,
     interruptAgent: executeInterruptAgent,
@@ -1181,14 +1330,34 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
           "amadeus.session": sessionId,
         };
 
-        if (args["createSpace"] === true) {
+        const explicitSpaceId =
+          typeof args["spaceId"] === "string" && args["spaceId"].trim().length > 0
+            ? args["spaceId"].trim()
+            : undefined;
+        const explicitCreateSpace = args["createSpace"] === true;
+        const shouldAutoCreateSpace =
+          !explicitCreateSpace &&
+          args["createSpace"] !== false &&
+          !explicitSpaceId &&
+          plan.source === "agent" &&
+          appBridge !== null &&
+          (await appBridge.isAvailable(helloInfo?.coreId, ctx.signal).then(
+            (res) => res.available,
+            () => false,
+          ));
+
+        if (explicitCreateSpace || shouldAutoCreateSpace) {
           if (!appBridge) {
             throw new Error("Cannot create a new Space because herdr-app bridge is disabled.");
           }
+          const inferredSpaceName =
+            typeof args["spaceName"] === "string" && args["spaceName"].trim().length > 0
+              ? args["spaceName"].trim()
+              : (name ?? (cwd ? path.basename(cwd) : plan.argv[0]));
           const created = await appBridge.spaceNew(
             {
               argv: plan.argv,
-              ...(typeof args["spaceName"] === "string" ? { name: args["spaceName"] } : {}),
+              ...(inferredSpaceName ? { name: inferredSpaceName } : {}),
               ...(cwd ? { cwd } : {}),
               ...(machine !== "local" ? { on: machine } : {}),
               focus: args["focus"] === true,
@@ -1222,8 +1391,8 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
           });
         }
 
-        if (typeof args["spaceId"] === "string" && args["spaceId"].trim().length > 0) {
-          managedLabels["herdr.space"] = stripMachineSpacePrefix(args["spaceId"], machine);
+        if (explicitSpaceId) {
+          managedLabels["herdr.space"] = stripMachineSpacePrefix(explicitSpaceId, machine);
         }
 
         const runRes = await backend.runTerminal(
@@ -1240,6 +1409,10 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
 
         if (runRes.terminal) {
           terminals.set(runRes.terminal.address, runRes.terminal);
+        }
+
+        if (!explicitSpaceId && appBridge?.attachTerminal) {
+          await appBridge.attachTerminal(runRes.address, helloInfo?.coreId, ctx.signal).catch(() => undefined);
         }
 
         let firstTask: { readonly sent: boolean | "unknown"; readonly reason?: string } = { sent: false };

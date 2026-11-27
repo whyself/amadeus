@@ -111,6 +111,43 @@ export function isAllowedAgentExecutable(rawCommand: string, policy?: HerdrPolic
   return getAllowedAgentSet(policy).has(norm);
 }
 
+const RUNTIME_HOST_EXECUTABLES = new Set<string>([
+  "node",
+  "bun",
+  "deno",
+  "python",
+  "python3",
+  "py",
+  "ruby",
+  "java",
+  "uv",
+  "npx",
+  "bunx",
+]);
+
+function normalizeScriptOrExecutableId(rawToken: string): string {
+  const trimmed = rawToken.trim();
+  const base = trimmed.split(/[/\\]/).pop() ?? "";
+  return base.toLowerCase().replace(/\.(exe|cmd|bat|ps1|js|mjs|cjs|ts)$/i, "");
+}
+
+function hasAllowedAgentInForegroundArgv(
+  argv: readonly string[] | undefined,
+  policy?: HerdrPolicyConfig,
+): boolean {
+  if (!argv || argv.length === 0) return false;
+  const allowed = getAllowedAgentSet(policy);
+  for (let i = 1; i < argv.length; i++) {
+    const token = argv[i];
+    if (!token || token.startsWith("-")) continue;
+    const norm = normalizeScriptOrExecutableId(token);
+    if (norm.length > 0 && !FORBIDDEN_SHELL_EXECUTABLES.has(norm) && allowed.has(norm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isLiveControlledAgentTerminal(
   terminal: HerdrTerminalInfo,
   policy?: HerdrPolicyConfig,
@@ -118,7 +155,16 @@ export function isLiveControlledAgentTerminal(
   if (terminal.state !== "live") return false;
   const fgProgram = terminal.foreground?.program?.trim();
   if (fgProgram && fgProgram.length > 0) {
-    return isAllowedAgentExecutable(fgProgram, policy);
+    if (isForbiddenShellCommand(fgProgram)) {
+      return false;
+    }
+    if (isAllowedAgentExecutable(fgProgram, policy)) {
+      return true;
+    }
+    if (RUNTIME_HOST_EXECUTABLES.has(normalizeExecutableId(fgProgram))) {
+      return hasAllowedAgentInForegroundArgv(terminal.foreground?.argv, policy);
+    }
+    return false;
   }
   const firstArg = terminal.argv[0];
   if (firstArg && isForbiddenShellCommand(firstArg)) {
@@ -453,12 +499,31 @@ export function stripAnsiAndControlChars(raw: string): string {
       i += 1;
       continue;
     }
+    if (code === 0x9b) {
+      i += 1;
+      while (i < raw.length) {
+        const c = raw.charCodeAt(i);
+        i += 1;
+        if (c >= 0x40 && c <= 0x7e) break;
+      }
+      continue;
+    }
+    if (code === 0x0d) {
+      if (raw.charCodeAt(i + 1) === 0x0a) {
+        out += "\n";
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
     if (
       (code >= 0x00 && code <= 0x08) ||
       code === 0x0b ||
       code === 0x0c ||
       (code >= 0x0e && code <= 0x1f) ||
-      code === 0x7f
+      code === 0x7f ||
+      (code >= 0x80 && code <= 0x9f)
     ) {
       i += 1;
       continue;

@@ -1,5 +1,5 @@
 ---
-date: 2026-11-26
+date: 2026-11-27
 code:
   - src/host/types.ts
   - src/host/attachments.ts
@@ -72,11 +72,11 @@ flowchart TB
 
 ### 模块分工（规划）
 
-- `src/plugins/herdr/types.ts`：插件配置 `HerdrPluginOptions`、策略配置 `HerdrPolicyConfig`、`HerdrCoreBackend` 与 `HerdrAppBridge` 抽象契约、JSON-RPC 2.0 帧与 `herdr-core` 终端/机器/模板/事件/Space 文档数据结构、结构化聊天视图模型（`HerdrChatMessage` / `HerdrChatToolCall` / `HerdrChatView`）、目录化静默事件载荷、原始屏幕快照（含 `screenFingerprint`）及 `HerdrPluginHandle`。
-- `src/plugins/herdr/transcript.ts`：本机原生会话日志（JSONL）只读映射与解析引擎（独立实现，遵守插件间隔离边界）：依据终端元数据 `(agent, cwd, created_ms)` 及可选显式绑定映射本机对应 Agent 的原生会话文件，首版内置 **Claude Code**（`.claude/projects/**/*.jsonl`）、**Codex**（`.codex/sessions/**/*.jsonl`）与 **Antigravity (`agy`)**（`brain/.../transcript.jsonl`）适配器并预留可扩展适配器接口；以有界流式只读解析输出结构化对话消息、思考块、工具调用卡片与变更摘要（拒绝符号链接逃逸，零终端按键副作用）。
-- `src/plugins/herdr/policy.ts`：本机 `~/.config/herdr-app/programs.json`（格式 `programs.<id>.run`）与 `herdr-core` 模板只读发现（区分配置键 `id`、显示名与实际可执行标识）、`source: "template" | "agent"` 启动计划解析与参数范围校验、受控 Agent 白名单（硬拒通用 Shell 名称与 `line` 字符串模式）、Codex `--no-daemon` 校验补齐、本机文件句柄绑定安全快照读取（复用 `src/host/attachments.ts` 与 `src/host/win-attachment-worker.ts`，返回规范最终路径、有界字节与 SHA-256 摘要）、当前会话受管标签归属判定、终端与元数据文本清洗及防闭合逃逸 `<untrusted_content>` 包裹。
-- `src/plugins/herdr/core-client.ts`：`HcConnectBackend` 实现，从可信配置解析 `hc` 绝对路径并以最小环境变量白名单执行子进程（严禁 `shell: true`）；建连与重连前执行 `hc server status --json` 预检，仅在 Core 已运行时建连并通过 `hello` 校验 `generation: 1`、方法集、`framed: false` 与同一 `core.id`；维护快速控制、长操作隔离与 `events.subscribe` 三条通道，持续排空 `stderr`、按字节边界解帧并限体积、单通道失效统一撤销整个连接代数、处理超时对账与 `missed` 重同步。
-- `src/plugins/herdr/app-bridge.ts`：`HerdrAppCliBridge` 可选极薄桥接，从可信配置解析 `herdr-app` 绝对路径并以最小环境变量白名单调用 `herdr-app do space.new` 与 `herdr-app do agent.focus`（严禁无参拉起应用窗口，严禁 `shell: true`）；调用前确认窗口与当前 `core.id` 归属一致，无法确认或窗口未运行时返回结构化不可用状态。
+- `src/plugins/herdr/types.ts`：插件配置 `HerdrPluginOptions`、策略配置 `HerdrPolicyConfig`、`HerdrCoreBackend` 与 `HerdrAppBridge` 抽象契约、JSON-RPC 2.0 帧与 `herdr-core` 终端/机器/模板/事件/Space 文档数据结构、结构化聊天视图模型（`HerdrChatMessage` / `HerdrChatToolCall` / `HerdrChatView`）、`blocked` 弹窗原文视图（`HerdrBlockedPromptView`）、目录化静默事件载荷、原始屏幕快照（含 `screenFingerprint`）及 `HerdrPluginHandle`。
+- `src/plugins/herdr/transcript.ts`：本机原生会话日志（JSONL）只读映射与解析引擎（独立实现，遵守插件间隔离边界）：依据终端元数据 `(agent, cwd, created_ms, argv)` 及可选显式绑定映射本机对应 Agent 的原生会话文件，首版内置 **Claude Code**（`.claude/projects/**/*.jsonl`）、**Codex**（`.codex/sessions/**/*.jsonl`，按最大 512 KB 完整首行读取 `session_meta` 并过滤系统注入包装消息）与 **Antigravity (`agy`)**（`brain/<id>/.system_generated/logs/transcript.jsonl`，优先按最近修改目录排序并结合同级 `conversation_summaries.db` 只读快照匹配工作区与排除子代理）适配器并预留可扩展适配器接口；优先选取终端启动后最新活跃会话（支持 `--continue` / `--resume` 续接历史会话，同时对 15 秒窗口内并发活跃候选保持 `ambiguous` 防串会话保护）；以有界流式只读解析输出结构化对话消息、思考块、工具调用卡片与变更摘要（拒绝符号链接逃逸，零终端按键副作用）。
+- `src/plugins/herdr/policy.ts`：本机 `~/.config/herdr-app/programs.json`（格式 `programs.<id>.run`）与 `herdr-core` 模板只读发现（区分配置键 `id`、显示名与实际可执行标识）、`source: "template" | "agent"` 启动计划解析与参数范围校验、受控 Agent 白名单（硬拒通用 Shell 名称与 `line` 字符串模式；兼容经 `node`/`bun`/`python` 等运行时宿主启动的白名单 Agent 进程，前台回落为裸 Shell 时一律硬拒）、Codex `--no-daemon` 校验补齐、本机文件句柄绑定安全快照读取（复用 `src/host/attachments.ts` 与 `src/host/win-attachment-worker.ts`，返回规范最终路径、有界字节与 SHA-256 摘要）、当前会话受管标签归属判定、终端与元数据文本清洗及防闭合逃逸 `<untrusted_content>` 包裹。
+- `src/plugins/herdr/core-client.ts`：`HcConnectBackend` 实现，从可信配置解析 `hc` 绝对路径并以最小环境变量白名单执行子进程（严禁 `shell: true`）；建连与重连前执行 `hc server status --json` 预检，仅在 Core 已运行时建连并通过 `hello` 校验 `generation: 1`、方法集、`framed: false` 与同一 `core.id`；归一化解析 `herdr-core` 终端元数据（含 `status.app` 作为 Agent 标识、`foreground.name`/`foreground.argv` 作为前台进程信息与 `status_ms`）；维护快速控制、长操作隔离与 `events.subscribe` 三条通道，持续排空 `stderr`、按字节边界解帧并限体积、单通道失效统一撤销整个连接代数、处理超时对账与 `missed` 重同步。
+- `src/plugins/herdr/app-bridge.ts`：`HerdrAppCliBridge` 可选极薄桥接，从可信配置解析 `herdr-app` 绝对路径并以最小环境变量白名单调用 `herdr-app ls`、`herdr-app do space.new`（传递 `folder`/`machine`/`argv`/`name`/`task`/`focus`）、`herdr-app do terminal.keep` 与 `herdr-app do pane.focus`（严禁无参拉起应用窗口，严禁 `shell: true`）；自定义 `herdrSession` 或窗口未运行时返回结构化不可用状态。当 `herdr_spawn_agent` 未指定已有 Space 且桌面窗口在线时，默认优先经 `space.new` 创建可见 Space 并展示终端（或通过 `terminal.keep` 挂入桌面标签页），避免新建终端在桌面端不可见。
 - `src/plugins/herdr/plugin.ts`：`createHerdrPlugin` / `createHerdrPluginWithHandle` 标准 `HostPlugin` 工厂，每次 `setup()` 创建独立运行态实例与激活代数守卫，登记事件目录声明、组装共享执行服务层与会话日志映射器、10 个静态工具、抽屉 3 规程、抽屉 4 规范化快照、精简 `/herdr` 可信指令、全量终端实时事件监听与广播、外壳句柄 `HerdrPluginHandle` 及有界 LIFO 资源回收。
 
 ### 核心能力与工具分层（抽屉 2 静态直挂）
@@ -123,8 +123,9 @@ flowchart TB
 2. **结构化聊天视图（只读原生 JSONL）**：
    - `readAgentChat(target, options?)` 基于 `transcript.ts` 按 `(agent, cwd, created_ms)` 定位本机对应 Agent 的原生 `.jsonl` 会话文件（支持按需刷新或分页加载更早消息，返回 `{ address, terminalInstanceId, available, sourceAgent?, transcriptPath?, messages, hasMore, fetchedAtMs }`），其中每条 `messages` 结构化包含角色、正文、思考块、工具调用卡片与变更摘要；
    - 对远端机器或尚未适配日志格式的 Agent 返回 `available: false` 与原因，外壳提示并引导通过 `focusAgent` 在 `herdr-app` 中查看。
-3. **外壳直通交互动作与撤权守卫**：
-   - 暴露 `sendToAgent`、`respondBlocked`、`interruptAgent`、`focusAgent`、`closeAgent` 与 `reconnect` 方法，全部经由与工具层共享的执行内核处理（共享目标与实例解析、每终端串行化、`blocked` 防误发、存活受控 Agent 复核与状态复核，具体用户确认弹框由可信外壳承担）；
+3. **`blocked` 弹窗可见屏直显与外壳直通交互动作**：
+   - `readBlockedPrompt(target, signal?)` 面向可信外壳在目标处于 `blocked` 状态时按需拉取当前可见屏正文（返回类型见 [types.ts](../../src/plugins/herdr/types.ts) 中的 `HerdrBlockedPromptView`）：查询全程使用局部终端快照且不覆写事件流镜像（避免吞掉后续 `herdr.agent_status_changed` 自动化事件）；先复核目标实时状态与存活受控 Agent 身份，仅在仍处于 `blocked` 时以固定 `terminal.read(lines: 0)` 读取当前可见屏并在读屏后再次复核同一终端实例、轮次、前台进程、受控 Agent 身份与 `blocked` 状态，对返回文本统一剥离 ANSI、孤立回车（CR）与 C1 控制字符并按同一份规范化文本计算屏幕指纹；缺少有效文本字段的畸形读屏响应直接报错，空白屏标记 `complete: false`；非 `blocked`、退化为裸壳或读屏期间发生实例/进程/轮次漂移时返回 `blocked: false`；未连接、请求超时、取消、机器错误或目标不存在时显式报错；不把不可信终端屏幕正文放入面向自动化订阅的 `herdr.agent_status_changed` 事件载荷；
+   - 暴露 `sendToAgent`、`respondBlocked`（支持绑定展示时的 `expectedTerminalInstanceId`、`expectedTurn`、`expectedForegroundPid`、`expectedForegroundProgram` 与 `expectedScreenFingerprint`；若可见屏快照标记为不完整 `complete === false`、为空白屏，或重读后指纹/实例/轮次/前台进程漂移、离开 `blocked` 或退化为裸壳，一律拒绝发键/发文本并引导切回 `herdr-app` 亲自处理；因 `herdr-core` 写入 RPC 不带进程级原子条件断言，读屏后复核属于应用层缩窗保护）、`interruptAgent`、`focusAgent`、`closeAgent` 与 `reconnect` 方法，全部经由与工具层共享的执行内核处理；
    - `HerdrPluginHandle` 绑定插件激活代数守卫：仅在 `setup()` 提交激活后可调用，插件停用或卸载时立即撤权拒绝新操作并按有界期限排空在途调用、关闭全部子进程与定时器。
 
 ### 组装在提示词中的内容

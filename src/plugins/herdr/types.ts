@@ -35,6 +35,7 @@ export interface HerdrForegroundInfo {
   readonly program?: string;
   readonly pid?: number;
   readonly cwd?: string;
+  readonly argv?: readonly string[];
 }
 
 export interface HerdrFirstMessageInfo {
@@ -52,6 +53,7 @@ export interface HerdrTerminalInfo {
   readonly state: HerdrTerminalState;
   readonly status?: HerdrAgentStatus;
   readonly statusMessage?: string;
+  readonly statusMs?: number;
   readonly turn: number;
   readonly title?: string;
   readonly createdMs: number;
@@ -186,6 +188,7 @@ export type HerdrCoreEvent =
       readonly address: string;
       readonly status: HerdrAgentStatus;
       readonly message?: string;
+      readonly app?: string;
     }
   | {
       readonly type: "terminal_turn";
@@ -272,6 +275,11 @@ export interface HerdrAppBridge {
     expectedCoreId: string | undefined,
     signal?: AbortSignal,
   ): Promise<{ readonly focused: boolean; readonly reason?: string }>;
+  attachTerminal?(
+    terminal: string,
+    expectedCoreId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ readonly attached: boolean; readonly reason?: string }>;
 }
 
 export interface HerdrChatToolCall {
@@ -301,6 +309,20 @@ export interface HerdrChatView {
   readonly sessionId?: string;
   readonly messages: readonly HerdrChatMessage[];
   readonly hasMore: boolean;
+  readonly fetchedAtMs: number;
+}
+
+export interface HerdrBlockedPromptView {
+  readonly address: string;
+  readonly terminalInstanceId: string;
+  readonly turn: number;
+  readonly foregroundPid?: number;
+  readonly foregroundProgram?: string;
+  readonly status: HerdrAgentStatus | "unknown";
+  readonly blocked: boolean;
+  readonly text: string;
+  readonly screenFingerprint: string;
+  readonly complete: boolean;
   readonly fetchedAtMs: number;
 }
 
@@ -376,6 +398,7 @@ export interface HerdrPluginHandle {
     options?: { readonly limit?: number; readonly beforeIndex?: number; readonly explicitSessionId?: string },
     signal?: AbortSignal,
   ): Promise<HerdrChatView>;
+  readBlockedPrompt(target: string, signal?: AbortSignal): Promise<HerdrBlockedPromptView>;
   sendToAgent(
     target: string,
     text: string,
@@ -388,6 +411,10 @@ export interface HerdrPluginHandle {
       readonly keys?: readonly string[];
       readonly text?: string;
       readonly expectedScreenFingerprint: string;
+      readonly expectedTerminalInstanceId?: string;
+      readonly expectedTurn?: number;
+      readonly expectedForegroundPid?: number;
+      readonly expectedForegroundProgram?: string;
     },
     signal?: AbortSignal,
   ): Promise<{ readonly responded: boolean; readonly screenFingerprint: string }>;

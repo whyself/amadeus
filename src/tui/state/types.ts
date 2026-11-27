@@ -1,0 +1,244 @@
+import type {
+  CommandMeta,
+  HostLifecycleStatus,
+  PendingApprovalView,
+  PluginMeta,
+  UserAttachment,
+} from "../../host/types.ts";
+import type { PermissionMode } from "../../runtime/types.ts";
+import type { BrandRunTone } from "../brand/logo.ts";
+import type { TuiThemeId } from "../design/tokens.ts";
+import type {
+  HerdrBlockedPromptSnapshot,
+  HerdrChatPage,
+  HerdrOverviewSnapshot,
+  McpAuthPromptView,
+  McpServerSummary,
+  MindOverviewSnapshot,
+  SchedulerRuleSummary,
+  SchedulerRunSummary,
+} from "../ports/types.ts";
+
+export type TuiOverlayKind = "plugins" | "mind" | "mcp" | "herdr" | "scheduler";
+
+export type TuiFocusLayer =
+  | "composer"
+  | "suggest"
+  | "approval"
+  | "approval_reason"
+  | "overlay"
+  | "overlay_input";
+
+export interface TuiPendingAttachment {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: "file" | "image";
+  readonly attachment: UserAttachment;
+}
+
+export interface TuiFoldedPaste {
+  readonly id: string;
+  readonly token: string;
+  readonly fullText: string;
+  readonly lineCount: number;
+}
+
+export interface TuiQueuedMessage {
+  readonly id: string;
+  readonly text: string;
+  readonly attachments: readonly TuiPendingAttachment[];
+  readonly foldedPastes: readonly TuiFoldedPaste[];
+}
+
+export interface TuiSuggestItem {
+  readonly id: string;
+  readonly label: string;
+  readonly detail?: string;
+  readonly kind: "slash" | "recent" | "windows_recent" | "path";
+  readonly insertText: string;
+  readonly filePath?: string;
+  readonly isImage?: boolean;
+  readonly isDirectory?: boolean;
+}
+
+export type TuiMessageItem =
+  | {
+      readonly id: string;
+      readonly kind: "human";
+      readonly text: string;
+      readonly attachmentLabels: readonly string[];
+    }
+  | {
+      readonly id: string;
+      readonly kind: "trigger";
+      readonly summary: string;
+      readonly detail?: string;
+      readonly expanded: boolean;
+    }
+  | {
+      readonly id: string;
+      readonly kind: "assistant";
+      readonly turnId?: string;
+      readonly content: string;
+      readonly streaming: boolean;
+    }
+  | {
+      readonly id: string;
+      readonly kind: "tool";
+      readonly callId: string;
+      readonly name: string;
+      readonly status: "running" | "success" | "error";
+      readonly errorLine?: string;
+    }
+  | {
+      readonly id: string;
+      readonly kind: "notice";
+      readonly source: string;
+      readonly level: "info" | "warning" | "action_required";
+      readonly title: string;
+      readonly body: string;
+      readonly url?: string;
+      readonly expanded: boolean;
+    }
+  | {
+      readonly id: string;
+      readonly kind: "compaction";
+      readonly summary: string;
+    }
+  | {
+      readonly id: string;
+      readonly kind: "error";
+      readonly summary: string;
+      readonly detail?: string;
+      readonly expanded: boolean;
+    };
+
+export interface TuiPendingLinkConfirm {
+  readonly displayHost: string;
+  readonly targetUrl: string;
+  readonly expiresAtMs: number;
+}
+
+export interface TuiOverlayState {
+  readonly kind: TuiOverlayKind;
+  readonly selectedIndex: number;
+  readonly inputMode: null | "herdr_send" | "herdr_blocked_reply" | "scheduler_delete_confirm";
+  readonly inputText: string;
+  readonly statusLine: string | null;
+  readonly mindOverview: MindOverviewSnapshot | null;
+  readonly mcpServers: readonly McpServerSummary[];
+  readonly mcpAuthPrompt: McpAuthPromptView | null;
+  readonly herdrOverview: HerdrOverviewSnapshot | null;
+  readonly herdrFocusArea: "list" | "chat" | "input";
+  readonly herdrChat: HerdrChatPage | null;
+  readonly herdrBlockedPrompt: HerdrBlockedPromptSnapshot | null;
+  readonly herdrReplyTarget: {
+    readonly address: string;
+    readonly terminalInstanceId: string;
+    readonly turn: number;
+    readonly foregroundPid?: number;
+    readonly foregroundProgram?: string;
+    readonly screenFingerprint: string;
+    readonly text: string;
+  } | null;
+  readonly herdrChatLimit: number;
+  readonly herdrLoading: boolean;
+  readonly schedulerRules: readonly SchedulerRuleSummary[];
+  readonly schedulerRuns: readonly SchedulerRunSummary[];
+  readonly schedulerDetailRule: SchedulerRuleSummary | null;
+}
+
+export interface TuiState {
+  readonly themeId: TuiThemeId;
+  readonly reducedMotion: boolean;
+  readonly modelId: string;
+  readonly nativeWebSearch: boolean;
+  readonly hostStatus: HostLifecycleStatus;
+  readonly hostQueuedTurns: number;
+  readonly permissionMode: PermissionMode;
+  readonly activeTurnId: string | null;
+  readonly isStreamingText: boolean;
+  readonly thinkingLine: string | null;
+  readonly messages: readonly TuiMessageItem[];
+  readonly pendingApprovals: readonly PendingApprovalView[];
+  readonly approvalExpanded: boolean;
+  readonly approvalReasonDraft: string;
+  readonly sessionAllowKeys: ReadonlySet<string>;
+  readonly sessionAllowDirs: ReadonlySet<string>;
+  readonly localQueue: readonly TuiQueuedMessage[];
+  readonly attachments: readonly TuiPendingAttachment[];
+  readonly foldedPastes: readonly TuiFoldedPaste[];
+  readonly inputHistory: readonly string[];
+  readonly inputHistoryCursor: number;
+  readonly inputHistoryStash: string;
+  readonly suggestMode: null | "at" | "slash";
+  readonly suggestQuery: string;
+  readonly suggestItems: readonly TuiSuggestItem[];
+  readonly suggestSelectedIndex: number;
+  readonly focusLayer: TuiFocusLayer;
+  readonly overlay: TuiOverlayState | null;
+  readonly commands: readonly CommandMeta[];
+  readonly plugins: readonly PluginMeta[];
+  readonly mcpAuthPrompt: McpAuthPromptView | null;
+  readonly mcpAlertCount: number;
+  readonly browserAuthUrl: string | null;
+  readonly herdrBlockedCount: number;
+  readonly schedulerBrokenCount: number;
+  readonly scrollPinnedBottom: boolean;
+  readonly hasUnreadBelow: boolean;
+  readonly exitArmedUntilMs: number | null;
+  readonly pendingLinkConfirm: TuiPendingLinkConfirm | null;
+  readonly transientFooterNote: string | null;
+  readonly transientFooterUntilMs: number | null;
+  readonly splashDismissed: boolean;
+  readonly splashDismissedAtMs: number | null;
+}
+
+export interface TuiFooterViewModel {
+  readonly brandTone: BrandRunTone;
+  readonly modelLabel: string;
+  readonly showWebSearch: boolean;
+  readonly statusSuffix: string | null;
+  readonly alertItems: readonly { readonly text: string; readonly tone: "warning" | "danger" }[];
+  readonly permissionLabel: string;
+  readonly permissionTone: "muted" | "warning";
+  readonly transientText: string | null;
+}
+
+export type TuiLocalAction =
+  | { readonly type: "set_theme"; readonly themeId: TuiThemeId }
+  | { readonly type: "set_focus"; readonly layer: TuiFocusLayer }
+  | { readonly type: "add_attachment"; readonly item: TuiPendingAttachment }
+  | { readonly type: "remove_last_attachment" }
+  | { readonly type: "remove_attachment"; readonly id: string }
+  | { readonly type: "clear_attachments" }
+  | { readonly type: "add_folded_paste"; readonly paste: TuiFoldedPaste }
+  | { readonly type: "remove_folded_paste"; readonly id: string }
+  | { readonly type: "clear_folded_pastes" }
+  | { readonly type: "push_history"; readonly text: string }
+  | { readonly type: "set_history"; readonly entries: readonly string[] }
+  | { readonly type: "set_history_cursor"; readonly cursor: number; readonly stash?: string }
+  | { readonly type: "enqueue_local"; readonly message: TuiQueuedMessage }
+  | { readonly type: "pop_last_queued" }
+  | { readonly type: "shift_first_queued" }
+  | { readonly type: "clear_local_queue" }
+  | { readonly type: "append_human_message"; readonly text: string; readonly attachmentLabels: readonly string[]; readonly nowMs: number }
+  | { readonly type: "append_note"; readonly source: string; readonly level: "info" | "warning" | "action_required"; readonly title: string; readonly body: string; readonly url?: string; readonly nowMs: number }
+  | { readonly type: "append_error"; readonly summary: string; readonly detail?: string; readonly nowMs: number }
+  | { readonly type: "toggle_approval_expand" }
+  | { readonly type: "set_approval_reason"; readonly text: string }
+  | { readonly type: "remember_approval"; readonly key?: string; readonly dir?: string }
+  | { readonly type: "open_suggest"; readonly mode: "at" | "slash"; readonly query: string; readonly items: readonly TuiSuggestItem[] }
+  | { readonly type: "update_suggest"; readonly query: string; readonly items: readonly TuiSuggestItem[] }
+  | { readonly type: "move_suggest"; readonly delta: number }
+  | { readonly type: "close_suggest" }
+  | { readonly type: "open_overlay"; readonly kind: TuiOverlayKind }
+  | { readonly type: "patch_overlay"; readonly patch: Partial<TuiOverlayState> }
+  | { readonly type: "close_overlay" }
+  | { readonly type: "set_mcp_auth_prompt"; readonly prompt: McpAuthPromptView | null }
+  | { readonly type: "set_alerts"; readonly mcpAlertCount?: number; readonly browserAuthUrl?: string | null; readonly herdrBlockedCount?: number; readonly schedulerBrokenCount?: number }
+  | { readonly type: "set_scroll_pinned"; readonly pinned: boolean }
+  | { readonly type: "arm_exit"; readonly untilMs: number | null }
+  | { readonly type: "set_link_confirm"; readonly confirm: TuiPendingLinkConfirm | null }
+  | { readonly type: "set_transient_note"; readonly text: string | null; readonly untilMs: number | null }
+  | { readonly type: "set_native_web_search"; readonly enabled: boolean };

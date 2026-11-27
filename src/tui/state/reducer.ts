@@ -1,0 +1,919 @@
+import type { ApprovalRequestView, HostEvent, HostState } from "../../host/types.ts";
+import type { SessionEvent } from "../../session/types.ts";
+import type { BrandRunTone } from "../brand/logo.ts";
+import { DEFAULT_TUI_THEME_ID, TUI_LAYOUT } from "../design/tokens.ts";
+import type { TuiThemeId } from "../design/tokens.ts";
+import {
+  buildApprovalMemoryKey,
+  extractApprovalMemoryDirectory,
+  sanitizeSingleLine,
+  sanitizeUntrustedText,
+} from "./sanitize.ts";
+import type {
+  TuiFooterViewModel,
+  TuiLocalAction,
+  TuiMessageItem,
+  TuiOverlayKind,
+  TuiOverlayState,
+  TuiState,
+} from "./types.ts";
+
+let seqId = 0;
+
+function makeId(prefix: string): string {
+  seqId += 1;
+  return `${prefix}-${seqId}`;
+}
+
+export function createOverlayState(kind: TuiOverlayKind, state: TuiState): TuiOverlayState {
+  return {
+    kind,
+    selectedIndex: 0,
+    inputMode: null,
+    inputText: "",
+    statusLine: null,
+    mindOverview: null,
+    mcpServers: [],
+    mcpAuthPrompt: state.mcpAuthPrompt,
+    herdrOverview: null,
+    herdrFocusArea: "list",
+    herdrChat: null,
+    herdrBlockedPrompt: null,
+    herdrReplyTarget: null,
+    herdrChatLimit: 30,
+    herdrLoading: false,
+    schedulerRules: [],
+    schedulerRuns: [],
+    schedulerDetailRule: null,
+  };
+}
+
+export function createInitialTuiState(params: {
+  readonly hostState: HostState;
+  readonly nativeWebSearch?: boolean;
+  readonly themeId?: TuiThemeId;
+  readonly reducedMotion?: boolean;
+}): TuiState {
+  return {
+    themeId: params.themeId ?? DEFAULT_TUI_THEME_ID,
+    reducedMotion: params.reducedMotion === true,
+    modelId: params.hostState.modelId,
+    nativeWebSearch: params.nativeWebSearch === true,
+    hostStatus: params.hostState.status,
+    hostQueuedTurns: params.hostState.queuedTurns,
+    permissionMode: params.hostState.permissionMode,
+    activeTurnId: null,
+    isStreamingText: false,
+    thinkingLine: null,
+    messages: [],
+    pendingApprovals: params.hostState.pendingApprovals,
+    approvalExpanded: false,
+    approvalReasonDraft: "",
+    sessionAllowKeys: new Set<string>(),
+    sessionAllowDirs: new Set<string>(),
+    localQueue: [],
+    attachments: [],
+    foldedPastes: [],
+    inputHistory: [],
+    inputHistoryCursor: -1,
+    inputHistoryStash: "",
+    suggestMode: null,
+    suggestQuery: "",
+    suggestItems: [],
+    suggestSelectedIndex: 0,
+    focusLayer: params.hostState.pendingApprovals.length > 0 ? "approval" : "composer",
+    overlay: null,
+    commands: params.hostState.commands,
+    plugins: params.hostState.plugins,
+    mcpAuthPrompt: null,
+    mcpAlertCount: 0,
+    browserAuthUrl: null,
+    herdrBlockedCount: 0,
+    schedulerBrokenCount: 0,
+    scrollPinnedBottom: true,
+    hasUnreadBelow: false,
+    exitArmedUntilMs: null,
+    pendingLinkConfirm: null,
+    transientFooterNote: null,
+    transientFooterUntilMs: null,
+    splashDismissed: false,
+    splashDismissedAtMs: null,
+  };
+}
+
+export function hydrateHistoryIntoState(
+  state: TuiState,
+  events: readonly SessionEvent[],
+): TuiState {
+  const messages: TuiMessageItem[] = [];
+
+  for (const event of events) {
+    if (event.type === "usage_recorded") {
+      continue;
+    }
+    if (event.type === "user_message") {
+      if (event.origin === "system_trigger") {
+        const count = event.attachedTriggers?.length ?? 1;
+        messages.push({
+          id: `hist-${event.id}`,
+          kind: "trigger",
+          summary: count > 1 ? `定时唤醒 · ${count} 条信号` : "定时唤醒",
+          detail: sanitizeSingleLine(event.content, 200),
+          expanded: false,
+        });
+        continue;
+      }
+      const labels: string[] = [];
+      if (event.attachedPaths) {
+        for (const p of event.attachedPaths) {
+          const base = p.split(/[/\\]/).pop() ?? p;
+          labels.push(base);
+        }
+      }
+      if (event.images && event.images.length > 0) {
+        for (let i = 0; i < event.images.length; i++) {
+          labels.push(`截图 ${i + 1}`);
+        }
+      }
+      messages.push({
+        id: `hist-${event.id}`,
+        kind: "human",
+        text: sanitizeUntrustedText(event.content),
+        attachmentLabels: labels,
+      });
+      continue;
+    }
+    if (event.type === "assistant_message") {
+      const clean = sanitizeUntrustedText(event.content);
+      if (clean.trim().length > 0) {
+        messages.push({
+          id: `hist-${event.id}`,
+          kind: "assistant",
+          content: clean,
+          streaming: false,
+        });
+      }
+      continue;
+    }
+    if (event.type === "tool_result") {
+      messages.push({
+        id: `hist-${event.id}`,
+        kind: "tool",
+        callId: event.callId,
+        name: sanitizeSingleLine(event.toolName, 48),
+        status: event.isError ? "error" : "success",
+        ...(event.isError ? { errorLine: sanitizeSingleLine(event.content, 110) } : {}),
+      });
+      continue;
+    }
+    if (event.type === "hook_blocked") {
+      messages.push({
+        id: `hist-${event.id}`,
+        kind: "tool",
+        callId: `blocked-${event.id}`,
+        name: sanitizeSingleLine(event.toolName, 48),
+        status: "error",
+        errorLine: sanitizeSingleLine(event.reason, 110),
+      });
+    }
+  }
+
+  return {
+    ...state,
+    messages,
+    splashDismissed: messages.length > 0,
+  };
+}
+
+export function shouldAutoAllowApproval(
+  state: TuiState,
+  request: ApprovalRequestView,
+): boolean {
+  if (request.forced || !request.sessionMemoryAllowed) return false;
+  const key = buildApprovalMemoryKey(
+    request.toolName,
+    request.targetToolName,
+    request.targetDigest,
+  );
+  if (state.sessionAllowKeys.has(key)) return true;
+  const dir = extractApprovalMemoryDirectory(request.args);
+  if (dir && state.sessionAllowDirs.has(`${request.toolName}:${dir}`)) return true;
+  return false;
+}
+
+function finalizeStreamingMessages(
+  messages: readonly TuiMessageItem[],
+): readonly TuiMessageItem[] {
+  let changed = false;
+  const next = messages.map((item) => {
+    if (item.kind === "assistant" && item.streaming) {
+      changed = true;
+      return { ...item, streaming: false };
+    }
+    return item;
+  });
+  return changed ? next : messages;
+}
+
+function markUnreadIfScrolled(state: TuiState): boolean {
+  return state.scrollPinnedBottom ? state.hasUnreadBelow : true;
+}
+
+export function reduceHostEvent(
+  state: TuiState,
+  event: HostEvent,
+  nowMs: number,
+  options?: { readonly latestHostState?: HostState; readonly composerEmpty?: boolean },
+): TuiState {
+  const latest = options?.latestHostState;
+  const base: TuiState = latest
+    ? {
+        ...state,
+        modelId: latest.modelId,
+        hostStatus: latest.status,
+        hostQueuedTurns: latest.queuedTurns,
+        permissionMode: latest.permissionMode,
+        pendingApprovals: latest.pendingApprovals,
+        commands: latest.commands,
+        plugins: latest.plugins,
+      }
+    : state;
+
+  switch (event.type) {
+    case "state_changed":
+      return {
+        ...base,
+        hostStatus: event.next,
+        ...(event.next === "ready"
+          ? {
+              thinkingLine: null,
+              isStreamingText: false,
+              messages: finalizeStreamingMessages(base.messages),
+            }
+          : {}),
+      };
+
+    case "turn_started": {
+      const isTrigger = event.origin === "system_trigger";
+      const nextMessages: readonly TuiMessageItem[] = isTrigger
+        ? [
+            ...base.messages,
+            {
+              id: makeId("trigger"),
+              kind: "trigger",
+              summary:
+                event.deliveryIds && event.deliveryIds.length > 1
+                  ? `定时唤醒 · ${event.deliveryIds.length} 条信号`
+                  : "定时唤醒",
+              expanded: false,
+            },
+          ]
+        : base.messages;
+      return {
+        ...base,
+        activeTurnId: event.turnId,
+        thinkingLine: "思考中…",
+        isStreamingText: false,
+        messages: nextMessages,
+        hasUnreadBelow: isTrigger ? markUnreadIfScrolled(base) : base.hasUnreadBelow,
+        splashDismissed: true,
+        splashDismissedAtMs: base.splashDismissedAtMs ?? nowMs,
+      };
+    }
+
+    case "turn_finished": {
+      let nextMessages = finalizeStreamingMessages(base.messages);
+      if (event.outcome === "failed" && event.error) {
+        nextMessages = [
+          ...nextMessages,
+          {
+            id: makeId("err"),
+            kind: "error",
+            summary: sanitizeSingleLine(event.error, 120),
+            detail: sanitizeUntrustedText(event.error),
+            expanded: false,
+          },
+        ];
+      }
+      return {
+        ...base,
+        activeTurnId: base.activeTurnId === event.turnId ? null : base.activeTurnId,
+        thinkingLine: null,
+        isStreamingText: false,
+        messages: nextMessages,
+        hasUnreadBelow:
+          nextMessages.length !== base.messages.length
+            ? markUnreadIfScrolled(base)
+            : base.hasUnreadBelow,
+      };
+    }
+
+    case "loop_event": {
+      const ev = event.event;
+      switch (ev.type) {
+        case "turn_start":
+          return {
+            ...base,
+            thinkingLine: "思考中…",
+            isStreamingText: false,
+          };
+
+        case "reasoning_delta": {
+          const clean = sanitizeSingleLine(ev.text, 64);
+          return {
+            ...base,
+            thinkingLine: clean.length > 0 ? `思考中 · ${clean}` : (base.thinkingLine ?? "思考中…"),
+          };
+        }
+
+        case "text_delta": {
+          const cleanChunk = sanitizeUntrustedText(ev.text);
+          if (cleanChunk.length === 0) return base;
+          const last = base.messages[base.messages.length - 1];
+          const nextMessages: readonly TuiMessageItem[] =
+            last && last.kind === "assistant" && last.streaming
+              ? [
+                  ...base.messages.slice(0, -1),
+                  { ...last, content: last.content + cleanChunk },
+                ]
+              : [
+                  ...base.messages,
+                  {
+                    id: makeId("asst"),
+                    kind: "assistant",
+                    turnId: event.turnId,
+                    content: cleanChunk,
+                    streaming: true,
+                  },
+                ];
+          return {
+            ...base,
+            isStreamingText: true,
+            thinkingLine: null,
+            messages: nextMessages,
+            hasUnreadBelow: markUnreadIfScrolled(base),
+            splashDismissed: true,
+            splashDismissedAtMs: base.splashDismissedAtMs ?? nowMs,
+          };
+        }
+
+        case "tool_exec_start": {
+          const finalized = finalizeStreamingMessages(base.messages);
+          const item: TuiMessageItem = {
+            id: makeId("tool"),
+            kind: "tool",
+            callId: ev.call.id,
+            name: sanitizeSingleLine(ev.call.name, 48),
+            status: "running",
+          };
+          return {
+            ...base,
+            thinkingLine: null,
+            isStreamingText: false,
+            messages: [...finalized, item],
+            hasUnreadBelow: markUnreadIfScrolled(base),
+          };
+        }
+
+        case "tool_exec_end": {
+          let found = false;
+          const nextMessages = base.messages.map((item) => {
+            if (item.kind === "tool" && item.callId === ev.callId) {
+              found = true;
+              return {
+                ...item,
+                status: ev.isError ? ("error" as const) : ("success" as const),
+                ...(ev.isError ? { errorLine: sanitizeSingleLine(ev.output, 110) } : {}),
+              };
+            }
+            return item;
+          });
+          if (!found) {
+            nextMessages.push({
+              id: makeId("tool"),
+              kind: "tool",
+              callId: ev.callId,
+              name: sanitizeSingleLine(ev.name, 48),
+              status: ev.isError ? "error" : "success",
+              ...(ev.isError ? { errorLine: sanitizeSingleLine(ev.output, 110) } : {}),
+            });
+          }
+          return {
+            ...base,
+            messages: nextMessages,
+            hasUnreadBelow: markUnreadIfScrolled(base),
+          };
+        }
+
+        case "usage":
+          return base;
+
+        case "loop_aborted":
+        case "turn_end":
+          return {
+            ...base,
+            thinkingLine: null,
+            isStreamingText: false,
+            messages: finalizeStreamingMessages(base.messages),
+          };
+      }
+    }
+
+    case "approval_requested": {
+      const exists = base.pendingApprovals.some((a) => a.approvalId === event.approvalId);
+      const pendingApprovals = exists
+        ? base.pendingApprovals
+        : [
+            ...base.pendingApprovals,
+            {
+              approvalId: event.approvalId,
+              turnId: event.turnId,
+              channel: event.channel,
+              request: event.request,
+              createdAt: new Date(nowMs).toISOString(),
+            },
+          ];
+      const shouldFocusApproval =
+        base.overlay === null &&
+        base.focusLayer === "composer" &&
+        options?.composerEmpty === true;
+      return {
+        ...base,
+        pendingApprovals,
+        focusLayer: shouldFocusApproval ? "approval" : base.focusLayer,
+        hasUnreadBelow: markUnreadIfScrolled(base),
+      };
+    }
+
+    case "approval_resolved": {
+      const remaining = base.pendingApprovals.filter((a) => a.approvalId !== event.approvalId);
+      const nextFocus =
+        remaining.length === 0 &&
+        (base.focusLayer === "approval" || base.focusLayer === "approval_reason")
+          ? "composer"
+          : base.focusLayer;
+      return {
+        ...base,
+        pendingApprovals: remaining,
+        approvalExpanded: remaining.length === 0 ? false : base.approvalExpanded,
+        approvalReasonDraft: remaining.length === 0 ? "" : base.approvalReasonDraft,
+        focusLayer: nextFocus,
+      };
+    }
+
+    case "context_relieved": {
+      const summary =
+        event.result.action === "tool_cleared"
+          ? `已清理过期工具输出，约节省 ${Math.max(0, event.result.savedTokens)} tokens`
+          : `已压缩历史上下文（摘要约 ${Math.max(0, event.result.summaryTokens)} tokens）`;
+      const nextMessages: readonly TuiMessageItem[] = [
+        ...base.messages,
+        {
+          id: makeId("compact"),
+          kind: "compaction",
+          summary,
+        },
+      ];
+      return {
+        ...base,
+        messages: nextMessages,
+        hasUnreadBelow: markUnreadIfScrolled(base),
+      };
+    }
+
+    case "command_result": {
+      const cleanFull = sanitizeUntrustedText(event.result.output).trim();
+      const boundedBody =
+        cleanFull.length > 4_000 ? `${cleanFull.slice(0, 3_999)}…` : cleanFull;
+      const cleanSummary = sanitizeSingleLine(event.result.output, 220);
+      const item: TuiMessageItem = event.result.ok
+        ? {
+            id: makeId("cmd"),
+            kind: "notice",
+            source: event.command,
+            level: "info",
+            title: `/${event.command}`,
+            body: boundedBody,
+            expanded: true,
+          }
+        : {
+            id: makeId("cmd-err"),
+            kind: "error",
+            summary: cleanSummary,
+            detail: cleanFull,
+            expanded: false,
+          };
+      return {
+        ...base,
+        messages: [...base.messages, item],
+        hasUnreadBelow: markUnreadIfScrolled(base),
+        splashDismissed: true,
+        splashDismissedAtMs: base.splashDismissedAtMs ?? nowMs,
+      };
+    }
+
+    case "notification": {
+      const note = event.notification;
+      const url =
+        note.metadata && typeof note.metadata["url"] === "string"
+          ? note.metadata["url"]
+          : undefined;
+      const item: TuiMessageItem = {
+        id: makeId("notice"),
+        kind: "notice",
+        source: sanitizeSingleLine(note.source, 32),
+        level: note.level,
+        title: sanitizeSingleLine(note.title, 96),
+        body: sanitizeSingleLine(note.body, 220),
+        ...(url ? { url } : {}),
+        expanded: note.level === "action_required",
+      };
+      return {
+        ...base,
+        messages: [...base.messages, item],
+        browserAuthUrl:
+          note.source === "browser" && note.level === "action_required"
+            ? (url ?? base.browserAuthUrl ?? "active")
+            : base.browserAuthUrl,
+        hasUnreadBelow: markUnreadIfScrolled(base),
+        splashDismissed: true,
+        splashDismissedAtMs: base.splashDismissedAtMs ?? nowMs,
+      };
+    }
+
+    case "error": {
+      const item: TuiMessageItem = {
+        id: makeId("err"),
+        kind: "error",
+        summary: sanitizeSingleLine(event.message, 120),
+        detail: sanitizeUntrustedText(event.message),
+        expanded: false,
+      };
+      return {
+        ...base,
+        messages: [...base.messages, item],
+        hasUnreadBelow: markUnreadIfScrolled(base),
+        splashDismissed: true,
+        splashDismissedAtMs: base.splashDismissedAtMs ?? nowMs,
+      };
+    }
+
+    case "plugin_changed":
+    case "plugin_event":
+    case "prefix_refreshed":
+      return base;
+  }
+}
+
+export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiState {
+  switch (action.type) {
+    case "set_theme":
+      return { ...state, themeId: action.themeId };
+
+    case "set_focus":
+      return { ...state, focusLayer: action.layer };
+
+    case "add_attachment":
+      return { ...state, attachments: [...state.attachments, action.item] };
+
+    case "remove_last_attachment":
+      return state.attachments.length === 0
+        ? state
+        : { ...state, attachments: state.attachments.slice(0, -1) };
+
+    case "remove_attachment":
+      return {
+        ...state,
+        attachments: state.attachments.filter((item) => item.id !== action.id),
+      };
+
+    case "clear_attachments":
+      return state.attachments.length === 0 ? state : { ...state, attachments: [] };
+
+    case "add_folded_paste":
+      return { ...state, foldedPastes: [...state.foldedPastes, action.paste] };
+
+    case "remove_folded_paste":
+      return {
+        ...state,
+        foldedPastes: state.foldedPastes.filter((p) => p.id !== action.id),
+      };
+
+    case "clear_folded_pastes":
+      return state.foldedPastes.length === 0 ? state : { ...state, foldedPastes: [] };
+
+    case "push_history": {
+      const trimmed = action.text.trim();
+      if (trimmed.length === 0) return state;
+      const prevLast = state.inputHistory[state.inputHistory.length - 1];
+      if (prevLast === trimmed) {
+        return { ...state, inputHistoryCursor: -1, inputHistoryStash: "" };
+      }
+      const next = [...state.inputHistory, trimmed].slice(-TUI_LAYOUT.maxInputHistory);
+      return {
+        ...state,
+        inputHistory: next,
+        inputHistoryCursor: -1,
+        inputHistoryStash: "",
+      };
+    }
+
+    case "set_history":
+      return {
+        ...state,
+        inputHistory: action.entries.slice(-TUI_LAYOUT.maxInputHistory),
+        inputHistoryCursor: -1,
+        inputHistoryStash: "",
+      };
+
+    case "set_history_cursor":
+      return {
+        ...state,
+        inputHistoryCursor: action.cursor,
+        ...(action.stash !== undefined ? { inputHistoryStash: action.stash } : {}),
+      };
+
+    case "enqueue_local":
+      return { ...state, localQueue: [...state.localQueue, action.message] };
+
+    case "pop_last_queued":
+      return state.localQueue.length === 0
+        ? state
+        : { ...state, localQueue: state.localQueue.slice(0, -1) };
+
+    case "shift_first_queued":
+      return state.localQueue.length === 0
+        ? state
+        : { ...state, localQueue: state.localQueue.slice(1) };
+
+    case "clear_local_queue":
+      return state.localQueue.length === 0 ? state : { ...state, localQueue: [] };
+
+    case "append_human_message":
+      return {
+        ...state,
+        messages: [
+          ...state.messages,
+          {
+            id: makeId("human"),
+            kind: "human",
+            text: sanitizeUntrustedText(action.text),
+            attachmentLabels: action.attachmentLabels,
+          },
+        ],
+        splashDismissed: true,
+        splashDismissedAtMs: state.splashDismissedAtMs ?? action.nowMs,
+        hasUnreadBelow: markUnreadIfScrolled(state),
+      };
+
+    case "append_note": {
+      const cleanBody = sanitizeUntrustedText(action.body).trim();
+      const boundedBody =
+        cleanBody.length > 4_000 ? `${cleanBody.slice(0, 3_999)}…` : cleanBody;
+      return {
+        ...state,
+        messages: [
+          ...state.messages,
+          {
+            id: makeId("note"),
+            kind: "notice",
+            source: sanitizeSingleLine(action.source, 32),
+            level: action.level,
+            title: sanitizeSingleLine(action.title, 96),
+            body: boundedBody,
+            ...(action.url ? { url: action.url } : {}),
+            expanded: true,
+          },
+        ],
+        splashDismissed: true,
+        splashDismissedAtMs: state.splashDismissedAtMs ?? action.nowMs,
+        hasUnreadBelow: markUnreadIfScrolled(state),
+      };
+    }
+
+    case "append_error":
+      return {
+        ...state,
+        messages: [
+          ...state.messages,
+          {
+            id: makeId("err"),
+            kind: "error",
+            summary: sanitizeSingleLine(action.summary, 120),
+            ...(action.detail ? { detail: sanitizeUntrustedText(action.detail) } : {}),
+            expanded: false,
+          },
+        ],
+        splashDismissed: true,
+        splashDismissedAtMs: state.splashDismissedAtMs ?? action.nowMs,
+        hasUnreadBelow: markUnreadIfScrolled(state),
+      };
+
+    case "toggle_approval_expand":
+      return { ...state, approvalExpanded: !state.approvalExpanded };
+
+    case "set_approval_reason":
+      return { ...state, approvalReasonDraft: action.text };
+
+    case "remember_approval": {
+      const nextKeys = new Set(state.sessionAllowKeys);
+      const nextDirs = new Set(state.sessionAllowDirs);
+      if (action.key) nextKeys.add(action.key);
+      if (action.dir) nextDirs.add(action.dir);
+      return {
+        ...state,
+        sessionAllowKeys: nextKeys,
+        sessionAllowDirs: nextDirs,
+      };
+    }
+
+    case "open_suggest":
+      return {
+        ...state,
+        suggestMode: action.mode,
+        suggestQuery: action.query,
+        suggestItems: action.items,
+        suggestSelectedIndex: 0,
+        focusLayer: action.items.length > 0 ? "suggest" : "composer",
+      };
+
+    case "update_suggest": {
+      const maxIndex = Math.max(0, action.items.length - 1);
+      return {
+        ...state,
+        suggestQuery: action.query,
+        suggestItems: action.items,
+        suggestSelectedIndex: Math.min(state.suggestSelectedIndex, maxIndex),
+        focusLayer: action.items.length > 0 && state.suggestMode ? "suggest" : "composer",
+      };
+    }
+
+    case "move_suggest": {
+      if (state.suggestItems.length === 0) return state;
+      const len = state.suggestItems.length;
+      const next = (state.suggestSelectedIndex + action.delta + len) % len;
+      return { ...state, suggestSelectedIndex: next };
+    }
+
+    case "close_suggest":
+      return {
+        ...state,
+        suggestMode: null,
+        suggestQuery: "",
+        suggestItems: [],
+        suggestSelectedIndex: 0,
+        focusLayer: state.focusLayer === "suggest" ? "composer" : state.focusLayer,
+      };
+
+    case "open_overlay":
+      return {
+        ...state,
+        overlay: createOverlayState(action.kind, state),
+        suggestMode: null,
+        suggestItems: [],
+        focusLayer: "overlay",
+      };
+
+    case "patch_overlay": {
+      if (!state.overlay) return state;
+      const nextOverlay: TuiOverlayState = { ...state.overlay, ...action.patch };
+      const nextFocus =
+        nextOverlay.inputMode !== null
+          ? "overlay_input"
+          : state.focusLayer === "overlay_input"
+            ? "overlay"
+            : state.focusLayer;
+      return {
+        ...state,
+        overlay: nextOverlay,
+        focusLayer: nextFocus,
+      };
+    }
+
+    case "close_overlay":
+      return {
+        ...state,
+        overlay: null,
+        focusLayer: state.pendingApprovals.length > 0 ? "approval" : "composer",
+      };
+
+    case "set_mcp_auth_prompt":
+      return {
+        ...state,
+        mcpAuthPrompt: action.prompt,
+        overlay:
+          state.overlay && state.overlay.kind === "mcp"
+            ? { ...state.overlay, mcpAuthPrompt: action.prompt }
+            : state.overlay,
+      };
+
+    case "set_alerts":
+      return {
+        ...state,
+        ...(action.mcpAlertCount !== undefined ? { mcpAlertCount: action.mcpAlertCount } : {}),
+        ...(action.browserAuthUrl !== undefined ? { browserAuthUrl: action.browserAuthUrl } : {}),
+        ...(action.herdrBlockedCount !== undefined
+          ? { herdrBlockedCount: action.herdrBlockedCount }
+          : {}),
+        ...(action.schedulerBrokenCount !== undefined
+          ? { schedulerBrokenCount: action.schedulerBrokenCount }
+          : {}),
+      };
+
+    case "set_scroll_pinned":
+      return {
+        ...state,
+        scrollPinnedBottom: action.pinned,
+        hasUnreadBelow: action.pinned ? false : state.hasUnreadBelow,
+      };
+
+    case "arm_exit":
+      return { ...state, exitArmedUntilMs: action.untilMs };
+
+    case "set_link_confirm":
+      return { ...state, pendingLinkConfirm: action.confirm };
+
+    case "set_transient_note":
+      return {
+        ...state,
+        transientFooterNote: action.text,
+        transientFooterUntilMs: action.untilMs,
+      };
+
+    case "set_native_web_search":
+      return state.nativeWebSearch === action.enabled
+        ? state
+        : { ...state, nativeWebSearch: action.enabled };
+  }
+}
+
+export function selectBrandRunTone(state: TuiState): BrandRunTone {
+  if (state.hostStatus === "recovery_required") return "error";
+  if (state.pendingApprovals.length > 0 || state.hostStatus === "awaiting_approval") {
+    return "approval";
+  }
+  if (state.hostStatus === "running" || state.hostStatus === "compacting") {
+    return "running";
+  }
+  return "idle";
+}
+
+export function selectFooterViewModel(state: TuiState, nowMs: number): TuiFooterViewModel {
+  const statusSuffix =
+    state.hostStatus === "compacting"
+      ? "压缩中"
+      : state.hostStatus === "recovery_required"
+        ? "待恢复，请重启"
+        : null;
+
+  const alertItems: Array<{ readonly text: string; readonly tone: "warning" | "danger" }> = [];
+  if (state.pendingApprovals.length > 0) {
+    alertItems.push({ text: `${state.pendingApprovals.length} 待确认`, tone: "warning" });
+  }
+  if (state.mcpAlertCount > 0 || state.mcpAuthPrompt !== null) {
+    alertItems.push({ text: "MCP 待授权", tone: "warning" });
+  }
+  if (state.browserAuthUrl !== null) {
+    alertItems.push({ text: "浏览器待接管", tone: "warning" });
+  }
+  if (state.herdrBlockedCount > 0) {
+    alertItems.push({ text: `Herdr ${state.herdrBlockedCount} 卡住`, tone: "warning" });
+  }
+  if (state.schedulerBrokenCount > 0) {
+    alertItems.push({ text: `定时 ${state.schedulerBrokenCount} 熔断`, tone: "danger" });
+  }
+  if (state.hostStatus === "recovery_required") {
+    alertItems.push({ text: "宿主待恢复", tone: "danger" });
+  }
+
+  let transientText: string | null = null;
+  if (state.exitArmedUntilMs !== null && nowMs < state.exitArmedUntilMs) {
+    transientText = "再按一次退出";
+  } else if (state.pendingLinkConfirm !== null && nowMs < state.pendingLinkConfirm.expiresAtMs) {
+    transientText = `真实目标 ${state.pendingLinkConfirm.targetUrl}（3 秒内再次 Ctrl+点击打开）`;
+  } else if (
+    state.transientFooterNote !== null &&
+    (state.transientFooterUntilMs === null || nowMs < state.transientFooterUntilMs)
+  ) {
+    transientText = state.transientFooterNote;
+  }
+
+  return {
+    brandTone: selectBrandRunTone(state),
+    modelLabel: state.modelId,
+    showWebSearch: state.nativeWebSearch,
+    statusSuffix,
+    alertItems,
+    permissionLabel: state.permissionMode === "full_access" ? "全自动" : "确认模式",
+    permissionTone: state.permissionMode === "full_access" ? "warning" : "muted",
+    transientText,
+  };
+}
+
+export function isHostBusy(state: TuiState): boolean {
+  return (
+    state.hostStatus === "running" ||
+    state.hostStatus === "awaiting_approval" ||
+    state.hostStatus === "compacting"
+  );
+}

@@ -1,5 +1,5 @@
 ---
-date: 2026-11-26
+date: 2026-11-27
 code:
   - src/core/types.ts
   - src/core/stream-accumulator.ts
@@ -24,7 +24,7 @@ Amadeus 的核心推理执行引擎：一个依赖反转、零编排框架依赖
 
 1. **运行态单模型优先，接入层多协议可切换**
    - 单次会话与主循环固定绑定一个主力模型实例（通过 `ModelProvider` 抽象隔离），保住 KV-Cache 前缀命中率与指令遵循一致性。
-   - `ModelProvider` 接口接收结构化 `system: readonly SystemBlock[]`（含可选 `cacheControl` 断点）、`tools`、`messages` 与 `AbortSignal`，输出归一化流式事件（`text_delta`、`reasoning_delta`、`tool_call_delta`、`usage`、`finish`）。具体协议适配器见 [Model Provider](./model-provider.md)。
+   - `ModelProvider` 接口接收结构化 `system: readonly SystemBlock[]`（含可选 `cacheControl` 断点）、`tools`、`messages` 与 `AbortSignal`，输出归一化流式事件（`text_delta`、`reasoning_delta`、`tool_call_delta`、`usage`、`finish`，以及规划新增的只读观测事件 `server_tool_activity`）。具体协议适配器见 [Model Provider](./model-provider.md)。
    - `LlmUsage` 约定为互不重叠的四项统计（`uncachedInputTokens`、`cacheReadTokens`、`cacheWriteTokens`、`outputTokens`），由协议适配器消除 Anthropic 非重叠口径与 OpenAI/DeepSeek 包含口径的差异。
 
 2. **流式分片归并（`StreamAccumulator`）与终止信号判定**
@@ -48,7 +48,8 @@ Amadeus 的核心推理执行引擎：一个依赖反转、零编排框架依赖
      - **工具执行层**：循环层绝不对工具超时执行自动重试，超时统一封装为 `isError: true` 的 `tool_result` 交由模型决策（幂等只读工具可按需在自身内部处理短重试）。
 
 5. **纯事件发射与双模式复用**
-   - 循环通过 `onEvent` 回调向外发射细粒度生命周期事件（`turn_start`、`text_delta`、`reasoning_delta`、`usage`、`tool_exec_start`、`tool_exec_end`、`loop_aborted`、`turn_end`），不直接依赖终端、文件系统或特定 UI。
+   - 循环通过 `onEvent` 回调向外发射细粒度生命周期事件（`turn_start`、`text_delta`、`reasoning_delta`、`usage`、`tool_exec_start`、`tool_exec_end`、`loop_aborted`、`turn_end`，以及规划透传的只读 `server_tool_activity`），不直接依赖终端、文件系统或特定 UI。
+   - **云端服务端工具活动只读透传（TODO）**：当协议适配器发射 `server_tool_activity`（如模型在云端触发的联网搜索与网页读取）时，`StreamAccumulator` 按 `id` 归并最新阶段、查询词/链接、结果数与来源列表，微内核原样透传给 `onEvent` 并在本轮结束时附于 `TurnRecord.serverActivities` 供历史回放；该类活动绝不进入 `ToolCallIntent`，也不触发本地工具调度或改变 `stopReason`。
    - 同一循环引擎可复用为多种运行模式：
      - **主对话流（Persistent Mode）**：绑定持久化事件流与完整主脑工具集；
      - **一次性隔离运行（Ephemeral Loop，TODO）**：绑定纯内存临时上下文与受限工具子集执行高噪音任务，具体边界与实现待独立设计。

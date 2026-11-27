@@ -124,6 +124,13 @@ function parseStatusMessage(raw: unknown): string | undefined {
   return undefined;
 }
 
+function parseStatusApp(raw: unknown): string | undefined {
+  if (isPlainRecord(raw) && typeof raw["app"] === "string" && raw["app"].trim().length > 0) {
+    return raw["app"].trim();
+  }
+  return undefined;
+}
+
 function parseMachineFromAddress(address: string): string {
   const slashIdx = address.indexOf("/");
   if (slashIdx > 0) {
@@ -132,7 +139,7 @@ function parseMachineFromAddress(address: string): string {
   return "local";
 }
 
-function parseTerminalInfo(raw: unknown): HerdrTerminalInfo | null {
+export function parseHerdrTerminalInfo(raw: unknown): HerdrTerminalInfo | null {
   if (!isPlainRecord(raw)) return null;
   const address = typeof raw["address"] === "string" ? raw["address"].trim() : "";
   if (address.length === 0) return null;
@@ -150,12 +157,29 @@ function parseTerminalInfo(raw: unknown): HerdrTerminalInfo | null {
   }
   const status = parseAgentStatus(raw["status"]);
   const statusMessage = parseStatusMessage(raw["status"]);
+  const statusApp = parseStatusApp(raw["status"]);
+  const agent =
+    typeof raw["agent"] === "string" && raw["agent"].trim().length > 0
+      ? raw["agent"].trim()
+      : statusApp;
   const fgRaw = isPlainRecord(raw["foreground"]) ? raw["foreground"] : undefined;
+  const fgProgram = fgRaw
+    ? typeof fgRaw["program"] === "string" && fgRaw["program"].trim().length > 0
+      ? fgRaw["program"].trim()
+      : typeof fgRaw["name"] === "string" && fgRaw["name"].trim().length > 0
+        ? fgRaw["name"].trim()
+        : undefined
+    : undefined;
+  const fgArgv =
+    fgRaw && Array.isArray(fgRaw["argv"])
+      ? fgRaw["argv"].filter((x): x is string => typeof x === "string")
+      : undefined;
   const foreground = fgRaw
     ? {
-        ...(typeof fgRaw["program"] === "string" ? { program: fgRaw["program"] } : {}),
+        ...(fgProgram !== undefined ? { program: fgProgram } : {}),
         ...(typeof fgRaw["pid"] === "number" ? { pid: fgRaw["pid"] } : {}),
         ...(typeof fgRaw["cwd"] === "string" ? { cwd: fgRaw["cwd"] } : {}),
+        ...(fgArgv && fgArgv.length > 0 ? { argv: fgArgv } : {}),
       }
     : undefined;
   const fmRaw = isPlainRecord(raw["first_message"]) ? raw["first_message"] : undefined;
@@ -170,12 +194,15 @@ function parseTerminalInfo(raw: unknown): HerdrTerminalInfo | null {
     address,
     machine,
     ...(typeof raw["name"] === "string" && raw["name"].length > 0 ? { name: raw["name"] } : {}),
-    ...(typeof raw["agent"] === "string" && raw["agent"].length > 0 ? { agent: raw["agent"] } : {}),
+    ...(agent !== undefined ? { agent } : {}),
     cwd: typeof raw["cwd"] === "string" ? raw["cwd"] : "",
     argv: rawArgv,
     state: raw["state"] === "finished" ? "finished" : "live",
     ...(status !== undefined ? { status } : {}),
     ...(statusMessage !== undefined ? { statusMessage } : {}),
+    ...(typeof raw["status_ms"] === "number" && Number.isFinite(raw["status_ms"])
+      ? { statusMs: raw["status_ms"] }
+      : {}),
     turn: typeof raw["turn"] === "number" && Number.isFinite(raw["turn"]) ? raw["turn"] : 0,
     ...(typeof raw["title"] === "string" && raw["title"].length > 0 ? { title: raw["title"] } : {}),
     createdMs:
@@ -194,6 +221,8 @@ function parseTerminalInfo(raw: unknown): HerdrTerminalInfo | null {
     ...(firstMessage !== undefined ? { firstMessage } : {}),
   };
 }
+
+const parseTerminalInfo = parseHerdrTerminalInfo;
 
 function parseMachines(raw: unknown): HerdrMachineInfo[] {
   if (!Array.isArray(raw)) return [];
@@ -780,11 +809,13 @@ export class HcConnectBackend implements HerdrCoreBackend {
       const status = parseAgentStatus(params["status"]);
       if (address && status) {
         const message = parseStatusMessage(params["status"]);
+        const app = parseStatusApp(params["status"]);
         this.emitCoreEvent({
           type: "terminal_status",
           address,
           status,
           ...(message !== undefined ? { message } : {}),
+          ...(app !== undefined ? { app } : {}),
         });
       }
       return;
@@ -866,12 +897,27 @@ export class HcConnectBackend implements HerdrCoreBackend {
 
   async getTerminal(terminal: string, signal?: AbortSignal): Promise<HerdrTerminalInfo | null> {
     const ch = this.requireChannel("fast");
+    let res: unknown;
     try {
-      const res = await ch.request("terminal.get", { terminal }, this.fastTimeoutMs, signal);
-      return parseTerminalInfo(res);
-    } catch {
+      res = await ch.request("terminal.get", { terminal }, this.fastTimeoutMs, signal);
+    } catch (error) {
+      if (signal?.aborted) {
+        throw error;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      if (/\bterminal\b[^\n]*\bnot found\b|no such terminal|unknown terminal/i.test(message)) {
+        return null;
+      }
+      throw error;
+    }
+    if (res === null || res === undefined) {
       return null;
     }
+    const parsed = parseTerminalInfo(res);
+    if (!parsed) {
+      throw new Error(`Invalid terminal.get response for "${terminal}".`);
+    }
+    return parsed;
   }
 
   async listTemplates(signal?: AbortSignal): Promise<readonly HerdrTemplateInfo[]> {
@@ -928,11 +974,10 @@ export class HcConnectBackend implements HerdrCoreBackend {
       this.fastTimeoutMs,
       signal,
     );
-    if (!isPlainRecord(res)) {
-      throw new Error("Invalid terminal.read response.");
+    if (!isPlainRecord(res) || typeof res["text"] !== "string") {
+      throw new Error("Invalid terminal.read response: missing text field.");
     }
-    const rawText = typeof res["text"] === "string" ? res["text"] : "";
-    const cleaned = stripAnsiAndControlChars(rawText);
+    const cleaned = stripAnsiAndControlChars(res["text"]);
     return {
       address: typeof res["address"] === "string" ? res["address"] : terminal,
       text: cleaned,

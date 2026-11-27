@@ -1,0 +1,218 @@
+import type { ImageInput } from "../../core/types.ts";
+import type { TuiThemeId } from "../design/tokens.ts";
+
+export interface MindOverviewSnapshot {
+  readonly injectSoul: boolean;
+  readonly injectMemory: boolean;
+  readonly autoDaydream: boolean;
+  readonly indexExternalSessions: boolean;
+  readonly topicCount: number;
+  readonly maxTopics: number;
+  readonly totalDocuments: number;
+  readonly sessionDocuments: number;
+  readonly externalDocuments: number;
+  readonly externalByAgent: Readonly<Record<string, number>>;
+}
+
+export interface MindSyncSummary {
+  readonly processedBatches: number;
+  readonly appliedOps: number;
+  readonly skippedDuplicates: number;
+  readonly externalIndexed?: number;
+}
+
+export interface MindPort {
+  getOverview(): Promise<MindOverviewSnapshot>;
+  setToggle(
+    key: "injectSoul" | "injectMemory" | "autoDaydream" | "indexExternalSessions",
+    value: boolean,
+  ): Promise<MindOverviewSnapshot>;
+  syncNow(signal?: AbortSignal): Promise<MindSyncSummary>;
+}
+
+export interface McpServerSummary {
+  readonly id: string;
+  readonly transport: string;
+  readonly enabled: boolean;
+  readonly status: "disabled" | "disconnected" | "connecting" | "auth_required" | "connected" | "error";
+  readonly toolCount: number;
+  readonly lastError?: string;
+}
+
+export interface McpAuthPromptView {
+  readonly serverId: string;
+  readonly verificationUrl: string;
+  readonly userCode?: string;
+  readonly expiresAtMs?: number;
+}
+
+export interface McpPort {
+  listServers(): readonly McpServerSummary[];
+  login(serverId: string, signal?: AbortSignal): Promise<McpServerSummary>;
+  logout(serverId: string): Promise<McpServerSummary>;
+  reconnect(serverId: string, signal?: AbortSignal): Promise<McpServerSummary>;
+  setConnected(serverId: string, enabled: boolean, signal?: AbortSignal): Promise<McpServerSummary>;
+}
+
+export interface HerdrTerminalItem {
+  readonly address: string;
+  readonly machine: string;
+  readonly spaceId?: string;
+  readonly name: string;
+  readonly agent?: string;
+  readonly status: string;
+  readonly state: string;
+  readonly turn: number;
+  readonly managedByCurrentSession: boolean;
+  readonly chatTranscriptSupported: boolean;
+}
+
+export interface HerdrOverviewSnapshot {
+  readonly connected: boolean;
+  readonly machines: readonly { readonly name: string; readonly connected: boolean }[];
+  readonly terminals: readonly HerdrTerminalItem[];
+}
+
+export interface HerdrChatEntry {
+  readonly id: string;
+  readonly role: "user" | "assistant" | "system";
+  readonly text: string;
+  readonly thinking?: string;
+  readonly toolCalls: readonly {
+    readonly name: string;
+    readonly summary?: string;
+    readonly resultSummary?: string;
+    readonly isError?: boolean;
+  }[];
+}
+
+export interface HerdrChatPage {
+  readonly address: string;
+  readonly available: boolean;
+  readonly reason?: string;
+  readonly messages: readonly HerdrChatEntry[];
+  readonly hasMore: boolean;
+}
+
+export interface HerdrBlockedPromptSnapshot {
+  readonly address: string;
+  readonly terminalInstanceId: string;
+  readonly turn: number;
+  readonly foregroundPid?: number;
+  readonly foregroundProgram?: string;
+  readonly blocked: boolean;
+  readonly text: string;
+  readonly screenFingerprint: string;
+  readonly complete: boolean;
+}
+
+export interface HerdrPort {
+  getOverview(): HerdrOverviewSnapshot;
+  readChat(
+    target: string,
+    options?: { readonly limit?: number; readonly beforeIndex?: number },
+    signal?: AbortSignal,
+  ): Promise<HerdrChatPage>;
+  readBlockedPrompt(target: string, signal?: AbortSignal): Promise<HerdrBlockedPromptSnapshot>;
+  respondBlocked(
+    target: string,
+    params: {
+      readonly keys?: readonly string[];
+      readonly text?: string;
+      readonly expectedScreenFingerprint: string;
+      readonly expectedTerminalInstanceId?: string;
+      readonly expectedTurn?: number;
+      readonly expectedForegroundPid?: number;
+      readonly expectedForegroundProgram?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ readonly responded: boolean; readonly screenFingerprint: string }>;
+  sendMessage(target: string, text: string, signal?: AbortSignal): Promise<void>;
+  interrupt(target: string, signal?: AbortSignal): Promise<void>;
+  focus(target: string, signal?: AbortSignal): Promise<{ readonly focused: boolean; readonly reason?: string }>;
+  close(target: string, signal?: AbortSignal): Promise<void>;
+  reconnect(signal?: AbortSignal): Promise<boolean>;
+}
+
+export interface SchedulerRuleSummary {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: "schedule" | "event_trigger";
+  readonly enabled: boolean;
+  readonly status: string;
+  readonly sourceAvailable: boolean;
+  readonly action: "wake_agent" | "notify_only";
+  readonly deliveryMode: string;
+  readonly prompt: string;
+  readonly nextRunAt?: string;
+  readonly lastRunStatus?: string;
+  readonly lastError?: string;
+  readonly runCount: number;
+  readonly maxRuns?: number;
+  readonly specSummary: string;
+}
+
+export interface SchedulerRunSummary {
+  readonly ts: string;
+  readonly ruleName: string;
+  readonly status: string;
+  readonly manual: boolean;
+  readonly reason?: string;
+}
+
+export interface SchedulerPort {
+  listRules(): Promise<readonly SchedulerRuleSummary[]>;
+  getRule(ruleId: string): Promise<SchedulerRuleSummary | null>;
+  listRunHistory(limit?: number): Promise<readonly SchedulerRunSummary[]>;
+  setEnabled(ruleId: string, enabled: boolean): Promise<void>;
+  triggerNow(ruleId: string): Promise<SchedulerRunSummary>;
+  deleteRule(ruleId: string): Promise<boolean>;
+  reloadFromDisk(): Promise<readonly SchedulerRuleSummary[]>;
+}
+
+export interface PluginControlPort {
+  setPluginEnabled(pluginName: string, enabled: boolean): Promise<boolean>;
+  reloadPlugins(): Promise<string>;
+}
+
+export interface TuiPortRegistry {
+  getMind(): MindPort | null;
+  getMcp(): McpPort | null;
+  getHerdr(): HerdrPort | null;
+  getScheduler(): SchedulerPort | null;
+  getPluginControl(): PluginControlPort | null;
+}
+
+export interface ClipboardReadResult {
+  readonly image?: ImageInput;
+  readonly filePaths?: readonly string[];
+  readonly error?: string;
+}
+
+export interface TuiPlatform {
+  openUrl(url: string): Promise<boolean>;
+  listWindowsRecentFiles(query: string, limit: number): Promise<readonly string[]>;
+  listPathCompletions(rawPrefix: string, limit: number): Promise<readonly string[]>;
+  extractDroppedPaths(rawText: string): Promise<readonly string[]>;
+  readClipboard(): Promise<ClipboardReadResult>;
+}
+
+export interface TuiPreferences {
+  readonly themeId: TuiThemeId;
+}
+
+export interface TuiPreferencesStore {
+  load(): Promise<TuiPreferences>;
+  save(prefs: TuiPreferences): Promise<void>;
+}
+
+export interface TuiHistoryStore {
+  load(): Promise<readonly string[]>;
+  save(entries: readonly string[]): Promise<void>;
+}
+
+export interface TuiClock {
+  now(): number;
+  setInterval(fn: () => void, ms: number): () => void;
+  setTimeout(fn: () => void, ms: number): () => void;
+}

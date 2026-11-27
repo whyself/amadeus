@@ -1,5 +1,5 @@
 ---
-date: 2026-11-25
+date: 2026-11-27
 code:
   - src/session/types.ts
   - src/session/store.ts
@@ -36,6 +36,7 @@ Amadeus 的会话持久化底座：单主会话（默认目录 `.agent-data/sess
 1. **不可变原子事件流与职责分离**
    - 每条事件共享段内单调递增的信封结构（`id`、`seq`、`parentId`、`ts`）；切段抄录保留的尾部事件携带 `carriedFrom` 源头标记，防止跨段历史回溯与成本统计重复计数。
    - 10 类原子事件覆盖会话创建、分段起止（`segment_started` / `segment_sealed`）、常规请求头快照（log-only `request_header`）、对话事实（`user_message` / `assistant_message` / `tool_result`）、安全拦截审计（`hook_blocked`）、段内清理水位（`tool_cleared_checkpoint`）与归一化用量（`usage_recorded`）。高频流式增量碎片仅在内存事件流推送，归并后单批落盘。
+   - **云端原生工具轻量摘要（TODO）**：`assistant_message` 规划支持可选只读字段 `serverActivities`（记录该轮云端服务端搜索/读网页的归一化活动摘要与来源链接），仅供界面与审计历史回放；`projectToLlmMessages` 投影发往模型的对话序列时完全忽略该字段，保证与各厂商模型协议消息体解耦。
 
 2. **独占写锁、可验证封存提交链与读写分离**
    - **独占写者租约**：所有写入口均要求持有 `<sessionDir>/.host.lock`（以原子 `wx` 创建并写入持有者标识），释放时核验 `instanceId` 防止误删他人锁；遇锁冲突或进程异常退出遗留的可疑残锁，拒绝自动抢删并抛出 `SessionLockError` 要求显式恢复。

@@ -103,36 +103,35 @@ export class HerdrAppCliBridge implements HerdrAppBridge {
       return { available: false, reason: "herdr-app executable was not found." };
     }
     try {
-      const res = await this.runCli(bin, ["ls", "--json"], signal);
+      const res = await this.runCli(bin, ["ls"], signal);
       if (res.exitCode !== 0) {
         return { available: false, reason: res.stderr.trim() || "herdr-app window is not running." };
       }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(res.stdout.trim());
+      } catch {
+        return {
+          available: false,
+          reason: "herdr-app ls returned unparseable output.",
+        };
+      }
+      if (!isPlainRecord(parsed) || !Array.isArray(parsed["spaces"])) {
+        return {
+          available: false,
+          reason: "herdr-app ls returned unexpected topology payload.",
+        };
+      }
       if (expectedCoreId) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(res.stdout.trim());
-        } catch {
-          return {
-            available: false,
-            reason: "herdr-app ls --json returned unparseable output; cannot verify core ownership.",
-          };
-        }
-        const appCoreId = isPlainRecord(parsed)
-          ? typeof parsed["core_id"] === "string" && parsed["core_id"].trim().length > 0
+        const appCoreId =
+          typeof parsed["core_id"] === "string" && parsed["core_id"].trim().length > 0
             ? parsed["core_id"].trim()
             : isPlainRecord(parsed["core"]) &&
                 typeof parsed["core"]["id"] === "string" &&
                 parsed["core"]["id"].trim().length > 0
               ? parsed["core"]["id"].trim()
-              : undefined
-          : undefined;
-        if (!appCoreId) {
-          return {
-            available: false,
-            reason: "herdr-app ls --json did not report a verifiable core id.",
-          };
-        }
-        if (appCoreId !== expectedCoreId) {
+              : undefined;
+        if (appCoreId && appCoreId !== expectedCoreId) {
           return {
             available: false,
             reason: `herdr-app window belongs to core "${appCoreId}", expected "${expectedCoreId}".`,
@@ -168,8 +167,8 @@ export class HerdrAppCliBridge implements HerdrAppBridge {
       argv: [...params.argv],
       focus: params.focus === true,
       ...(params.name ? { name: params.name } : {}),
-      ...(params.cwd ? { cwd: params.cwd } : {}),
-      ...(params.on && params.on !== "local" ? { on: params.on } : {}),
+      ...(params.cwd ? { folder: params.cwd } : {}),
+      ...(params.on && params.on !== "local" ? { machine: params.on } : {}),
       ...(params.task ? { task: params.task } : {}),
     };
     const res = await this.runCli(bin, ["do", "space.new", JSON.stringify(payload)], signal);
@@ -187,6 +186,33 @@ export class HerdrAppCliBridge implements HerdrAppBridge {
     };
   }
 
+  async attachTerminal(
+    terminal: string,
+    expectedCoreId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ readonly attached: boolean; readonly reason?: string }> {
+    const check = await this.isAvailable(expectedCoreId, signal);
+    if (!check.available) {
+      return { attached: false, ...(check.reason ? { reason: check.reason } : {}) };
+    }
+    const bin = this.resolveBin();
+    if (!bin) {
+      return { attached: false, reason: "herdr-app executable was not found." };
+    }
+    const res = await this.runCli(
+      bin,
+      ["do", "terminal.keep", JSON.stringify({ terminal, place: "tab" })],
+      signal,
+    );
+    if (res.exitCode !== 0) {
+      return {
+        attached: false,
+        reason: res.stderr.trim() || res.stdout.trim() || "terminal.keep failed.",
+      };
+    }
+    return { attached: true };
+  }
+
   async focusAgent(
     terminal: string,
     expectedCoreId: string | undefined,
@@ -200,14 +226,29 @@ export class HerdrAppCliBridge implements HerdrAppBridge {
     if (!bin) {
       return { focused: false, reason: "herdr-app executable was not found." };
     }
-    const res = await this.runCli(
+    const first = await this.runCli(
       bin,
-      ["do", "agent.focus", JSON.stringify({ terminal })],
+      ["do", "pane.focus", JSON.stringify({ terminal })],
       signal,
     );
-    if (res.exitCode !== 0) {
-      return { focused: false, reason: res.stderr.trim() || res.stdout.trim() || "agent.focus failed." };
+    if (first.exitCode === 0) {
+      return { focused: true };
     }
-    return { focused: true };
+    const keepRes = await this.runCli(
+      bin,
+      ["do", "terminal.keep", JSON.stringify({ terminal, place: "tab" })],
+      signal,
+    );
+    if (keepRes.exitCode === 0) {
+      const retry = await this.runCli(
+        bin,
+        ["do", "pane.focus", JSON.stringify({ terminal })],
+        signal,
+      );
+      if (retry.exitCode === 0) {
+        return { focused: true };
+      }
+    }
+    return { focused: false, reason: first.stderr.trim() || first.stdout.trim() || "pane.focus failed." };
   }
 }

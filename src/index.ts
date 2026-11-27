@@ -793,6 +793,7 @@ export type { HerdrAppCliBridgeOptions } from "./plugins/herdr/app-bridge.ts";
 export {
   buildMinimalHerdrEnv,
   HcConnectBackend,
+  parseHerdrTerminalInfo,
   resolveTrustedExecutable,
 } from "./plugins/herdr/core-client.ts";
 export type { HcConnectBackendOptions } from "./plugins/herdr/core-client.ts";
@@ -857,6 +858,7 @@ export type {
   HerdrAppBridge,
   HerdrAppSpaceNewParams,
   HerdrAppSpaceNewResult,
+  HerdrBlockedPromptView,
   HerdrChatMessage,
   HerdrChatToolCall,
   HerdrChatView,
@@ -888,3 +890,63 @@ export type {
   HerdrTerminalState,
   HerdrTranscriptRootsConfig,
 } from "./plugins/herdr/types.ts";
+
+export { DsWebToolsClient } from "./plugins/ds-web-tools/client.ts";
+export type { DsWebToolsClientConfig } from "./plugins/ds-web-tools/client.ts";
+export {
+  createDsWebToolsPlugin,
+  createDsWebToolsPluginWithHandle,
+  DS_WEB_TOOLS_STATIC_GUIDANCE_TEXT,
+} from "./plugins/ds-web-tools/plugin.ts";
+export {
+  evaluateDsWebUrlPolicy,
+  matchesParsedDomainRule,
+  parseDomainRule,
+  redactSecretText,
+  sanitizeAndRedactSingleLine as sanitizeAndRedactDsWebSingleLine,
+  sanitizeSingleLineText as sanitizeDsWebSingleLineText,
+  sanitizeUrlForMetaDisplay,
+  stripDangerousControlChars,
+  validateDsWebBaseUrl,
+  validateDsWebPolicyConfig,
+  validateDsWebUrl,
+  wrapUntrustedDsWebContent,
+} from "./plugins/ds-web-tools/policy.ts";
+export type {
+  ParsedDomainRule,
+  UrlPolicyDecision,
+  ValidateBaseUrlOptions,
+  ValidatedDsWebPolicy,
+} from "./plugins/ds-web-tools/policy.ts";
+export {
+  DEFAULT_DS_WEB_SEARCH_COUNT,
+  DEFAULT_DS_WEB_TOOLS_BASE_URL,
+  DEFAULT_DS_WEB_TOOLS_MAX_RESPONSE_BYTES,
+  DEFAULT_DS_WEB_TOOLS_TIMEOUT_MS,
+  DS_WEB_FETCH_TOOL_NAME,
+  DS_WEB_SEARCH_TOOL_NAME,
+  DS_WEB_TOOLS_PLUGIN_NAME,
+  DsWebToolsError,
+  MAX_DS_WEB_FETCH_URL_CHARS,
+  MAX_DS_WEB_SEARCH_COUNT,
+  MAX_DS_WEB_SEARCH_ORI_QUESTION_CHARS,
+  MAX_DS_WEB_SEARCH_QUERY_CHARS,
+} from "./plugins/ds-web-tools/types.ts";
+export type {
+  DsWebFetchRequest,
+  DsWebFetchResponse,
+  DsWebSearchRequest,
+  DsWebSearchResponse,
+  DsWebSearchResultItem,
+  DsWebToolsApiKeyProvider,
+  DsWebToolsConflictPolicy,
+  DsWebToolsErrorCode,
+  DsWebToolsErrorOptions,
+  DsWebToolsFetchLike,
+  DsWebToolsNativeCapabilities,
+  DsWebToolsPluginHandle,
+  DsWebToolsPluginOptions,
+  DsWebToolsPolicyConfig,
+  DsWebToolsStats,
+  DsWebToolsStatusView,
+} from "./plugins/ds-web-tools/types.ts";
