@@ -137,6 +137,8 @@ export const TUI_LAYOUT = {
   longPasteLineThreshold: 12,
   longPasteCharThreshold: 2000,
   maxInputHistory: 500,
+  mainHistoryInitialWindow: 30,
+  mainHistoryLoadBatch: 30,
   approvalPreviewLines: 3,
   linkConfirmWindowMs: 3000,
   exitConfirmWindowMs: 1500,
@@ -153,12 +155,13 @@ export const TUI_MOTION = {
   sweepPauseMs: 1600,
   breathCycleMs: 1200,
   splashFadeMs: 300,
-  bootConvergeMs: 550,
-  bootFlashMs: 350,
-  bootTotalMs: 900,
-  wordmarkRevealStartMs: 340,
-  wordmarkRevealDurationMs: 350,
-  exitDissolveMs: 400,
+  bootConvergeMs: 1400,
+  bootFlashMs: 1100,
+  bootHoldMs: 500,
+  bootTotalMs: 3000,
+  wordmarkRevealStartMs: 750,
+  wordmarkRevealDurationMs: 750,
+  exitDissolveMs: 850,
 } as const;
 
 export function isTuiThemeId(raw: string): raw is TuiThemeId {

@@ -9,6 +9,7 @@ import {
   buildApprovalMemoryKey,
   extractApprovalMemoryDirectory,
   sanitizeSingleLine,
+  sanitizeThinkingSummary,
   sanitizeUntrustedText,
   summarizeToolArgs,
   summarizeToolOutput,
@@ -75,6 +76,9 @@ export function createInitialTuiState(params: {
     activeTurnId: null,
     isStreamingText: false,
     thinkingLine: null,
+    thinkingSummary: null,
+    thinkingStartedAtMs: null,
+    thinkingBuffer: "",
     messages: [],
     pendingApprovals: params.hostState.pendingApprovals,
     approvalExpanded: false,
@@ -189,6 +193,16 @@ export function hydrateHistoryIntoState(
       continue;
     }
     if (event.type === "assistant_message") {
+      if (event.reasoning) {
+        const cleanReasoning = sanitizeUntrustedText(event.reasoning).trim();
+        if (cleanReasoning.length > 0) {
+          messages.push({
+            id: `hist-${event.id}-think`,
+            kind: "thinking",
+            content: cleanReasoning,
+          });
+        }
+      }
       if (event.toolCalls) {
         for (const call of event.toolCalls) {
           const argsSummary = summarizeToolArgs(call.argumentsJson);
@@ -294,6 +308,35 @@ function finalizeStreamingMessages(
     return item;
   });
   return changed ? next : messages;
+}
+
+const MAX_THINKING_BUFFER_CHARS = 64_000;
+
+function appendThinkingBuffer(existing: string, rawDelta: string): string {
+  const clean = sanitizeUntrustedText(rawDelta);
+  if (clean.length === 0) return existing;
+  if (existing.length >= MAX_THINKING_BUFFER_CHARS) return existing;
+  const combined = existing + clean;
+  if (combined.length <= MAX_THINKING_BUFFER_CHARS) return combined;
+  return `${combined.slice(0, MAX_THINKING_BUFFER_CHARS - 1)}…`;
+}
+
+function flushThinkingBufferIntoMessages(
+  messages: readonly TuiMessageItem[],
+  thinkingBuffer: string,
+): readonly TuiMessageItem[] {
+  const trimmed = thinkingBuffer.trim();
+  if (trimmed.length === 0) {
+    return messages;
+  }
+  return [
+    ...messages,
+    {
+      id: makeId("think"),
+      kind: "thinking",
+      content: trimmed,
+    },
+  ];
 }
 
 function extractFirstLineSummary(raw: string, maxChars = 120): string {
@@ -460,8 +503,14 @@ export function reduceHostEvent(
         ...(event.next === "ready"
           ? {
               thinkingLine: null,
+              thinkingSummary: null,
+              thinkingStartedAtMs: null,
+              thinkingBuffer: "",
               isStreamingText: false,
-              messages: finalizeStreamingMessages(base.messages),
+              messages: flushThinkingBufferIntoMessages(
+                finalizeStreamingMessages(base.messages),
+                base.thinkingBuffer,
+              ),
             }
           : {}),
       };
@@ -485,7 +534,10 @@ export function reduceHostEvent(
       return {
         ...base,
         activeTurnId: event.turnId,
-        thinkingLine: "思考中…",
+        thinkingLine: "思考中",
+        thinkingSummary: null,
+        thinkingStartedAtMs: nowMs,
+        thinkingBuffer: "",
         isStreamingText: false,
         messages: nextMessages,
         hasUnreadBelow: isTrigger ? markUnreadIfScrolled(base) : base.hasUnreadBelow,
@@ -495,7 +547,10 @@ export function reduceHostEvent(
     }
 
     case "turn_finished": {
-      let nextMessages = finalizeStreamingMessages(base.messages);
+      let nextMessages = flushThinkingBufferIntoMessages(
+        finalizeStreamingMessages(base.messages),
+        base.thinkingBuffer,
+      );
       if (event.outcome === "failed" && event.error) {
         nextMessages = [
           ...nextMessages,
@@ -512,6 +567,9 @@ export function reduceHostEvent(
         ...base,
         activeTurnId: base.activeTurnId === event.turnId ? null : base.activeTurnId,
         thinkingLine: null,
+        thinkingSummary: null,
+        thinkingStartedAtMs: null,
+        thinkingBuffer: "",
         isStreamingText: false,
         messages: nextMessages,
         hasUnreadBelow:
@@ -527,30 +585,41 @@ export function reduceHostEvent(
         case "turn_start":
           return {
             ...base,
-            thinkingLine: "思考中…",
+            thinkingLine: "思考中",
+            thinkingSummary: null,
+            thinkingStartedAtMs: base.thinkingStartedAtMs ?? nowMs,
+            thinkingBuffer: "",
             isStreamingText: false,
           };
 
         case "reasoning_delta": {
-          const clean = sanitizeSingleLine(ev.text, 64);
+          const clean = sanitizeThinkingSummary(ev.text, 64);
+          const nextSummary = clean.length > 0 ? clean : base.thinkingSummary;
           return {
             ...base,
-            thinkingLine: clean.length > 0 ? `思考中 · ${clean}` : (base.thinkingLine ?? "思考中…"),
+            thinkingLine: nextSummary ? `思考中 · ${nextSummary}` : "思考中",
+            thinkingSummary: nextSummary,
+            thinkingStartedAtMs: base.thinkingStartedAtMs ?? nowMs,
+            thinkingBuffer: appendThinkingBuffer(base.thinkingBuffer, ev.text),
           };
         }
 
         case "text_delta": {
           const cleanChunk = sanitizeUntrustedText(ev.text);
           if (cleanChunk.length === 0) return base;
-          const last = base.messages[base.messages.length - 1];
+          const withFlushedThinking = flushThinkingBufferIntoMessages(
+            base.messages,
+            base.thinkingBuffer,
+          );
+          const last = withFlushedThinking[withFlushedThinking.length - 1];
           const nextMessages: readonly TuiMessageItem[] =
             last && last.kind === "assistant" && last.streaming
               ? [
-                  ...base.messages.slice(0, -1),
+                  ...withFlushedThinking.slice(0, -1),
                   { ...last, content: last.content + cleanChunk },
                 ]
               : [
-                  ...base.messages,
+                  ...withFlushedThinking,
                   {
                     id: makeId("asst"),
                     kind: "assistant",
@@ -563,6 +632,9 @@ export function reduceHostEvent(
             ...base,
             isStreamingText: true,
             thinkingLine: null,
+            thinkingSummary: null,
+            thinkingStartedAtMs: null,
+            thinkingBuffer: "",
             messages: nextMessages,
             hasUnreadBelow: markUnreadIfScrolled(base),
             splashDismissed: true,
@@ -571,7 +643,10 @@ export function reduceHostEvent(
         }
 
         case "tool_exec_start": {
-          const finalized = finalizeStreamingMessages(base.messages);
+          const finalized = flushThinkingBufferIntoMessages(
+            finalizeStreamingMessages(base.messages),
+            base.thinkingBuffer,
+          );
           const argsSummary = summarizeToolArgs(ev.call.argumentsJson);
           const item: TuiMessageItem = {
             id: makeId("tool"),
@@ -584,6 +659,9 @@ export function reduceHostEvent(
           return {
             ...base,
             thinkingLine: null,
+            thinkingSummary: null,
+            thinkingStartedAtMs: null,
+            thinkingBuffer: "",
             isStreamingText: false,
             messages: [...finalized, item],
             hasUnreadBelow: markUnreadIfScrolled(base),
@@ -631,8 +709,14 @@ export function reduceHostEvent(
           return {
             ...base,
             thinkingLine: null,
+            thinkingSummary: null,
+            thinkingStartedAtMs: null,
+            thinkingBuffer: "",
             isStreamingText: false,
-            messages: finalizeStreamingMessages(base.messages),
+            messages: flushThinkingBufferIntoMessages(
+              finalizeStreamingMessages(base.messages),
+              base.thinkingBuffer,
+            ),
           };
       }
     }

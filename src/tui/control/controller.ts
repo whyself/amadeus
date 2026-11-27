@@ -362,6 +362,11 @@ export class TuiController {
           this.dispatchLocal({ type: "set_scroll_pinned", pinned });
         }
       },
+      onRequestLoadOlderMainHistory: () => {
+        if (this.view.expandOlderHistoryWindow()) {
+          this.renderNow();
+        }
+      },
       onHerdrScrollPinnedChange: (pinned) => {
         if (this.state.herdrSession && this.state.herdrSession.scrollPinnedBottom !== pinned) {
           this.dispatchLocal({
@@ -561,6 +566,7 @@ export class TuiController {
         },
         events,
       );
+      this.view.resetHistoryWindow();
       this.state = reduceLocalAction(this.state, { type: "set_host_ready", ready: true });
       this.refreshBackgroundAlerts();
 
@@ -689,7 +695,9 @@ export class TuiController {
     if (state.autoscroll !== null) {
       return "active";
     }
-    if (state.reducedMotion) return "none";
+    if (state.reducedMotion) {
+      return state.thinkingLine !== null || hasRunningMindSync(state) ? "footer" : "none";
+    }
     const showSplash =
       state.mindDoc === null &&
       state.herdrSession === null &&
@@ -700,7 +708,7 @@ export class TuiController {
     const hasRunningTool = state.messages.some(
       (item) => item.kind === "tool" && item.status === "running",
     );
-    if (hasRunningTool || hasRunningMindSync(state)) {
+    if (hasRunningTool || hasRunningMindSync(state) || state.thinkingLine !== null) {
       return "active";
     }
     const hasAuthTimer = Boolean(
@@ -1119,8 +1127,8 @@ export class TuiController {
         this.dispatchLocal({ type: "toggle_tool_details" });
         this.setTransientNote(
           this.state.toolDetailsExpanded
-            ? "已展开工具明细（Ctrl+O 收起）"
-            : "已收起工具明细（Ctrl+O 展开）",
+            ? "已展开工具明细与思考链（Ctrl+O 收起）"
+            : "已收起工具明细与思考链（Ctrl+O 展开）",
           1800,
         );
         return;
@@ -1767,7 +1775,7 @@ export class TuiController {
         "",
         "常用快捷键：",
         "  Enter 发送/排队 · Ctrl+Enter / Ctrl+G 插话打断 · Ctrl+J / Shift+Enter / Alt+Enter 换行",
-        "  Ctrl+O 展开/收起工具调用明细 · 鼠标中键点击消息流开启快滑（移动调速，点击或 Esc 退出）",
+        "  Ctrl+O 展开/收起工具明细与思考链 · 鼠标中键点击消息流开启快滑（移动调速，点击或 Esc 退出）",
         "  拖选松手自动复制 · 有选区时 Ctrl+C 复制并清除选区 · Esc 清除选区/关浮层/中止 · PageUp/PageDown 翻页",
         "  Ctrl+C（无选区）清空输入 / 中止 / 空闲两段退出 · 点击底注提醒或展开折叠卡片",
       );

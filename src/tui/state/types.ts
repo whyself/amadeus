@@ -95,6 +95,11 @@ export type TuiMessageItem =
     }
   | {
       readonly id: string;
+      readonly kind: "thinking";
+      readonly content: string;
+    }
+  | {
+      readonly id: string;
       readonly kind: "assistant";
       readonly turnId?: string;
       readonly content: string;
@@ -184,6 +189,9 @@ export interface TuiState {
   readonly activeTurnId: string | null;
   readonly isStreamingText: boolean;
   readonly thinkingLine: string | null;
+  readonly thinkingSummary: string | null;
+  readonly thinkingStartedAtMs: number | null;
+  readonly thinkingBuffer: string;
   readonly messages: readonly TuiMessageItem[];
   readonly pendingApprovals: readonly PendingApprovalView[];
   readonly approvalExpanded: boolean;

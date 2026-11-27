@@ -2,16 +2,28 @@ import {
   bold,
   BoxRenderable,
   fg,
-  italic,
   link,
+  RGBA,
   StyledText,
+  TextAttributes,
   TextRenderable,
   underline,
 } from "@opentui/core";
-import type { MouseEvent, RenderContext, TextChunk } from "@opentui/core";
+import type {
+  MarkdownInlineSpan,
+  MouseEvent,
+  OptimizedBuffer,
+  RenderContext,
+  TextChunk,
+} from "@opentui/core";
 import { TUI_GLYPHS, TUI_LAYOUT } from "../design/tokens.ts";
 import type { TuiThemeTokens } from "../design/tokens.ts";
-import { estimateDisplayWidth, truncateToDisplayColumns } from "../state/sanitize.ts";
+import {
+  estimateDisplayWidth,
+  hasLinkHostMismatch,
+  truncateToDisplayColumns,
+  validateOpenableUrl,
+} from "../state/sanitize.ts";
 
 export function plainChunk(text: string): TextChunk {
   return { __isChunk: true, text };
@@ -23,6 +35,205 @@ export function styledLine(chunks: readonly TextChunk[]): StyledText {
 
 export function createLinkChunk(theme: TuiThemeTokens, label: string, url: string): TextChunk {
   return link(url)(underline(fg(theme.accent)(label)));
+}
+
+export interface BareUrlMatch {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+  readonly url: string;
+}
+
+const COMMON_BARE_URL_TLDS = new Set<string>([
+  "com",
+  "org",
+  "net",
+  "io",
+  "dev",
+  "ai",
+  "cn",
+  "tw",
+  "hk",
+  "jp",
+  "uk",
+  "gov",
+  "edu",
+  "co",
+  "me",
+  "app",
+  "xyz",
+  "gg",
+  "tv",
+  "news",
+  "site",
+  "tech",
+  "info",
+  "wiki",
+  "cloud",
+  "blog",
+  "page",
+  "eu",
+  "de",
+  "fr",
+  "kr",
+  "au",
+  "ca",
+]);
+
+const BARE_URL_PATTERN =
+  /(https?:\/\/[^\s<>"'`\u3000-\u303f\uff00-\uffef“”‘’]+)|((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,12}(?::\d{1,5})?(?:[/?#][^\s<>"'`\u3000-\u303f\uff00-\uffef“”‘’]*)?)/gi;
+
+function countChar(text: string, target: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === target) count += 1;
+  }
+  return count;
+}
+
+function trimUrlTrailingPunctuation(raw: string): string {
+  let value = raw;
+  while (value.length > 0) {
+    const last = value[value.length - 1] ?? "";
+    if (".,;:!?'\"`".includes(last)) {
+      value = value.slice(0, -1);
+      continue;
+    }
+    if (last === ")" && countChar(value, ")") > countChar(value, "(")) {
+      value = value.slice(0, -1);
+      continue;
+    }
+    if (last === "]" && countChar(value, "]") > countChar(value, "[")) {
+      value = value.slice(0, -1);
+      continue;
+    }
+    if (last === "}" && countChar(value, "}") > countChar(value, "{")) {
+      value = value.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return value;
+}
+
+export function extractBareUrlMatches(text: string): readonly BareUrlMatch[] {
+  if (text.length === 0) return [];
+  const matches: BareUrlMatch[] = [];
+  BARE_URL_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = BARE_URL_PATTERN.exec(text)) !== null) {
+    const start = match.index;
+    const prevChar = start > 0 ? (text[start - 1] ?? "") : "";
+    const withProtocol = match[1];
+    const withoutProtocol = match[2];
+
+    if (withoutProtocol !== undefined) {
+      if (prevChar.length > 0 && /[a-z0-9_.\-/@:\\]/i.test(prevChar)) {
+        continue;
+      }
+      const trimmed = trimUrlTrailingPunctuation(withoutProtocol);
+      if (trimmed.length === 0) continue;
+      const end = start + trimmed.length;
+      const nextChar = end < text.length ? (text[end] ?? "") : "";
+      if (nextChar.length > 0 && /[a-z0-9_-]/i.test(nextChar)) {
+        continue;
+      }
+      const hostPart = trimmed.split(/[/?#:]/, 1)[0] ?? "";
+      const labels = hostPart.toLowerCase().split(".");
+      const tld = labels[labels.length - 1] ?? "";
+      if (labels.length < 2 || !COMMON_BARE_URL_TLDS.has(tld)) {
+        continue;
+      }
+      const candidateUrl = `https://${trimmed}`;
+      const validated = validateOpenableUrl(candidateUrl);
+      if (!validated.ok || !validated.normalizedUrl) {
+        continue;
+      }
+      matches.push({ start, end, text: trimmed, url: candidateUrl });
+      continue;
+    }
+
+    if (withProtocol !== undefined) {
+      if (prevChar.length > 0 && /[a-z0-9_\\]/i.test(prevChar)) {
+        continue;
+      }
+      const trimmed = trimUrlTrailingPunctuation(withProtocol);
+      if (trimmed.length === 0) continue;
+      const validated = validateOpenableUrl(trimmed);
+      if (!validated.ok || !validated.normalizedUrl) {
+        continue;
+      }
+      matches.push({ start, end: start + trimmed.length, text: trimmed, url: trimmed });
+    }
+  }
+  return matches;
+}
+
+export function linkifyMarkdownInlineSpans(
+  spans: readonly MarkdownInlineSpan[],
+  theme: TuiThemeTokens,
+): MarkdownInlineSpan[] {
+  const accentRgba = RGBA.fromHex(theme.accent);
+  const out: MarkdownInlineSpan[] = [];
+
+  for (const span of spans) {
+    if (span.code || span.math !== undefined) {
+      out.push(span);
+      continue;
+    }
+    if (span.link?.url) {
+      const rawUrl = span.link.url;
+      const validated = validateOpenableUrl(rawUrl);
+      const mismatch = hasLinkHostMismatch(span.text, rawUrl);
+      const allowNativeOscLink = validated.ok && !mismatch.mismatch && Boolean(validated.normalizedUrl);
+      const { link: _removedLink, ...rest } = span;
+      out.push({
+        ...rest,
+        ...(validated.ok
+          ? {
+              fg: accentRgba,
+              attributes: (span.attributes ?? 0) | TextAttributes.UNDERLINE,
+            }
+          : {}),
+        ...(allowNativeOscLink && validated.normalizedUrl
+          ? { link: { url: validated.normalizedUrl } }
+          : {}),
+        target: JSON.stringify({ text: span.text, url: rawUrl }),
+      });
+      continue;
+    }
+    const found = extractBareUrlMatches(span.text);
+    if (found.length === 0) {
+      out.push(span);
+      continue;
+    }
+    let cursor = 0;
+    for (const hit of found) {
+      if (hit.start > cursor) {
+        out.push({
+          ...span,
+          text: span.text.slice(cursor, hit.start),
+        });
+      }
+      out.push({
+        ...span,
+        text: hit.text,
+        fg: accentRgba,
+        attributes: (span.attributes ?? 0) | TextAttributes.UNDERLINE,
+        link: { url: hit.url },
+        target: JSON.stringify({ text: hit.text, url: hit.url }),
+      });
+      cursor = hit.end;
+    }
+    if (cursor < span.text.length) {
+      out.push({
+        ...span,
+        text: span.text.slice(cursor),
+      });
+    }
+  }
+
+  return out;
 }
 
 export function createClickableLinkText(params: {
@@ -381,13 +592,92 @@ export function createThinkingLineNode(
   ctx: RenderContext,
   id: string,
   theme: TuiThemeTokens,
-  text: string,
+  content: string | StyledText,
+  wrapMode: "none" | "word" = "word",
 ): TextRenderable {
   return new TextRenderable(ctx, {
     id,
-    content: styledLine([italic(fg(theme.inkMuted)(text))]),
-    wrapMode: "word",
+    content: typeof content === "string" ? styledLine([fg(theme.inkMuted)(content)]) : content,
+    wrapMode,
   });
+}
+
+export function createThinkingDetailBlock(params: {
+  readonly ctx: RenderContext;
+  readonly id: string;
+  readonly theme: TuiThemeTokens;
+  readonly content: string;
+  readonly maxWidth: number;
+}): BoxRenderable {
+  const box = new BoxRenderable(params.ctx, {
+    id: params.id,
+    maxWidth: params.maxWidth,
+    flexDirection: "column",
+  });
+  const bar = fg(params.theme.hairline)("│");
+  box.add(
+    new TextRenderable(params.ctx, {
+      id: `${params.id}-head`,
+      content: styledLine([bar, plainChunk(" "), fg(params.theme.inkMuted)("思考过程")]),
+      wrapMode: "none",
+    }),
+  );
+  const lines = params.content.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    box.add(
+      new TextRenderable(params.ctx, {
+        id: `${params.id}-line-${i}`,
+        content: styledLine([bar, plainChunk(" "), fg(params.theme.inkSecondary)(line)]),
+        wrapMode: "word",
+      }),
+    );
+  }
+  return box;
+}
+
+export function paintEditorImeForeground(
+  editor: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+  buffer: OptimizedBuffer,
+  fgColor: RGBA,
+  bgColor: RGBA,
+): void {
+  const width = Math.floor(editor.width);
+  const height = Math.floor(editor.height);
+  if (width <= 0 || height <= 0) return;
+  const startX = Math.trunc(editor.x);
+  const startY = Math.trunc(editor.y);
+  const charBuf = buffer.buffers.char;
+  const bgBuf = buffer.buffers.bg;
+  const stride = buffer.width;
+  const maxY = buffer.height;
+  const bgIsByteScale = !(bgBuf instanceof Float32Array || bgBuf instanceof Float64Array);
+  const targetR = bgIsByteScale ? Math.round(bgColor.r * 255) : bgColor.r;
+  const targetG = bgIsByteScale ? Math.round(bgColor.g * 255) : bgColor.g;
+  const targetB = bgIsByteScale ? Math.round(bgColor.b * 255) : bgColor.b;
+  const tolerance = bgIsByteScale ? 2 : 0.02;
+  for (let row = 0; row < height; row++) {
+    const cy = startY + row;
+    if (cy < 0 || cy >= maxY) continue;
+    for (let col = 0; col < width; col++) {
+      const cx = startX + col;
+      if (cx < 0 || cx >= stride) continue;
+      const idx = cy * stride + cx;
+      const code = charBuf[idx];
+      if (code !== 32 && code !== 0) continue;
+      const bgOff = idx * 4;
+      const br = bgBuf[bgOff] ?? 0;
+      const bg = bgBuf[bgOff + 1] ?? 0;
+      const bb = bgBuf[bgOff + 2] ?? 0;
+      if (
+        Math.abs(br - targetR) <= tolerance &&
+        Math.abs(bg - targetG) <= tolerance &&
+        Math.abs(bb - targetB) <= tolerance
+      ) {
+        buffer.setCell(cx, cy, " ", fgColor, bgColor);
+      }
+    }
+  }
 }
 
 export function formatRiskLabel(riskLevel: string): string {

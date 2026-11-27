@@ -1,5 +1,6 @@
 import { fg, StyledText } from "@opentui/core";
 import type { TextChunk } from "@opentui/core";
+import { estimateDisplayWidth, truncateToDisplayColumns } from "../state/sanitize.ts";
 import { TUI_MOTION } from "./tokens.ts";
 import type { TuiThemeTokens } from "./tokens.ts";
 
@@ -180,8 +181,8 @@ function buildLogoParticleSeeds(): readonly LogoParticleSeed[] {
       const h3 = hashSeed(row, col, 3);
 
       const angle = ((h1 % 3600) / 3600) * Math.PI * 2;
-      const radiusCol = 5.5 + ((h2 % 1000) / 1000) * 11.5;
-      const radiusRow = 2.6 + ((h3 % 1000) / 1000) * 4.4;
+      const radiusCol = 7.5 + ((h2 % 1000) / 1000) * 13.5;
+      const radiusRow = 3.2 + ((h3 % 1000) / 1000) * 5.2;
       const originRow = Math.max(
         0,
         Math.min(PARTICLE_CANVAS_ROWS - 1, targetRow + Math.sin(angle) * radiusRow),
@@ -194,10 +195,10 @@ function buildLogoParticleSeeds(): readonly LogoParticleSeed[] {
       const dRow = targetRow - centerRow;
       const dCol = targetCol - centerCol;
       const dirAngle = Math.atan2(dRow, dCol) + (((h1 % 100) / 100) - 0.5) * 0.65;
-      const exitCol = targetCol + Math.cos(dirAngle) * (6 + ((h2 % 1000) / 1000) * 10);
-      const exitRow = targetRow + Math.sin(dirAngle) * (2.5 + ((h3 % 1000) / 1000) * 4.5);
+      const exitCol = targetCol + Math.cos(dirAngle) * (8 + ((h2 % 1000) / 1000) * 12);
+      const exitRow = targetRow + Math.sin(dirAngle) * (3.2 + ((h3 % 1000) / 1000) * 5.2);
 
-      const stagger = ((h2 % 1000) / 1000) * 0.24;
+      const stagger = ((h2 % 1000) / 1000) * 0.28;
       seeds.push({
         targetRow,
         targetCol,
@@ -374,6 +375,7 @@ export function computeBootParticleCells(
   const safeMs = Math.max(0, elapsedMs);
   const convergeMs = TUI_MOTION.bootConvergeMs;
   const flashMs = TUI_MOTION.bootFlashMs;
+  const holdMs = TUI_MOTION.bootHoldMs;
 
   if (safeMs < convergeMs) {
     const grid = createEmptyCanvas();
@@ -427,7 +429,11 @@ export function computeBootParticleCells(
     return mapGridToCells(grid);
   }
 
-  return computeSteadyLogoCanvasCells(theme, safeMs - (convergeMs + flashMs), false);
+  if (safeMs < convergeMs + flashMs + holdMs) {
+    return computeSteadyLogoCanvasCells(theme, 0, true);
+  }
+
+  return computeSteadyLogoCanvasCells(theme, safeMs - (convergeMs + flashMs + holdMs), false);
 }
 
 export function computeExitParticleCells(
@@ -508,14 +514,14 @@ export function computeWordmarkFrames(
 
   if (stage === "exiting") {
     const p = clamp01(Math.max(0, elapsedMs) / TUI_MOTION.exitDissolveMs);
-    if (p >= 0.78) {
+    if (p >= 0.82) {
       return WORDMARK_LETTERS.map((letter) => ({
         letter,
         visible: false,
         color: theme.canvas,
       }));
     }
-    const color = interpolateHexColor(theme.inkSecondary, theme.canvas, p / 0.78);
+    const color = interpolateHexColor(theme.inkSecondary, theme.canvas, p / 0.82);
     return WORDMARK_LETTERS.map((letter) => ({
       letter,
       visible: true,
@@ -525,8 +531,8 @@ export function computeWordmarkFrames(
 
   const safeMs = Math.max(0, elapsedMs);
   const startMs = TUI_MOTION.wordmarkRevealStartMs;
-  const stepMs = Math.floor(TUI_MOTION.wordmarkRevealDurationMs / WORDMARK_LETTERS.length);
-  const fadeWindowMs = 150;
+  const stepMs = Math.round(TUI_MOTION.wordmarkRevealDurationMs / WORDMARK_LETTERS.length);
+  const fadeWindowMs = 220;
 
   return WORDMARK_LETTERS.map((letter, idx) => {
     const letterStart = startMs + idx * stepMs;
@@ -558,6 +564,79 @@ export function renderWordmarkStyledText(
       chunks.push(fg(frame.color)(frame.letter));
     } else {
       chunks.push(plainChunk(" "));
+    }
+  }
+  return new StyledText(chunks);
+}
+
+export interface ThinkingShimmerCharCell {
+  readonly ch: string;
+  readonly color: string;
+}
+
+export function computeThinkingShimmerCells(params: {
+  readonly theme: TuiThemeTokens;
+  readonly label?: string;
+  readonly elapsedMs: number;
+  readonly reducedMotion: boolean;
+}): readonly ThinkingShimmerCharCell[] {
+  const chars = Array.from(params.label ?? "思考中");
+  const { theme, elapsedMs, reducedMotion } = params;
+  if (reducedMotion || chars.length === 0) {
+    return chars.map((ch) => ({ ch, color: theme.inkSecondary }));
+  }
+  const cycleMs = 1400;
+  const phase = (((elapsedMs % cycleMs) + cycleMs) % cycleMs) / cycleMs;
+  const center = phase * (chars.length + 2.4) - 1.2;
+  const halfWidth = 1.35;
+  return chars.map((ch, idx) => {
+    const dist = Math.abs(idx - center);
+    if (dist > halfWidth) {
+      return { ch, color: theme.inkSecondary };
+    }
+    const strength = Math.cos((dist / halfWidth) * (Math.PI / 2));
+    const color =
+      strength > 0.55
+        ? interpolateHexColor(theme.accent, theme.accentBright, (strength - 0.55) / 0.45)
+        : interpolateHexColor(theme.inkSecondary, theme.accent, strength / 0.55);
+    return { ch, color };
+  });
+}
+
+export function renderThinkingLineStyledText(params: {
+  readonly theme: TuiThemeTokens;
+  readonly summary: string | null;
+  readonly elapsedMs: number;
+  readonly durationSec: number;
+  readonly reducedMotion: boolean;
+  readonly maxWidth?: number;
+}): StyledText {
+  const { theme, summary, elapsedMs, durationSec, reducedMotion, maxWidth } = params;
+  const spinner = computeSpinnerGlyph(elapsedMs, reducedMotion);
+  const shimmerCells = computeThinkingShimmerCells({
+    theme,
+    label: "思考中",
+    elapsedMs,
+    reducedMotion,
+  });
+  const safeSec = Math.max(0, Math.floor(durationSec));
+  const secText = `${safeSec}s`;
+  const chunks: TextChunk[] = [
+    fg(theme.accent)(spinner),
+    plainChunk(" "),
+    ...shimmerCells.map((cell) => fg(cell.color)(cell.ch)),
+    plainChunk(" · "),
+    fg(theme.inkMuted)(secText),
+  ];
+  if (summary && summary.length > 0) {
+    let displaySummary = summary;
+    if (maxWidth !== undefined) {
+      const prefixWidth = estimateDisplayWidth(`${spinner} 思考中 · ${secText} · `);
+      const budget = maxWidth - prefixWidth;
+      displaySummary = budget >= 4 ? truncateToDisplayColumns(summary, budget) : "";
+    }
+    if (displaySummary.length > 0) {
+      chunks.push(plainChunk(" · "), fg(theme.inkMuted)(displaySummary));
     }
   }
   return new StyledText(chunks);

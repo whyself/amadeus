@@ -57,6 +57,16 @@ export function sanitizeSingleLine(raw: string, maxChars = 120): string {
   return `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
+export function sanitizeThinkingSummary(raw: string, maxChars = 64): string {
+  const clean = sanitizeSingleLine(raw, maxChars);
+  if (clean.length === 0) return "";
+  const meaningful = clean.match(/[\p{L}\p{N}]/gu);
+  if (!meaningful || meaningful.length < 2) {
+    return "";
+  }
+  return clean;
+}
+
 export function isLoopbackHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   if (lower === "localhost" || lower === "::1" || lower === "[::1]") return true;

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { createTestRenderer, MouseButtons } from "@opentui/core/testing";
+import { TextAttributes } from "@opentui/core";
+import { createTestRenderer, KeyCodes, MouseButtons } from "@opentui/core/testing";
 import type { PressureReliefResult } from "../../src/context/compaction.ts";
 import { emptyUsage } from "../../src/core/types.ts";
 import type {
@@ -406,11 +407,17 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
         await app.start();
         await testSetup.renderOnce();
         const bootingFrame = testSetup.captureCharFrame();
-        expect(bootingFrame).not.toContain("输入消息…");
+        expect(bootingFrame).not.toContain("›");
         expect(bootingFrame).not.toContain("claude-sonnet-4");
 
-        clock.advance(950);
+        clock.advance(2000);
         await testSetup.renderOnce();
+        expect(app.getState().lifecycleStage).toBe("booting");
+        expect(testSetup.captureCharFrame()).not.toContain("›");
+
+        clock.advance(1050);
+        await testSetup.renderOnce();
+        expect(app.getState().lifecycleStage).toBe("ready");
         const frame = testSetup.captureCharFrame();
         expect(frame).toContain("A M A D E U S");
         expect(frame).toContain("amadeus · claude-sonnet-4");
@@ -466,7 +473,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
 
     try {
       await app.start();
-      clock.advance(950);
+      clock.advance(3050);
       await testSetup.renderOnce();
       const cellsAt0 = collectBlueCells();
       expect(cellsAt0.length).toBe(0);
@@ -1005,7 +1012,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       const lines = frame.split("\n").filter((line) => line.length > 0);
       expect(frame).toContain("LATEST_VISIBLE_REPLY_ANCHOR");
       expect(frame).toContain("最后一条测试问题");
-      expect(frame).toContain("输入消息");
+      expect(frame).not.toContain("输入消息…");
       expect(lines[lines.length - 1]).toContain("amadeus · claude-sonnet-4");
       expect(lines[lines.length - 2]).toContain("›");
 
@@ -1385,7 +1392,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
 
     try {
       await app.start();
-      clock.advance(950);
+      clock.advance(3050);
       await testSetup.renderOnce();
       const longBody = Array.from({ length: 15 }, (_, i) => `LONG_LINE_${i + 1}_$$&`).join("\n");
 
@@ -1621,7 +1628,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       expect(app.getState().hostReady).toBe(true);
       await testSetup.renderOnce();
       const earlyBootFrame = testSetup.captureCharFrame();
-      expect(earlyBootFrame).not.toContain("输入消息…");
+      expect(earlyBootFrame).not.toContain("›");
       expect(earlyBootFrame).not.toContain("amadeus · claude-sonnet-4");
       expect(earlyBootFrame).not.toContain("HISTORICAL_ASSISTANT_REPLY");
       expect(earlyBootFrame).not.toContain("A M A D E U S");
@@ -1629,7 +1636,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       clock.advance(420);
       await testSetup.renderOnce();
       const midBootFrame = testSetup.captureCharFrame();
-      expect(midBootFrame).not.toContain("输入消息…");
+      expect(midBootFrame).not.toContain("›");
       expect(midBootFrame).not.toContain("HISTORICAL_ASSISTANT_REPLY");
 
       testSetup.mockInput.pressKey("a");
@@ -1647,7 +1654,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       expect(app.getState().lifecycleStage).toBe("exiting");
       expect(preparedExitCount).toBe(1);
       const exitFrame = testSetup.captureCharFrame();
-      expect(exitFrame).not.toContain("输入消息…");
+      expect(exitFrame).not.toContain("›");
       expect(exitFrame).not.toContain("amadeus · claude-sonnet-4");
 
       testSetup.mockInput.pressKey("c", { ctrl: true });
@@ -1847,6 +1854,410 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       expect(sugFrameB).not.toContain("▸ /");
       const borderLinesB = sugFrameB.split("\n").filter((l) => l.includes("│")).length;
       expect(borderLinesB).toBe(borderLinesA);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("主对话流窗口化按需渲染最近 30 条，滚动或点击顶部入口分批加载更早历史且不跳回底部", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    for (let i = 1; i <= 65; i++) {
+      if (i % 2 === 1) {
+        host.history.push({
+          id: `hist-msg-${i}`,
+          seq: i,
+          parentId: i === 1 ? null : `hist-msg-${i - 1}`,
+          ts: "2026-11-27T00:00:00.000Z",
+          type: "user_message",
+          content: `HIST_ENTRY_${i}`,
+          channel: "cli",
+        });
+      } else {
+        host.history.push({
+          id: `hist-msg-${i}`,
+          seq: i,
+          parentId: `hist-msg-${i - 1}`,
+          ts: "2026-11-27T00:00:00.000Z",
+          type: "assistant_message",
+          content: `HIST_ENTRY_${i}`,
+          stopReason: "stop",
+        });
+      }
+    }
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+      const scrollBox = testSetup.renderer.root.findDescendantById("tui-stream");
+      expect(scrollBox).toBeDefined();
+      const initialChildren = scrollBox?.getChildren() ?? [];
+      expect(initialChildren.length).toBe(31);
+      expect(initialChildren[0]?.id).toBe("tui-load-older-box");
+      expect(testSetup.captureCharFrame()).toContain("HIST_ENTRY_65");
+
+      await testSetup.mockInput.typeText("/theme cobalt");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect((scrollBox?.getChildren() ?? []).length).toBe(31);
+
+      testSetup.mockInput.pressKey(KeyCodes.HOME, { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      const topFrame = testSetup.captureCharFrame();
+      expect(topFrame).toContain("还有 35 条");
+      expect(topFrame).toContain("HIST_ENTRY_36");
+      expect(topFrame).not.toContain("HIST_ENTRY_1");
+
+      const loadOlderRow = topFrame.split("\n").findIndex((line) => line.includes("还有 35 条"));
+      expect(loadOlderRow).toBeGreaterThanOrEqual(0);
+      await testSetup.mockMouse.click(4, loadOlderRow);
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      const afterFirstLoadChildren = scrollBox?.getChildren() ?? [];
+      expect(afterFirstLoadChildren.length).toBe(61);
+      expect(app.getState().scrollPinnedBottom).toBe(false);
+
+      testSetup.mockInput.pressKey(KeyCodes.HOME, { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("还有 5 条");
+
+      testSetup.mockInput.pressKey(KeyCodes.HOME, { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      const allLoadedChildren = scrollBox?.getChildren() ?? [];
+      expect(allLoadedChildren.length).toBe(65);
+      expect(allLoadedChildren[0]?.id).not.toBe("tui-load-older-box");
+      expect(testSetup.renderer.root.findDescendantById("tui-load-older-text")).toBeUndefined();
+
+      testSetup.mockInput.pressKey(KeyCodes.HOME, { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("HIST_ENTRY_1");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("思考行无斜体流光扫字与实时计时过滤孤立标点，空框无灰占位符，裸链接蓝字高亮并可 Ctrl+Click 打开", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 28, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    const { preferencesStore, historyStore } = createMemoryStores("obsidian");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: false,
+    });
+
+    const getSpanAt = (x: number, y: number) => {
+      const spans = testSetup.captureSpans();
+      const line = spans.lines[y];
+      if (!line) return null;
+      let col = 0;
+      for (const span of line.spans) {
+        if (x >= col && x < col + span.width) return span;
+        col += span.width;
+      }
+      return null;
+    };
+
+    try {
+      await app.start();
+      clock.advance(3050);
+      await testSetup.renderOnce();
+
+      const emptyFrame = testSetup.captureCharFrame();
+      expect(emptyFrame).not.toContain("输入消息…");
+      const composerRow = emptyFrame.split("\n").findIndex((l) => l.includes("›"));
+      expect(composerRow).toBeGreaterThanOrEqual(0);
+      const caretCol = emptyFrame.split("\n")[composerRow]?.indexOf("›") ?? 2;
+      const inputCol = caretCol + 2;
+      const obsidianEmptyCursorSpan = getSpanAt(inputCol, composerRow);
+      expect(obsidianEmptyCursorSpan).not.toBeNull();
+      expect(obsidianEmptyCursorSpan!.fg.r).toBeGreaterThan(0.85);
+      expect(obsidianEmptyCursorSpan!.fg.g).toBeGreaterThan(0.85);
+      expect(obsidianEmptyCursorSpan!.fg.b).toBeGreaterThan(0.8);
+
+      await testSetup.mockInput.typeText("测试");
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      const obsidianTypedSpan = getSpanAt(inputCol, composerRow);
+      expect(obsidianTypedSpan).not.toBeNull();
+      expect(obsidianTypedSpan!.fg.r).toBeGreaterThan(0.85);
+      const obsidianAfterTextCursorSpan = getSpanAt(inputCol + 4, composerRow);
+      expect(obsidianAfterTextCursorSpan).not.toBeNull();
+      expect(obsidianAfterTextCursorSpan!.fg.r).toBeGreaterThan(0.85);
+      testSetup.mockInput.pressKey("c", { ctrl: true });
+      await flushMicrotasks(20);
+
+      await testSetup.mockInput.typeText("/theme paper");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).not.toContain("输入消息…");
+      const paperEmptyCursorSpan = getSpanAt(inputCol, composerRow);
+      expect(paperEmptyCursorSpan).not.toBeNull();
+      expect(paperEmptyCursorSpan!.fg.r).toBeLessThan(0.2);
+      expect(paperEmptyCursorSpan!.fg.g).toBeLessThan(0.2);
+      expect(paperEmptyCursorSpan!.fg.b).toBeLessThan(0.2);
+
+      await testSetup.mockInput.typeText("黑五是什么");
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      const paperTypedSpan = getSpanAt(inputCol, composerRow);
+      expect(paperTypedSpan).not.toBeNull();
+      expect(paperTypedSpan!.fg.r).toBeLessThan(0.2);
+      const paperAfterTextCursorSpan = getSpanAt(inputCol + 10, composerRow);
+      expect(paperAfterTextCursorSpan).not.toBeNull();
+      expect(paperAfterTextCursorSpan!.fg.r).toBeLessThan(0.2);
+      expect(paperAfterTextCursorSpan!.fg.g).toBeLessThan(0.2);
+      expect(paperAfterTextCursorSpan!.fg.b).toBeLessThan(0.2);
+      testSetup.mockInput.pressKey("c", { ctrl: true });
+      await flushMicrotasks(20);
+
+      host.status = "running";
+      host.emit({ type: "state_changed", prev: "ready", next: "running" });
+      host.emit({ type: "turn_started", turnId: "t-shimmer", channel: "cli" });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-shimmer",
+        channel: "cli",
+        event: { type: "reasoning_delta", text: "。" },
+      });
+      await testSetup.renderOnce();
+      const thinkingNodeA = testSetup.renderer.root.findDescendantById("tui-thinking-live");
+      expect(thinkingNodeA).toBeDefined();
+      const thinkFrameA = testSetup.captureCharFrame();
+      expect(thinkFrameA).toContain("思考中 · 0s");
+      expect(thinkFrameA).not.toContain("思考中 · 。");
+
+      const captureThinkingRowSpans = () => {
+        const frameLines = testSetup.captureCharFrame().split("\n");
+        const row = frameLines.findIndex((l) => l.includes("思考中"));
+        expect(row).toBeGreaterThanOrEqual(0);
+        return testSetup.captureSpans().lines[row]?.spans ?? [];
+      };
+      const spansA = captureThinkingRowSpans();
+      expect(spansA.every((s) => (s.attributes & TextAttributes.ITALIC) === 0)).toBe(true);
+      const colorsA = spansA
+        .filter((s) => /[思考中]/.test(s.text))
+        .map((s) => `${s.text}:${s.fg.b.toFixed(2)}`);
+
+      clock.advance(450);
+      await testSetup.renderOnce();
+      const spansB = captureThinkingRowSpans();
+      const colorsB = spansB
+        .filter((s) => /[思考中]/.test(s.text))
+        .map((s) => `${s.text}:${s.fg.b.toFixed(2)}`);
+      expect(colorsB).not.toEqual(colorsA);
+
+      clock.advance(1650);
+      host.emit({
+        type: "loop_event",
+        turnId: "t-shimmer",
+        channel: "cli",
+        event: { type: "reasoning_delta", text: "整理参考链接" },
+      });
+      clock.advance(40);
+      await testSetup.renderOnce();
+      const thinkingNodeB = testSetup.renderer.root.findDescendantById("tui-thinking-live");
+      expect(thinkingNodeB).toBe(thinkingNodeA);
+      const thinkFrameB = testSetup.captureCharFrame();
+      expect(thinkFrameB).toContain("思考中 · 2s · 整理参考链接");
+
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("│ 思考过程");
+      expect(testSetup.renderer.root.findDescendantById("tui-thinking-live-detail")).toBeDefined();
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(testSetup.renderer.root.findDescendantById("tui-thinking-live-detail")).toBeUndefined();
+
+      host.emit({
+        type: "loop_event",
+        turnId: "t-shimmer",
+        channel: "cli",
+        event: {
+          type: "text_delta",
+          text: "请参考 apnews.com/article/demo-1、dealy.tw/offer 与 [官方](https://github.com/org)，忽略 `apnews.com/code` 及 src/index.ts。",
+        },
+      });
+      host.emit({ type: "turn_finished", turnId: "t-shimmer", channel: "cli", outcome: "completed" });
+      host.emit({ type: "state_changed", prev: "running", next: "ready" });
+      clock.advance(60);
+      await testSetup.renderOnce();
+
+      const collapsedAfterReply = testSetup.captureCharFrame();
+      expect(collapsedAfterReply).not.toContain("思考过程");
+      expect(collapsedAfterReply).not.toContain("整理参考链接");
+
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      const expandedWithThinking = testSetup.captureCharFrame();
+      expect(expandedWithThinking).toContain("│ 思考过程");
+      expect(expandedWithThinking).toContain("整理参考链接");
+      const expandedThinkRow = expandedWithThinking
+        .split("\n")
+        .findIndex((l) => l.includes("整理参考链接"));
+      expect(expandedThinkRow).toBeGreaterThanOrEqual(0);
+      const expandedThinkSpans = testSetup.captureSpans().lines[expandedThinkRow]?.spans ?? [];
+      expect(expandedThinkSpans.every((s) => (s.attributes & TextAttributes.ITALIC) === 0)).toBe(
+        true,
+      );
+
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).not.toContain("│ 思考过程");
+      const thinkMsg = app.getState().messages.find((m) => m.kind === "thinking");
+      expect(thinkMsg).toBeDefined();
+      if (thinkMsg) {
+        expect(testSetup.renderer.root.findDescendantById(`${thinkMsg.id}-head`)).toBeUndefined();
+      }
+
+      const linkLines = testSetup.captureCharFrame().split("\n");
+      const linkRow = linkLines.findIndex((l) => l.includes("apnews.com/article/demo-1"));
+      expect(linkRow).toBeGreaterThanOrEqual(0);
+
+      const findSpanForText = (needle: string) => {
+        const line = testSetup.captureSpans().lines[linkRow];
+        if (!line) return null;
+        return line.spans.find((s) => s.text.includes(needle)) ?? null;
+      };
+      const bareLinkSpan = findSpanForText("apnews.com/article/demo-1");
+      expect(bareLinkSpan).not.toBeNull();
+      expect(bareLinkSpan!.fg.b).toBeGreaterThan(bareLinkSpan!.fg.r + 0.15);
+      expect(bareLinkSpan!.attributes & TextAttributes.UNDERLINE).toBe(TextAttributes.UNDERLINE);
+
+      const mdLinkSpan = findSpanForText("官方");
+      expect(mdLinkSpan).not.toBeNull();
+      expect(mdLinkSpan!.fg.b).toBeGreaterThan(mdLinkSpan!.fg.r + 0.15);
+      expect(mdLinkSpan!.attributes & TextAttributes.UNDERLINE).toBe(TextAttributes.UNDERLINE);
+
+      const fileSpan = findSpanForText("src/index.ts");
+      if (fileSpan) {
+        expect(fileSpan.attributes & TextAttributes.UNDERLINE).toBe(0);
+      }
+
+      const findSpanColForText = (needle: string): number => {
+        const line = testSetup.captureSpans().lines[linkRow];
+        if (!line) return -1;
+        let col = 0;
+        for (const s of line.spans) {
+          if (s.text.includes(needle)) return col;
+          col += s.width;
+        }
+        return -1;
+      };
+      const bareCol = findSpanColForText("apnews.com/article/demo-1");
+      expect(bareCol).toBeGreaterThanOrEqual(0);
+      await testSetup.mockMouse.click(bareCol + 2, linkRow, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(30);
+      expect(mockPlat.openedUrls).toContain("https://apnews.com/article/demo-1");
+
+      const mdCol = findSpanColForText("官方");
+      expect(mdCol).toBeGreaterThanOrEqual(0);
+      await testSetup.mockMouse.click(mdCol, linkRow, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(30);
+      expect(mockPlat.openedUrls).toContain("https://github.com/org");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("降动效启动期间收到通知后回放 65 条历史仍按最近 30 条切片不绕过窗口化", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    for (let i = 1; i <= 65; i++) {
+      host.history.push({
+        id: `pre-note-msg-${i}`,
+        seq: i,
+        parentId: i === 1 ? null : `pre-note-msg-${i - 1}`,
+        ts: "2026-11-27T00:00:00.000Z",
+        type: "assistant_message",
+        content: `WIN_ENTRY_${i}`,
+        stopReason: "stop",
+      });
+    }
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+      onBeforeStartHost: () => {
+        host.emit({
+          type: "notification",
+          notification: {
+            source: "mcp",
+            level: "warning",
+            title: "连接失败",
+            body: "启动期告警",
+          },
+        });
+      },
+    });
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+      const scrollBox = testSetup.renderer.root.findDescendantById("tui-stream");
+      const children = scrollBox?.getChildren() ?? [];
+      expect(children.length).toBe(31);
+      expect(children[0]?.id).toBe("tui-load-older-box");
+
+      host.status = "running";
+      host.emit({ type: "state_changed", prev: "ready", next: "running" });
+      host.emit({ type: "turn_started", turnId: "t-reduced-timer", channel: "cli" });
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("⠋ 思考中 · 0s");
+      clock.advance(2100);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("⠋ 思考中 · 2s");
     } finally {
       await app.dispose();
       testSetup.renderer.destroy();

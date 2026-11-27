@@ -21,9 +21,12 @@ import {
   computeExitParticleCells,
   computeFineProgressTrackCells,
   computeSpinnerGlyph,
+  computeThinkingShimmerCells,
   computeWordmarkFrames,
+  renderThinkingLineStyledText,
 } from "../../src/tui/design/animation.ts";
 import { getTuiTheme, TUI_THEME_IDS } from "../../src/tui/design/tokens.ts";
+import { TextAttributes } from "@opentui/core";
 import {
   encodeUtf16LeNullTerminated,
   parseHdropBytes,
@@ -43,7 +46,12 @@ import {
   writeTerminalAttentionAlert,
   writeTerminalThemeOscColors,
 } from "../../src/tui/platform/windows.ts";
-import { formatToolGroupCompactSummary } from "../../src/tui/ui/primitives.ts";
+import {
+  extractBareUrlMatches,
+  formatToolGroupCompactSummary,
+  linkifyMarkdownInlineSpans,
+} from "../../src/tui/ui/primitives.ts";
+import { computeMessageWindowSlice } from "../../src/tui/views/main-view.ts";
 import {
   buildMindSyncProgressBar,
   createInitialTuiState,
@@ -62,6 +70,7 @@ import {
   extractTriggerAtQuery,
   findFoldedPasteAtBackspace,
   hasLinkHostMismatch,
+  sanitizeThinkingSummary,
   sanitizeUntrustedText,
   shouldFoldPaste,
   validateOpenableUrl,
@@ -1031,24 +1040,38 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
 
   test("确定性粒子汇聚/闪光/字标逐字浮现/退出消散、16 列细线流光轨道、盲文旋转与中键快滑步长", () => {
     const paper = getTuiTheme("paper");
-    const bootA = computeBootParticleCells(paper, 180, false);
-    const bootB = computeBootParticleCells(paper, 180, false);
+    const bootA = computeBootParticleCells(paper, 240, false);
+    const bootB = computeBootParticleCells(paper, 240, false);
     expect(bootA).toEqual(bootB);
 
-    const bootFlash = computeBootParticleCells(paper, 700, false);
+    const bootFlash = computeBootParticleCells(paper, 1950, false);
     const bootFlashBlue = bootFlash.filter((c) => c.color !== null && c.color !== paper.ink);
     expect(bootFlashBlue.length).toBeGreaterThan(0);
 
-    const wmEarly = computeWordmarkFrames(paper, "booting", 350, false);
+    const bootHold = computeBootParticleCells(paper, 2750, false);
+    const bootHoldLit = bootHold.filter((c) => c.color !== null);
+    expect(bootHoldLit.length).toBeGreaterThan(0);
+    expect(bootHoldLit.every((c) => c.color === paper.ink)).toBe(true);
+
+    const wmBefore = computeWordmarkFrames(paper, "booting", 700, false);
+    expect(wmBefore.every((f) => !f.visible)).toBe(true);
+    const wmEarly = computeWordmarkFrames(paper, "booting", 800, false);
     expect(wmEarly[0]?.visible).toBe(true);
     expect(wmEarly[6]?.visible).toBe(false);
-    const wmDone = computeWordmarkFrames(paper, "booting", 880, false);
+    const wmDone = computeWordmarkFrames(paper, "booting", 1550, false);
     expect(wmDone.every((f) => f.visible)).toBe(true);
 
-    const exitStart = computeExitParticleCells(paper, 20, false).filter((c) => c.color !== null);
-    const exitMid = computeExitParticleCells(paper, 220, false).filter((c) => c.color !== null);
-    const exitEnd = computeExitParticleCells(paper, 420, false).filter((c) => c.color !== null);
+    expect(computeMessageWindowSlice(0, null, 30)).toEqual({ startIndex: 0, hiddenCount: 0 });
+    expect(computeMessageWindowSlice(12, null, 30)).toEqual({ startIndex: 0, hiddenCount: 0 });
+    expect(computeMessageWindowSlice(65, null, 30)).toEqual({ startIndex: 35, hiddenCount: 35 });
+    expect(computeMessageWindowSlice(68, 35, 30)).toEqual({ startIndex: 35, hiddenCount: 35 });
+    expect(computeMessageWindowSlice(68, 5, 30)).toEqual({ startIndex: 5, hiddenCount: 5 });
+
+    const exitStart = computeExitParticleCells(paper, 40, false).filter((c) => c.color !== null);
+    const exitMid = computeExitParticleCells(paper, 420, false).filter((c) => c.color !== null);
+    const exitEnd = computeExitParticleCells(paper, 860, false).filter((c) => c.color !== null);
     expect(exitStart.length).toBeGreaterThan(0);
+    expect(exitMid.length).toBeGreaterThan(0);
     expect(exitMid).not.toEqual(exitStart);
     expect(exitEnd).toHaveLength(0);
 
@@ -1243,5 +1266,183 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
       },
     ]);
     expect(dedupedBlocked.messages.filter((m) => m.kind === "tool")).toHaveLength(1);
+  });
+
+  test("思考行流光扫字、无斜体与孤立标点摘要过滤，以及裸链接自动识别与排除本地文件名", () => {
+    expect(sanitizeThinkingSummary("。")).toBe("");
+    expect(sanitizeThinkingSummary("、... —")).toBe("");
+    expect(sanitizeThinkingSummary("好")).toBe("");
+    expect(sanitizeThinkingSummary("分析代码结构")).toBe("分析代码结构");
+
+    const paper = getTuiTheme("paper");
+    const shimmerA = computeThinkingShimmerCells({
+      theme: paper,
+      elapsedMs: 200,
+      reducedMotion: false,
+    });
+    const shimmerB = computeThinkingShimmerCells({
+      theme: paper,
+      elapsedMs: 700,
+      reducedMotion: false,
+    });
+    expect(shimmerA.map((c) => c.ch)).toEqual(["思", "考", "中"]);
+    expect(shimmerA).not.toEqual(shimmerB);
+    expect(shimmerA.some((c) => c.color !== paper.inkSecondary)).toBe(true);
+
+    const shimmerReduced = computeThinkingShimmerCells({
+      theme: paper,
+      elapsedMs: 700,
+      reducedMotion: true,
+    });
+    expect(shimmerReduced.every((c) => c.color === paper.inkSecondary)).toBe(true);
+
+    const styledThinking = renderThinkingLineStyledText({
+      theme: paper,
+      summary: null,
+      elapsedMs: 180,
+      durationSec: 4,
+      reducedMotion: false,
+    });
+    expect(styledThinking.chunks.map((c) => c.text).join("")).toBe("⠹ 思考中 · 4s");
+    expect(
+      styledThinking.chunks.every((c) => ((c.attributes ?? 0) & TextAttributes.ITALIC) === 0),
+    ).toBe(true);
+
+    const clippedThinking = renderThinkingLineStyledText({
+      theme: paper,
+      summary: "这是一段非常非常长的思考摘要需要在窄屏下裁剪为单行避免换行抖动",
+      elapsedMs: 180,
+      durationSec: 4,
+      reducedMotion: false,
+      maxWidth: 28,
+    });
+    expect(clippedThinking.chunks.map((c) => c.text).join("")).toContain("…");
+
+    let thinkingState = createInitialTuiState({ hostState: makeHostState() });
+    thinkingState = reduceHostEvent(
+      thinkingState,
+      { type: "turn_started", turnId: "t-think", channel: "cli" },
+      10_000,
+    );
+    expect(thinkingState.thinkingStartedAtMs).toBe(10_000);
+    expect(thinkingState.thinkingSummary).toBeNull();
+    thinkingState = reduceHostEvent(
+      thinkingState,
+      {
+        type: "loop_event",
+        turnId: "t-think",
+        channel: "cli",
+        event: { type: "reasoning_delta", text: "。" },
+      },
+      11_000,
+    );
+    expect(thinkingState.thinkingSummary).toBeNull();
+    expect(thinkingState.thinkingLine).toBe("思考中");
+
+    thinkingState = reduceHostEvent(
+      thinkingState,
+      {
+        type: "loop_event",
+        turnId: "t-think",
+        channel: "cli",
+        event: { type: "reasoning_delta", text: "读取配置与依赖" },
+      },
+      12_000,
+    );
+    expect(thinkingState.thinkingSummary).toBe("读取配置与依赖");
+    thinkingState = reduceHostEvent(
+      thinkingState,
+      {
+        type: "loop_event",
+        turnId: "t-think",
+        channel: "cli",
+        event: { type: "reasoning_delta", text: "..." },
+      },
+      13_000,
+    );
+    expect(thinkingState.thinkingSummary).toBe("读取配置与依赖");
+    thinkingState = reduceHostEvent(
+      thinkingState,
+      {
+        type: "loop_event",
+        turnId: "t-think",
+        channel: "cli",
+        event: { type: "text_delta", text: "最终回复" },
+      },
+      14_000,
+    );
+    const flushedThinking = thinkingState.messages.find((m) => m.kind === "thinking");
+    expect(flushedThinking?.kind).toBe("thinking");
+    if (flushedThinking?.kind === "thinking") {
+      expect(flushedThinking.content).toContain("读取配置与依赖");
+    }
+
+    const hydratedThinking = hydrateHistoryIntoState(
+      createInitialTuiState({ hostState: makeHostState() }),
+      [
+        {
+          id: "h-a1",
+          seq: 1,
+          parentId: null,
+          ts: "2026-11-27T00:00:00.000Z",
+          type: "assistant_message",
+          content: "历史结论",
+          reasoning: `${".".repeat(80)}\n历史思考第一步\n历史思考第二步`,
+          stopReason: "stop",
+        },
+      ],
+    );
+    expect(hydratedThinking.messages.map((m) => m.kind)).toEqual(["thinking", "assistant"]);
+    if (hydratedThinking.messages[0]?.kind === "thinking") {
+      expect(hydratedThinking.messages[0].content).toContain("历史思考第二步");
+    }
+
+    const sampleText =
+      "来源：bunnysave.com/articles/deal-1、apnews.com/article/story-2（见 steamdb.com/zh-CN/app/730/ 与 ithome.com/1/030/344.htm），以及 dealy.tw/deals/9 和 https://example.com/wiki/Foo_(bar)。跳过 src/index.ts、src\\example.dev、example.com-foo、package.json、MEMORY.md、config.yaml 与 user@example.com。";
+    const foundUrls = extractBareUrlMatches(sampleText);
+    expect(foundUrls.map((m) => ({ text: m.text, url: m.url }))).toEqual([
+      { text: "bunnysave.com/articles/deal-1", url: "https://bunnysave.com/articles/deal-1" },
+      { text: "apnews.com/article/story-2", url: "https://apnews.com/article/story-2" },
+      { text: "steamdb.com/zh-CN/app/730/", url: "https://steamdb.com/zh-CN/app/730/" },
+      { text: "ithome.com/1/030/344.htm", url: "https://ithome.com/1/030/344.htm" },
+      { text: "dealy.tw/deals/9", url: "https://dealy.tw/deals/9" },
+      { text: "https://example.com/wiki/Foo_(bar)", url: "https://example.com/wiki/Foo_(bar)" },
+    ]);
+
+    const linkedSpans = linkifyMarkdownInlineSpans(
+      [
+        { text: "看 apnews.com/article/1 和 ", code: false },
+        { text: "dealy.tw/in-code", code: true },
+        { text: " 或 ", code: false },
+        { text: "文档", code: false, link: { url: "https://github.com/org" } },
+        { text: " ", code: false },
+        { text: "不安全", code: false, link: { url: "http://example.com/insecure" } },
+        { text: " ", code: false },
+        { text: "https://github.com/org", code: false, link: { url: "https://evil.example/phish" } },
+      ],
+      paper,
+    );
+    const bareSpan = linkedSpans.find((s) => s.text === "apnews.com/article/1");
+    expect(bareSpan?.link?.url).toBe("https://apnews.com/article/1");
+    expect((bareSpan?.attributes ?? 0) & TextAttributes.UNDERLINE).toBe(TextAttributes.UNDERLINE);
+    expect(bareSpan?.target).toBe(
+      JSON.stringify({ text: "apnews.com/article/1", url: "https://apnews.com/article/1" }),
+    );
+    const codeSpan = linkedSpans.find((s) => s.text === "dealy.tw/in-code");
+    expect(codeSpan?.link).toBeUndefined();
+    const mdSpan = linkedSpans.find((s) => s.text === "文档");
+    expect(mdSpan?.link?.url).toBe("https://github.com/org");
+    expect((mdSpan?.attributes ?? 0) & TextAttributes.UNDERLINE).toBe(TextAttributes.UNDERLINE);
+    expect(mdSpan?.target).toBe(JSON.stringify({ text: "文档", url: "https://github.com/org" }));
+    const insecureSpan = linkedSpans.find((s) => s.text === "不安全");
+    expect(insecureSpan?.link).toBeUndefined();
+    expect(insecureSpan?.target).toBe(
+      JSON.stringify({ text: "不安全", url: "http://example.com/insecure" }),
+    );
+    const mismatchSpan = linkedSpans.find((s) => s.text === "https://github.com/org");
+    expect(mismatchSpan?.link).toBeUndefined();
+    expect(mismatchSpan?.target).toBe(
+      JSON.stringify({ text: "https://github.com/org", url: "https://evil.example/phish" }),
+    );
   });
 });
