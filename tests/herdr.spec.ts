@@ -3642,4 +3642,254 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("v0.1.21 blocked 状态携带 kind=permission/question/auth 时全路径稳定解析为 blocked 并放行 herdr_respond_blocked", async () => {
+    for (const kind of ["permission", "question", "auth"] as const) {
+      const parsed = parseHerdrTerminalInfo({
+        address: "t6q",
+        argv: ["codex", "--no-daemon"],
+        cwd: "D:\\Projects\\blog",
+        state: "live",
+        status: { app: "codex", state: "blocked", kind, msg: `need ${kind}` },
+        turn: 5,
+        created_ms: 10_000,
+        labels: {},
+      });
+      expect(parsed?.status).toBe("blocked");
+      expect(parsed?.agent).toBe("codex");
+      expect(parsed?.statusMessage).toBe(`need ${kind}`);
+
+      const directEv = parseHerdrEventNotification("event", {
+        type: "status",
+        seq: 201,
+        terminal: "t6q",
+        data: { app: "codex", state: "blocked", kind, msg: `prompt ${kind}` },
+      });
+      expect(directEv).toEqual({
+        type: "terminal_status",
+        address: "t6q",
+        status: "blocked",
+        message: `prompt ${kind}`,
+        app: "codex",
+      });
+
+      const nestedEv = parseHerdrEventNotification("event", {
+        type: "terminal.status",
+        terminal: "t6q",
+        data: { status: { app: "codex", state: "blocked", kind, msg: `nested ${kind}` } },
+      });
+      expect(nestedEv).toEqual({
+        type: "terminal_status",
+        address: "t6q",
+        status: "blocked",
+        message: `nested ${kind}`,
+        app: "codex",
+      });
+    }
+
+    const stringWithMetaEv = parseHerdrEventNotification("event", {
+      type: "terminal.status",
+      terminal: "t6q",
+      data: { status: "blocked", app: "codex", msg: "Allow edit?" },
+    });
+    expect(stringWithMetaEv).toEqual({
+      type: "terminal_status",
+      address: "t6q",
+      status: "blocked",
+      message: "Allow edit?",
+      app: "codex",
+    });
+
+    const topLevelEv = parseHerdrEventNotification("event", {
+      type: "status",
+      terminal: "t6q",
+      state: "blocked",
+      kind: "permission",
+      app: "codex",
+    });
+    expect(topLevelEv).toEqual({
+      type: "terminal_status",
+      address: "t6q",
+      status: "blocked",
+      app: "codex",
+    });
+
+    const mixedStatusPayload = {
+      state: "blocked",
+      kind: "permission",
+      status: "working",
+      app: "codex",
+      msg: "Approve?",
+    };
+    expect(
+      parseHerdrTerminalInfo({
+        address: "t6q",
+        state: "live",
+        status: mixedStatusPayload,
+        created_ms: 10_000,
+      })?.status,
+    ).toBe("blocked");
+    expect(
+      parseHerdrEventNotification("event", {
+        type: "status",
+        terminal: "t6q",
+        data: mixedStatusPayload,
+      }),
+    ).toEqual({
+      type: "terminal_status",
+      address: "t6q",
+      status: "blocked",
+      message: "Approve?",
+      app: "codex",
+    });
+    expect(
+      parseHerdrEventNotification("event", {
+        type: "status",
+        terminal: "t6q",
+        data: { status: { status: mixedStatusPayload } },
+      }),
+    ).toEqual({
+      type: "terminal_status",
+      address: "t6q",
+      status: "blocked",
+      message: "Approve?",
+      app: "codex",
+    });
+    expect(
+      parseHerdrEventNotification("event", {
+        type: "status",
+        terminal: "t6q",
+        data: { state: "blocked", status: null, app: "codex" },
+      }),
+    ).toEqual({
+      type: "terminal_status",
+      address: "t6q",
+      status: "blocked",
+      app: "codex",
+    });
+    let deeplyNested: Record<string, unknown> = { state: "blocked" };
+    for (let i = 0; i < 20; i++) {
+      deeplyNested = { status: deeplyNested };
+    }
+    expect(
+      parseHerdrEventNotification("event", {
+        type: "status",
+        terminal: "t6q",
+        data: deeplyNested,
+      }),
+    ).toBeNull();
+
+    const snapshotEv = parseHerdrEventNotification("event", {
+      type: "snapshot",
+      terminals: [
+        {
+          address: "t6q",
+          argv: ["codex", "--no-daemon"],
+          cwd: "D:\\Projects\\blog",
+          state: "live",
+          status: { app: "codex", state: "blocked", kind: "auth" },
+          turn: 5,
+          created_ms: 10_000,
+          labels: {},
+        },
+      ],
+    });
+    expect(snapshotEv?.type).toBe("snapshot");
+    if (snapshotEv?.type === "snapshot") {
+      expect(snapshotEv.terminals[0]?.status).toBe("blocked");
+      expect(snapshotEv.terminals[0]?.agent).toBe("codex");
+    }
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-blocked-kind-"));
+    try {
+      const blockedTerm = parseHerdrTerminalInfo({
+        address: "t6q",
+        argv: ["codex", "--no-daemon"],
+        cwd: tmpDir,
+        state: "live",
+        status: { app: "codex", state: "blocked", kind: "permission" },
+        turn: 5,
+        created_ms: 10_000,
+        labels: {},
+      });
+      expect(blockedTerm).not.toBeNull();
+      expect(blockedTerm?.status).toBe("blocked");
+
+      const core = new MockHerdrCoreBackend();
+      core.terminals.set("t6q", blockedTerm!);
+      const promptScreen = "Allow codex to run bun test? [y/N]";
+      core.screens.set("t6q", promptScreen);
+      const expectedFp = computeScreenFingerprint(promptScreen);
+
+      const { plugin, handle } = createHerdrPluginWithHandle({
+        backend: core,
+        enableAppBridge: false,
+        programsJsonPath: path.join(tmpDir, "missing-programs.json"),
+      });
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("rb-kind-1", HERDR_RESPOND_BLOCKED_TOOL_NAME, {
+              target: "t6q",
+              keys: ["y", "Enter"],
+              promptSummary: "Allow bun test",
+              expectedScreenFingerprint: expectedFp,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("responded")) yield c;
+          })(),
+      ]);
+
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [plugin],
+          permissionPolicy: makePolicy("default"),
+        }),
+      );
+      const { waitTurn } = attachTurnTracker(host);
+      const approvalSub = host.subscribe(
+        (ev) => {
+          if (ev.type === "approval_requested") {
+            approvalSub.resolveApproval?.(ev.approvalId, { decision: "allow" });
+          }
+        },
+        { canApprove: true, approverId: "test-approver" },
+      );
+
+      await host.start();
+      expect(handle.getSnapshot().terminals.find((t) => t.address === "t6q")?.status).toBe("blocked");
+
+      const blockedView = await handle.readBlockedPrompt("t6q");
+      expect(blockedView.blocked).toBe(true);
+      expect(blockedView.screenFingerprint).toBe(expectedFp);
+
+      const receipt = await host.sendMessage({ text: "帮我同意 t6q 的权限弹窗", channel: "tui" });
+      await waitTurn(receipt.turnId);
+      const history = await host.getFullHistory();
+      const toolRes = history.find(
+        (e): e is ToolResultEvent =>
+          e.type === "tool_result" && e.toolName === HERDR_RESPOND_BLOCKED_TOOL_NAME,
+      );
+      expect(toolRes).toMatchObject({ isError: false });
+      expect(core.keysCalls).toEqual([{ terminal: "t6q", keys: ["y", "Enter"] }]);
+
+      const directRes = await handle.respondBlocked("t6q", {
+        keys: ["1", "Enter"],
+        expectedScreenFingerprint: expectedFp,
+        expectedTerminalInstanceId: blockedView.terminalInstanceId,
+      });
+      expect(directRes.responded).toBe(true);
+      expect(core.keysCalls).toHaveLength(2);
+
+      approvalSub.unsubscribe();
+      await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

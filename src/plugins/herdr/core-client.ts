@@ -346,18 +346,21 @@ export function resolveTrustedExecutable(explicitPath: string | undefined, candi
   return null;
 }
 
-function parseAgentStatus(raw: unknown): HerdrAgentStatus | undefined {
+function parseAgentStatus(raw: unknown, depth = 0): HerdrAgentStatus | undefined {
   if (raw === "idle" || raw === "working" || raw === "done" || raw === "blocked" || raw === "error") {
     return raw;
   }
-  if (isPlainRecord(raw)) {
-    const kind = raw["status"] ?? raw["kind"] ?? raw["state"];
-    return parseAgentStatus(kind);
+  if (depth < 4 && isPlainRecord(raw)) {
+    return (
+      parseAgentStatus(raw["state"], depth + 1) ??
+      parseAgentStatus(raw["status"], depth + 1) ??
+      parseAgentStatus(raw["kind"], depth + 1)
+    );
   }
   return undefined;
 }
 
-function parseStatusMessage(raw: unknown): string | undefined {
+function parseStatusMessage(raw: unknown, depth = 0): string | undefined {
   if (!isPlainRecord(raw)) return undefined;
   const candidate =
     typeof raw["msg"] === "string"
@@ -368,12 +371,19 @@ function parseStatusMessage(raw: unknown): string | undefined {
   if (candidate !== undefined && candidate.trim().length > 0) {
     return candidate.trim();
   }
+  if (depth < 4 && isPlainRecord(raw["status"])) {
+    return parseStatusMessage(raw["status"], depth + 1);
+  }
   return undefined;
 }
 
-function parseStatusApp(raw: unknown): string | undefined {
-  if (isPlainRecord(raw) && typeof raw["app"] === "string" && raw["app"].trim().length > 0) {
+function parseStatusApp(raw: unknown, depth = 0): string | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  if (typeof raw["app"] === "string" && raw["app"].trim().length > 0) {
     return raw["app"].trim();
+  }
+  if (depth < 4 && isPlainRecord(raw["status"])) {
+    return parseStatusApp(raw["status"], depth + 1);
   }
   return undefined;
 }
@@ -582,23 +592,19 @@ export function parseHerdrEventNotification(method: string, params: unknown): He
 
   if (eventType === "status" || eventType === "terminal.status") {
     if (!address) return null;
-    const isExplicitClear =
-      ("data" in params && params["data"] === null) ||
-      (data !== undefined && "status" in data && data["status"] === null) ||
-      (data === undefined && "status" in params && params["status"] === null);
-    if (isExplicitClear) {
+    if ("data" in params && params["data"] === null) {
       return { type: "terminal_status", address, status: null };
     }
-    const rawStatus =
-      data !== undefined
-        ? data["status"] !== undefined
-          ? data["status"]
-          : data
-        : params["status"];
-    const status = parseAgentStatus(rawStatus);
-    if (!status) return null;
-    const message = parseStatusMessage(rawStatus);
-    const app = parseStatusApp(rawStatus);
+    const statusSource = data ?? params;
+    const status = parseAgentStatus(statusSource);
+    if (!status) {
+      const isExplicitClear =
+        (data !== undefined && "status" in data && data["status"] === null) ||
+        (data === undefined && "status" in params && params["status"] === null);
+      return isExplicitClear ? { type: "terminal_status", address, status: null } : null;
+    }
+    const message = parseStatusMessage(statusSource) ?? parseStatusMessage(params);
+    const app = parseStatusApp(statusSource) ?? parseStatusApp(params);
     return {
       type: "terminal_status",
       address,
