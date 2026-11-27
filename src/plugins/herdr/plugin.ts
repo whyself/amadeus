@@ -30,6 +30,7 @@ import {
 import {
   DEFAULT_RECONNECT_BASE_MS,
   DEFAULT_RECONNECT_MAX_MS,
+  DEFAULT_WAIT_START_GRACE_MS,
   DEFAULT_WAIT_TIMEOUT_MS,
   HERDR_AGENT_EXITED_TOPIC,
   HERDR_AGENT_STATUS_CHANGED_TOPIC,
@@ -405,8 +406,33 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
   const lastDoneNotifyAt = new Map<string, number>();
   const terminalQueues = new Map<string, Promise<void>>();
   const putSnapshotBindings = new Map<string, VerifiedPutFileSnapshot>();
+  const recentSendMarkers = new Map<
+    string,
+    { readonly instanceId: string; readonly turnAtSend: number; readonly sentAtMs: number }
+  >();
   const waiters = new Set<() => void>();
+  const waitStartGraceMs = Math.max(
+    0,
+    Math.floor(options.waitStartGraceMs ?? DEFAULT_WAIT_START_GRACE_MS),
+  );
   let updatedAtMs = now().getTime();
+
+  const recordRecentSend = (term: HerdrTerminalInfo): void => {
+    recentSendMarkers.set(term.address, {
+      instanceId: buildTerminalInstanceId(term),
+      turnAtSend: term.turn,
+      sentAtMs: now().getTime(),
+    });
+  };
+
+  const deleteRecentSendIfSame = (
+    address: string,
+    expected: { readonly instanceId: string; readonly turnAtSend: number; readonly sentAtMs: number },
+  ): void => {
+    if (recentSendMarkers.get(address) === expected) {
+      recentSendMarkers.delete(address);
+    }
+  };
 
   const notifyWaiters = (): void => {
     for (const wake of waiters) {
@@ -944,6 +970,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
                 ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
               };
           terminals.set(event.address, updated);
+          recentSendMarkers.delete(event.address);
           transcriptMapper.invalidateTerminal(event.address);
           updatedAtMs = now().getTime();
           const managed = updated.labels["amadeus.managed"] === "true";
@@ -996,6 +1023,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         realtimeTouchedAddresses.add(event.address);
         realtimeRemovedAddresses.add(event.address);
         terminals.delete(event.address);
+        recentSendMarkers.delete(event.address);
         transcriptMapper.invalidateTerminal(event.address);
         updatedAtMs = now().getTime();
         emitTopologyChanged(gen);
@@ -1211,6 +1239,9 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         },
         signal,
       );
+      if (sendResult.sent) {
+        recordRecentSend(fresh);
+      }
       if (sendResult.sent && (text.includes("\n") || fresh.agent === "codex")) {
         const probe = extractSendTrailingProbe(text);
         if (probe.length > 0) {
@@ -1697,7 +1728,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     {
       name: HERDR_WAIT_AGENT_TOOL_NAME,
       description:
-        "Wait for a single agent to leave 'working' state (or exit), or wait for a group of Amadeus-managed agents (mode='any' | 'all') driven by real-time events.",
+        "Wait for a single agent to leave 'working' state (or exit), or wait for a group of Amadeus-managed agents (mode='any' | 'all') driven by real-time events. Automatically guards against immediate post-send startup lag; optional afterTurn applies as a shared baseline turn across target(s) while blocked/error/exited always settle immediately.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1705,6 +1736,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
           targets: { type: "array", items: { type: "string" } },
           mode: { type: "string", enum: ["any", "all"] },
           timeoutMs: { type: "number" },
+          afterTurn: { type: "integer", minimum: 0 },
         },
       },
       riskLevel: "read_only",
@@ -1715,6 +1747,14 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         }
         const rawTimeout = typeof args["timeoutMs"] === "number" ? args["timeoutMs"] : DEFAULT_WAIT_TIMEOUT_MS;
         const timeoutMs = Math.max(500, Math.min(MAX_WAIT_TIMEOUT_MS, Math.floor(rawTimeout)));
+        const rawAfterTurn = args["afterTurn"];
+        let afterTurn: number | undefined;
+        if (rawAfterTurn !== undefined) {
+          if (typeof rawAfterTurn !== "number" || !Number.isInteger(rawAfterTurn) || rawAfterTurn < 0) {
+            throw new Error("afterTurn must be a non-negative integer.");
+          }
+          afterTurn = rawAfterTurn;
+        }
         const mode = args["mode"] === "all" ? "all" : "any";
         let targetAddrs: string[] = [];
         if (typeof args["target"] === "string" && args["target"].trim().length > 0) {
@@ -1739,10 +1779,51 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
           return JSON.stringify({ done: true, reason: "no_matching_terminals", terminals: [] });
         }
 
+        const waitStartedAtMs = now().getTime();
+        const waitDeadlineMs = waitStartedAtMs + timeoutMs;
         const initialInstances = new Map<string, string>();
+        const pendingGraceDeadlines = new Map<
+          string,
+          {
+            readonly marker: {
+              readonly instanceId: string;
+              readonly turnAtSend: number;
+              readonly sentAtMs: number;
+            };
+            readonly deadlineMs: number;
+          }
+        >();
+
         for (const addr of targetAddrs) {
           const t = terminals.get(addr);
-          if (t) initialInstances.set(addr, buildTerminalInstanceId(t));
+          if (!t) continue;
+          const instId = buildTerminalInstanceId(t);
+          initialInstances.set(addr, instId);
+          const marker = recentSendMarkers.get(addr);
+          if (t.status === "working") {
+            if (marker && marker.instanceId === instId) {
+              deleteRecentSendIfSame(addr, marker);
+            }
+            continue;
+          }
+          if (afterTurn !== undefined) continue;
+          if (!marker || marker.instanceId !== instId) continue;
+          const graceDeadlineMs = marker.sentAtMs + waitStartGraceMs;
+          if (
+            t.state === "live" &&
+            t.turn <= marker.turnAtSend &&
+            t.status !== "blocked" &&
+            t.status !== "error" &&
+            waitStartGraceMs > 0 &&
+            waitStartedAtMs < graceDeadlineMs
+          ) {
+            pendingGraceDeadlines.set(addr, {
+              marker,
+              deadlineMs: graceDeadlineMs,
+            });
+          } else {
+            deleteRecentSendIfSame(addr, marker);
+          }
         }
 
         const isTerminalSettled = (addr: string): boolean => {
@@ -1751,7 +1832,37 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
           const initInst = initialInstances.get(addr);
           if (initInst && buildTerminalInstanceId(term) !== initInst) return false;
           if (term.state === "finished") return true;
-          return term.status !== "working";
+          const grace = pendingGraceDeadlines.get(addr);
+          if (term.status === "working") {
+            if (grace) {
+              pendingGraceDeadlines.delete(addr);
+              deleteRecentSendIfSame(addr, grace.marker);
+            }
+            return false;
+          }
+          if (term.status === "blocked" || term.status === "error") {
+            if (grace) {
+              pendingGraceDeadlines.delete(addr);
+              deleteRecentSendIfSame(addr, grace.marker);
+            }
+            return true;
+          }
+          if (afterTurn !== undefined) {
+            return term.turn > afterTurn;
+          }
+          if (grace) {
+            if (term.turn > grace.marker.turnAtSend) {
+              pendingGraceDeadlines.delete(addr);
+              deleteRecentSendIfSame(addr, grace.marker);
+              return true;
+            }
+            if (now().getTime() < grace.deadlineMs) {
+              return false;
+            }
+            pendingGraceDeadlines.delete(addr);
+            deleteRecentSendIfSame(addr, grace.marker);
+          }
+          return true;
         };
 
         const isTerminalMissingOrReplaced = (addr: string): boolean => {
@@ -1774,10 +1885,14 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         if (connected && !checkCondition() && !checkInterruptedByMissing()) {
           await new Promise<void>((resolve) => {
             let done = false;
+            const graceTimers: Array<ReturnType<typeof setTimeout>> = [];
             const finish = (): void => {
               if (done) return;
               done = true;
               clearTimeout(timer);
+              for (const gt of graceTimers) {
+                clearTimeout(gt);
+              }
               waiters.delete(onUpdate);
               ctx.signal.removeEventListener("abort", finish);
               resolve();
@@ -1786,6 +1901,12 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
               if (!connected || checkCondition() || checkInterruptedByMissing()) finish();
             };
             const timer = setTimeout(finish, timeoutMs);
+            for (const grace of pendingGraceDeadlines.values()) {
+              if (grace.deadlineMs < waitDeadlineMs) {
+                const delay = Math.max(0, grace.deadlineMs - now().getTime());
+                graceTimers.push(setTimeout(onUpdate, delay));
+              }
+            }
             waiters.add(onUpdate);
             ctx.signal.addEventListener("abort", finish, { once: true });
           });
@@ -2027,6 +2148,9 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
             sent: runRes.firstMessage?.sent ?? "unknown",
             ...(runRes.firstMessage?.reason ? { reason: runRes.firstMessage.reason } : {}),
           };
+          if (firstTask.sent === true && runRes.terminal) {
+            recordRecentSend(runRes.terminal);
+          }
         } else if (!plan.usesCoreTemplateFirstMessage && task) {
           try {
             const verified = await verifyLiveControlledAgent(runRes.address, ctx.signal);
@@ -2034,6 +2158,9 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
               { terminal: verified.address, text: task, force: false, waitMs: 10_000 },
               ctx.signal,
             );
+            if (sendRes.sent) {
+              recordRecentSend(verified);
+            }
             firstTask = {
               sent: sendRes.sent,
               ...(sendRes.reason ? { reason: sendRes.reason } : {}),
@@ -2451,6 +2578,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         unsubCoreDisconnect?.();
         unsubCoreDisconnect = null;
         putSnapshotBindings.clear();
+        recentSendMarkers.clear();
         transcriptMapper.clearCache();
         notifyWaiters();
         await Promise.race([

@@ -3892,4 +3892,297 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("herdr_wait_agent：防发消息后 0ms 抢跑竞态、起跑宽限期自动收尾与显式 afterTurn 轮次推进", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-wait-race-"));
+    try {
+      const term = parseHerdrTerminalInfo({
+        address: "t-race",
+        argv: ["codex", "--no-daemon"],
+        cwd: tmpDir,
+        state: "live",
+        status: { app: "codex", state: "idle" },
+        turn: 2,
+        created_ms: 10_000,
+        labels: {},
+      })!;
+      const core = new MockHerdrCoreBackend();
+      core.terminals.set("t-race", term);
+
+      const { plugin } = createHerdrPluginWithHandle({
+        backend: core,
+        enableAppBridge: false,
+        enterFallbackDelayMs: 0,
+        waitStartGraceMs: 120,
+        programsJsonPath: path.join(tmpDir, "missing-programs.json"),
+      });
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("send-1", HERDR_SEND_AGENT_TOOL_NAME, {
+              target: "t-race",
+              text: "run quick task",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            setTimeout(() => {
+              const cur = core.terminals.get("t-race")!;
+              core.terminals.set("t-race", { ...cur, status: "working" });
+              core.emit({ type: "terminal_status", address: "t-race", status: "working" });
+            }, 35);
+            setTimeout(() => {
+              const cur = core.terminals.get("t-race")!;
+              core.terminals.set("t-race", { ...cur, status: "done", turn: 3 });
+              core.emit({ type: "terminal_turn", address: "t-race", turn: 3 });
+              core.emit({ type: "terminal_status", address: "t-race", status: "done" });
+            }, 90);
+            for (const c of toolCallChunks("wait-1", HERDR_WAIT_AGENT_TOOL_NAME, {
+              target: "t-race",
+              timeoutMs: 2_000,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("send-2", HERDR_SEND_AGENT_TOOL_NAME, {
+              target: "t-race",
+              text: "noop",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("wait-2", HERDR_WAIT_AGENT_TOOL_NAME, {
+              target: "t-race",
+              timeoutMs: 2_000,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            setTimeout(() => {
+              const cur = core.terminals.get("t-race")!;
+              core.terminals.set("t-race", { ...cur, status: "done", turn: 4 });
+              core.emit({ type: "terminal_turn", address: "t-race", turn: 4 });
+            }, 40);
+            for (const c of toolCallChunks("wait-3", HERDR_WAIT_AGENT_TOOL_NAME, {
+              target: "t-race",
+              afterTurn: 3,
+              timeoutMs: 2_000,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("done")) yield c;
+          })(),
+      ]);
+
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [plugin],
+          permissionPolicy: makePolicy("full_access"),
+        }),
+      );
+      const { waitTurn } = attachTurnTracker(host);
+      await host.start();
+
+      const receipt = await host.sendMessage({ text: "测试 wait 抢跑竞态", channel: "tui" });
+      await waitTurn(receipt.turnId);
+
+      const history = await host.getFullHistory();
+      const waitResults = history.filter(
+        (e): e is ToolResultEvent =>
+          e.type === "tool_result" && e.toolName === HERDR_WAIT_AGENT_TOOL_NAME,
+      );
+      expect(waitResults).toHaveLength(3);
+
+      const res1 = JSON.parse(waitResults[0]!.content) as {
+        readonly settled: boolean;
+        readonly timedOut: boolean;
+        readonly terminals: readonly { readonly status: string; readonly turn: number }[];
+      };
+      expect(res1.settled).toBe(true);
+      expect(res1.timedOut).toBe(false);
+      expect(res1.terminals[0]?.status).toBe("done");
+      expect(res1.terminals[0]?.turn).toBe(3);
+
+      const res2 = JSON.parse(waitResults[1]!.content) as {
+        readonly settled: boolean;
+        readonly timedOut: boolean;
+        readonly terminals: readonly { readonly status: string; readonly turn: number }[];
+      };
+      expect(res2.settled).toBe(true);
+      expect(res2.timedOut).toBe(false);
+      expect(res2.terminals[0]?.turn).toBe(3);
+      expect(waitResults[1]!.durationMs).toBeGreaterThanOrEqual(80);
+      expect(waitResults[1]!.durationMs).toBeLessThan(1_000);
+
+      const res3 = JSON.parse(waitResults[2]!.content) as {
+        readonly settled: boolean;
+        readonly timedOut: boolean;
+        readonly terminals: readonly { readonly status: string; readonly turn: number }[];
+      };
+      expect(res3.settled).toBe(true);
+      expect(res3.timedOut).toBe(false);
+      expect(res3.terminals[0]?.turn).toBe(4);
+
+      await host.stop();
+
+      const core2 = new MockHerdrCoreBackend();
+      core2.terminals.set(
+        "t-lag",
+        parseHerdrTerminalInfo({
+          address: "t-lag",
+          argv: ["codex", "--no-daemon"],
+          cwd: tmpDir,
+          state: "live",
+          status: { app: "codex", state: "idle" },
+          turn: 2,
+          created_ms: 10_000,
+          labels: {},
+        })!,
+      );
+      const { plugin: plugin2, handle: handle2 } = createHerdrPluginWithHandle({
+        backend: core2,
+        enableAppBridge: false,
+        enterFallbackDelayMs: 0,
+        waitStartGraceMs: 900,
+        programsJsonPath: path.join(tmpDir, "missing-programs.json"),
+      });
+      const { provider: provider2 } = createScriptedProvider([
+        () =>
+          (async function* () {
+            core2.terminals.set("t-lag", {
+              ...core2.terminals.get("t-lag")!,
+              turn: 3,
+            });
+            for (const c of toolCallChunks("send-lag", HERDR_SEND_AGENT_TOOL_NAME, {
+              target: "t-lag",
+              text: "stale mirror send",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            setTimeout(() => {
+              const cur = core2.terminals.get("t-lag")!;
+              core2.terminals.set("t-lag", { ...cur, status: "working", turn: 3 });
+              core2.emit({ type: "terminal_status", address: "t-lag", status: "working" });
+            }, 40);
+            setTimeout(() => {
+              const cur = core2.terminals.get("t-lag")!;
+              core2.terminals.set("t-lag", { ...cur, status: "done", turn: 4 });
+              core2.emit({ type: "terminal_turn", address: "t-lag", turn: 4 });
+              core2.emit({ type: "terminal_status", address: "t-lag", status: "done" });
+            }, 90);
+            for (const c of toolCallChunks("wait-lag", HERDR_WAIT_AGENT_TOOL_NAME, {
+              target: "t-lag",
+              timeoutMs: 2_000,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("send-short", HERDR_SEND_AGENT_TOOL_NAME, {
+              target: "t-lag",
+              text: "short timeout send",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            setTimeout(() => {
+              void handle2.sendToAgent("t-lag", "newer send during wait");
+            }, 150);
+            for (const c of toolCallChunks("wait-short", HERDR_WAIT_AGENT_TOOL_NAME, {
+              target: "t-lag",
+              timeoutMs: 500,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            setTimeout(() => {
+              const cur = core2.terminals.get("t-lag")!;
+              core2.terminals.set("t-lag", { ...cur, status: "working", turn: 4 });
+              core2.emit({ type: "terminal_status", address: "t-lag", status: "working" });
+            }, 40);
+            setTimeout(() => {
+              const cur = core2.terminals.get("t-lag")!;
+              core2.terminals.set("t-lag", { ...cur, status: "done", turn: 5 });
+              core2.emit({ type: "terminal_turn", address: "t-lag", turn: 5 });
+              core2.emit({ type: "terminal_status", address: "t-lag", status: "done" });
+            }, 90);
+            for (const c of toolCallChunks("wait-after-new-send", HERDR_WAIT_AGENT_TOOL_NAME, {
+              target: "t-lag",
+              timeoutMs: 2_000,
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("done2")) yield c;
+          })(),
+      ]);
+      const host2 = createDefaultSessionHost(
+        makeHostConfig(path.join(tmpDir, "h2"), provider2, {
+          plugins: [plugin2],
+          permissionPolicy: makePolicy("full_access"),
+        }),
+      );
+      const { waitTurn: waitTurn2 } = attachTurnTracker(host2);
+      await host2.start();
+      const receipt2 = await host2.sendMessage({ text: "测试三项边界", channel: "tui" });
+      await waitTurn2(receipt2.turnId);
+      const history2 = await host2.getFullHistory();
+      const waitResults2 = history2.filter(
+        (e): e is ToolResultEvent =>
+          e.type === "tool_result" && e.toolName === HERDR_WAIT_AGENT_TOOL_NAME,
+      );
+      expect(waitResults2).toHaveLength(3);
+
+      const lagRes = JSON.parse(waitResults2[0]!.content) as {
+        readonly settled: boolean;
+        readonly timedOut: boolean;
+        readonly terminals: readonly { readonly status: string; readonly turn: number }[];
+      };
+      expect(lagRes.settled).toBe(true);
+      expect(lagRes.timedOut).toBe(false);
+      expect(lagRes.terminals[0]?.turn).toBe(4);
+
+      const shortRes = JSON.parse(waitResults2[1]!.content) as {
+        readonly settled: boolean;
+        readonly timedOut: boolean;
+      };
+      expect(shortRes.settled).toBe(false);
+      expect(shortRes.timedOut).toBe(true);
+
+      const preservedRes = JSON.parse(waitResults2[2]!.content) as {
+        readonly settled: boolean;
+        readonly timedOut: boolean;
+        readonly terminals: readonly { readonly status: string; readonly turn: number }[];
+      };
+      expect(preservedRes.settled).toBe(true);
+      expect(preservedRes.timedOut).toBe(false);
+      expect(preservedRes.terminals[0]?.turn).toBe(5);
+
+      await host2.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -22,6 +22,7 @@ export const MAX_PUT_FILE_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_RPC_MAX_FRAME_BYTES = 13 * 1024 * 1024;
 export const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
 export const MAX_WAIT_TIMEOUT_MS = 180_000;
+export const DEFAULT_WAIT_START_GRACE_MS = 3_000;
 export const DEFAULT_FAST_RPC_TIMEOUT_MS = 15_000;
 export const DEFAULT_LONG_RPC_TIMEOUT_MS = 90_000;
 export const DEFAULT_RECONNECT_BASE_MS = 2_000;
@@ -473,6 +474,7 @@ export interface HerdrPluginOptions {
   readonly fastTimeoutMs?: number;
   readonly longTimeoutMs?: number;
   readonly enterFallbackDelayMs?: number;
+  readonly waitStartGraceMs?: number;
   readonly now?: () => Date;
   readonly onError?: (source: string, error: unknown) => void;
 }
