@@ -11,7 +11,6 @@ import {
 import type {
   CliRenderer,
   KeyEvent,
-  MarkdownInlineSpan,
   MouseEvent,
   OptimizedBuffer,
   PasteEvent,
@@ -42,19 +41,22 @@ import { formatMindSyncMessageText, selectFooterViewModel } from "../state/reduc
 import { estimateDisplayWidth, truncateToDisplayColumns } from "../state/sanitize.ts";
 import type { TuiAutoscrollState, TuiMessageItem, TuiState } from "../state/types.ts";
 import {
+  buildRenderableMessageBlocks,
+  buildToolGroupSignature,
+  buildToolGroupStructureSignature,
   createApprovalCardBlock,
   createClickableLinkText,
   createHumanMessageBlock,
+  createStreamMarkdownNode,
   createThinkingDetailBlock,
   createThinkingLineNode,
   createToolGroupBlock,
-  linkifyMarkdownInlineSpans,
   paintEditorImeForeground,
   plainChunk,
   styledLine,
   updateToolGroupBlock,
 } from "../ui/primitives.ts";
-import type { ToolGroupItemView } from "../ui/primitives.ts";
+import type { RenderableMessageBlock } from "../ui/primitives.ts";
 import { HerdrSessionView } from "./herdr-session-view.ts";
 import { MindDocView } from "./mind-doc-view.ts";
 import { buildOverlayRenderable } from "./overlay-view.ts";
@@ -82,14 +84,6 @@ export interface MainViewCallbacks {
   readonly onResetTerminalThemeColors?: () => void;
 }
 
-type RenderableMessageBlock =
-  | Exclude<TuiMessageItem, { readonly kind: "tool" }>
-  | {
-      readonly id: string;
-      readonly kind: "tool_group";
-      readonly items: readonly ToolGroupItemView[];
-    };
-
 export function computeMessageWindowSlice(
   totalBlocks: number,
   currentStartIndex: number | null,
@@ -110,72 +104,6 @@ export function computeMessageWindowSlice(
     startIndex,
     hiddenCount: startIndex,
   };
-}
-
-function buildRenderableBlocks(
-  messages: readonly TuiMessageItem[],
-  includeThinking = false,
-): readonly RenderableMessageBlock[] {
-  const blocks: RenderableMessageBlock[] = [];
-  let pendingTools: ToolGroupItemView[] = [];
-
-  const flushTools = (): void => {
-    if (pendingTools.length === 0) return;
-    const first = pendingTools[0];
-    if (first) {
-      blocks.push({
-        id: `tool-group-${first.id}`,
-        kind: "tool_group",
-        items: pendingTools,
-      });
-    }
-    pendingTools = [];
-  };
-
-  for (const item of messages) {
-    if (item.kind === "thinking" && !includeThinking) {
-      continue;
-    }
-    if (item.kind === "tool") {
-      pendingTools.push({
-        id: item.id,
-        name: item.name,
-        status: item.status,
-        ...(item.argsSummary ? { argsSummary: item.argsSummary } : {}),
-        ...(item.resultSummary ? { resultSummary: item.resultSummary } : {}),
-        ...(item.errorLine ? { errorLine: item.errorLine } : {}),
-      });
-    } else {
-      flushTools();
-      blocks.push(item);
-    }
-  }
-  flushTools();
-  return blocks;
-}
-
-function buildToolGroupStructureSignature(
-  items: readonly ToolGroupItemView[],
-  expanded: boolean,
-  maxWidth: number,
-): string {
-  const itemSig = items
-    .map(
-      (item) =>
-        `${item.id}:${item.name}:${item.status}:${item.argsSummary ?? ""}:${item.resultSummary ?? ""}:${item.errorLine ?? ""}`,
-    )
-    .join("|");
-  return `${expanded ? "1" : "0"}|${maxWidth}|${itemSig}`;
-}
-
-function buildToolGroupSignature(
-  items: readonly ToolGroupItemView[],
-  expanded: boolean,
-  spinnerGlyph: string,
-  maxWidth: number,
-): string {
-  const hasRunning = items.some((item) => item.status === "running");
-  return `${buildToolGroupStructureSignature(items, expanded, maxWidth)}|${hasRunning ? spinnerGlyph : ""}`;
 }
 
 function asRenderCtx(renderer: CliRenderer): RenderContext {
@@ -763,46 +691,16 @@ export class TuiMainView {
     streaming: boolean,
     maxWidth: number,
   ): MarkdownRenderable {
-    const md = new MarkdownRenderable(this.ctx, {
+    return createStreamMarkdownNode({
+      ctx: this.ctx,
       id,
-      content,
+      theme,
       syntaxStyle: this.syntaxStyle,
-      fg: theme.ink,
-      conceal: true,
+      content,
       streaming,
       maxWidth,
-      tableOptions: {
-        style: "columns",
-        borderColor: theme.hairlineSoft,
-      },
-      inlineHook: (spans: MarkdownInlineSpan[]) => linkifyMarkdownInlineSpans(spans, theme),
-      onMouseDown: (event: MouseEvent) => {
-        if (event.button === 0 && event.modifiers.ctrl) {
-          const rawTarget = md.targetAt(event.x, event.y);
-          if (rawTarget) {
-            event.preventDefault();
-            event.stopPropagation();
-            try {
-              const parsed: unknown = JSON.parse(rawTarget);
-              if (
-                typeof parsed === "object" &&
-                parsed !== null &&
-                "url" in parsed &&
-                typeof (parsed as Record<string, unknown>)["url"] === "string"
-              ) {
-                const rec = parsed as Record<string, unknown>;
-                const url = String(rec["url"]);
-                const text = typeof rec["text"] === "string" ? rec["text"] : url;
-                this.callbacks.onCtrlClickLink(text, url);
-              }
-            } catch {
-              this.callbacks.onCtrlClickLink(rawTarget, rawTarget);
-            }
-          }
-        }
-      },
+      onCtrlClickLink: this.callbacks.onCtrlClickLink,
     });
-    return md;
   }
 
   private createExpandableBox(
@@ -1221,6 +1119,7 @@ export class TuiMainView {
         theme,
         elapsedMs,
         reducedMotion: state.reducedMotion,
+        toolDetailsExpanded: state.toolDetailsExpanded,
         maxWidth,
         terminalWidth: this.renderer.width || this.renderer.terminalWidth,
         terminalHeight: this.renderer.height || this.renderer.terminalHeight,
@@ -1531,6 +1430,14 @@ export class TuiMainView {
           existing.mindSyncSignature = signature;
         }
       }
+    } else if (state.herdrSession !== null && state.mindDoc === null) {
+      this.herdrView.renderAnimationTick({
+        session: state.herdrSession,
+        theme,
+        elapsedMs,
+        reducedMotion: state.reducedMotion,
+        maxWidth: this.getProseWidth(),
+      });
     }
     this.syncFooter(state, theme, nowMs);
     if (state.overlay && state.overlay.kind === "mcp" && state.overlay.mcpAuthPrompt) {
@@ -1597,7 +1504,7 @@ export class TuiMainView {
     }
 
     const toggledToolDetails = this.lastToolDetailsExpanded !== state.toolDetailsExpanded;
-    const allBlocks = buildRenderableBlocks(state.messages, state.toolDetailsExpanded);
+    const allBlocks = buildRenderableMessageBlocks(state.messages, state.toolDetailsExpanded);
     if (
       state.hostReady &&
       this.windowStartIndex !== null &&

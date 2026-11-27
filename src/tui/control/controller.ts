@@ -715,7 +715,12 @@ export class TuiController {
     const hasRunningTool = state.messages.some(
       (item) => item.kind === "tool" && item.status === "running",
     );
-    if (hasRunningTool || hasRunningMindSync(state) || state.thinkingLine !== null) {
+    if (
+      hasRunningTool ||
+      hasRunningMindSync(state) ||
+      state.thinkingLine !== null ||
+      isHerdrSessionWorking(state.herdrSession)
+    ) {
       return "active";
     }
     const hasAuthTimer = Boolean(
@@ -724,7 +729,6 @@ export class TuiController {
     if (
       isHostBusy(state) ||
       Boolean(state.mindDoc && (state.mindDoc.loading || state.mindDoc.saving)) ||
-      isHerdrSessionWorking(state.herdrSession) ||
       hasAuthTimer
     ) {
       return "footer";

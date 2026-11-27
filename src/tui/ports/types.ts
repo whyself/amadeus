@@ -139,6 +139,7 @@ export interface HerdrChatEntry {
   readonly id: string;
   readonly role: "user" | "assistant" | "system";
   readonly text: string;
+  readonly attachmentLabels?: readonly string[];
   readonly thinking?: string;
   readonly toolCalls: readonly {
     readonly name: string;
@@ -152,6 +153,8 @@ export interface HerdrChatPage {
   readonly address: string;
   readonly terminalInstanceId?: string;
   readonly sessionId?: string;
+  readonly fileGeneration?: string;
+  readonly generationChanged?: boolean;
   readonly available: boolean;
   readonly reason?: string;
   readonly messages: readonly HerdrChatEntry[];
@@ -188,7 +191,11 @@ export interface HerdrPort {
   getOverview(): HerdrOverviewSnapshot;
   readChat(
     target: string,
-    options?: { readonly limit?: number; readonly beforeIndex?: number },
+    options?: {
+      readonly limit?: number;
+      readonly beforeIndex?: number;
+      readonly expectedFileGeneration?: string;
+    },
     signal?: AbortSignal,
   ): Promise<HerdrChatPage>;
   readBlockedPrompt(target: string, signal?: AbortSignal): Promise<HerdrBlockedPromptSnapshot>;

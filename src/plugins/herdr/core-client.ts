@@ -20,6 +20,9 @@ import type {
   HerdrPutParams,
   HerdrPutResult,
   HerdrReadScreenResult,
+  HerdrRemoteTranscriptCandidate,
+  HerdrRemoteTranscriptReadResult,
+  HerdrRemoteTranscriptScanResult,
   HerdrRunParams,
   HerdrRunResult,
   HerdrSendParams,
@@ -66,6 +69,242 @@ const REQUIRED_CORE_METHODS: readonly string[] = [
 ];
 
 const MAX_STDERR_BYTES = 16 * 1024;
+const REMOTE_PROBE_TIMEOUT_SEC = 8;
+const REMOTE_PROBE_RPC_TIMEOUT_MS = 10_000;
+const REMOTE_PROBE_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
+const REMOTE_FILE_IDENTITY_PATTERN = /^\d+:\d+$/;
+
+const REMOTE_TRANSCRIPT_PROBE_PYTHON = [
+  "import base64,json,os,shutil,sqlite3,stat,sys,tempfile,urllib.parse",
+  "MAX_FILE=16*1024*1024",
+  "MAX_DB=32*1024*1024",
+  "MAX_SCAN=400",
+  "INIT_HEAD=32*1024",
+  "MAX_HEAD=512*1024",
+  "O_NOFOLLOW=getattr(os,'O_NOFOLLOW',0)",
+  "def emit(obj): sys.stdout.write(json.dumps(obj,separators=(',',':'))); sys.exit(0)",
+  "if os.name!='posix': emit({'ok':False,'reason':'unsupported_platform'})",
+  "raw_home=os.environ.get('HOME','')",
+  "if not raw_home or not os.path.isabs(raw_home): emit({'ok':False,'reason':'missing_home'})",
+  "try:",
+  " hst=os.lstat(raw_home)",
+  " if stat.S_ISLNK(hst.st_mode) or not stat.S_ISDIR(hst.st_mode): emit({'ok':False,'reason':'missing_home'})",
+  "except Exception: emit({'ok':False,'reason':'missing_home'})",
+  "home=os.path.realpath(raw_home)",
+  "mode=sys.argv[1] if len(sys.argv)>1 else ''",
+  "agent=sys.argv[2] if len(sys.argv)>2 else ''",
+  "ROOT_PARTS={'claude-code':[['.claude','projects']],'codex':[['.codex','sessions'],['.codex','archived_sessions']],'antigravity':[['.gemini','antigravity','brain'],['.gemini','antigravity-cli','brain'],['.gemini','antigravity-ide','brain']]}",
+  "if agent not in ROOT_PARTS: emit({'ok':False,'reason':'read_error'})",
+  "def inside(real_root,real_target):",
+  " try: return os.path.commonpath([real_root,real_target])==real_root",
+  " except Exception: return False",
+  "def verify_dir_chain(base_dir,parts):",
+  " cur=base_dir",
+  " for seg in parts:",
+  "  if not seg or seg in ('.','..') or '/' in seg or '\\x00' in seg: return None",
+  "  cur=os.path.join(cur,seg)",
+  "  try:",
+  "   st=os.lstat(cur)",
+  "   if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode): return None",
+  "  except Exception: return None",
+  " real_cur=os.path.realpath(cur)",
+  " if not inside(base_dir,real_cur): return None",
+  " return (cur,real_cur)",
+  "def open_safe(root_parts,rel_parts,max_bytes):",
+  " try:",
+  "  verified_root=verify_dir_chain(home,root_parts)",
+  "  if not verified_root: return None",
+  "  root_dir,real_root=verified_root",
+  "  if not rel_parts: return None",
+  "  if len(rel_parts)>1:",
+  "   verified_parent=verify_dir_chain(root_dir,rel_parts[:-1])",
+  "   if not verified_parent: return None",
+  "   parent_dir,_=verified_parent",
+  "  else:",
+  "   parent_dir=root_dir",
+  "  leaf=rel_parts[-1]",
+  "  if not leaf or leaf in ('.','..') or '/' in leaf or '\\x00' in leaf: return None",
+  "  full=os.path.join(parent_dir,leaf)",
+  "  lst=os.lstat(full)",
+  "  if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_size>max_bytes: return None",
+  "  real_full=os.path.realpath(full)",
+  "  if not inside(real_root,real_full): return None",
+  "  fd=os.open(full,os.O_RDONLY|O_NOFOLLOW)",
+  "  try:",
+  "   fst=os.fstat(fd)",
+  "   if not stat.S_ISREG(fst.st_mode) or fst.st_size>max_bytes or fst.st_dev!=lst.st_dev or fst.st_ino!=lst.st_ino:",
+  "    os.close(fd); return None",
+  "   return (fd,fst)",
+  "  except Exception:",
+  "   os.close(fd); return None",
+  " except Exception: return None",
+  "def read_head(fd,size):",
+  " if size<=0: return ([],False)",
+  " n=min(size,INIT_HEAD)",
+  " data=os.pread(fd,n,0)",
+  " if len(data)<size and b'\\n' not in data and n<MAX_HEAD:",
+  "  n=min(size,MAX_HEAD)",
+  "  data=os.pread(fd,n,0)",
+  " if len(data)<size and b'\\n' not in data: return ([],True)",
+  " lines=data.decode('utf-8','replace').splitlines()",
+  " if len(data)<size and len(lines)>1: lines.pop()",
+  " return (lines[:10],False)",
+  "def parse_ws(raw):",
+  " out=[]",
+  " s=(raw or '').strip()",
+  " if not s: return out",
+  " vals=[]",
+  " try:",
+  "  p=json.loads(s)",
+  "  if isinstance(p,list): vals=[x for x in p if isinstance(x,str)]",
+  " except Exception:",
+  "  vals=[x.strip() for x in s.replace('\\r','\\n').replace(',','\\n').split('\\n') if x.strip()]",
+  " for v in vals:",
+  "  if v.lower().startswith('file://'):",
+  "   u=urllib.parse.urlparse(v); p=urllib.parse.unquote(u.path)",
+  "   if p: out.append(p)",
+  "  else: out.append(v)",
+  " return out",
+  "def load_agy_db(brain_root_parts):",
+  " res={}",
+  " app_parts=brain_root_parts[:-1]",
+  " opened=open_safe(app_parts,['conversation_summaries.db'],MAX_DB)",
+  " if not opened: return res",
+  " fd,fst=opened",
+  " tmp=None",
+  " try:",
+  "  if fst.st_size<100: return res",
+  "  tmp=tempfile.mkdtemp(prefix='amadeus-herdr-agy-')",
+  "  snap=os.path.join(tmp,'s.db')",
+  "  with open(snap,'wb') as out:",
+  "   off=0",
+  "   while off<fst.st_size:",
+  "    ch=os.pread(fd,65536,off)",
+  "    if not ch: break",
+  "    out.write(ch); off+=len(ch)",
+  "  wop=open_safe(app_parts,['conversation_summaries.db-wal'],MAX_DB)",
+  "  if wop:",
+  "   wfd,wst=wop",
+  "   try:",
+  "    with open(snap+'-wal','wb') as wout:",
+  "     off=0",
+  "     while off<wst.st_size:",
+  "      ch=os.pread(wfd,65536,off)",
+  "      if not ch: break",
+  "      wout.write(ch); off+=len(ch)",
+  "   finally: os.close(wfd)",
+  "  conn=sqlite3.connect('file:'+snap+'?mode=ro',uri=True)",
+  "  try:",
+  "   conn.execute('PRAGMA query_only=ON')",
+  "   cur=conn.execute(\"SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_summaries'\")",
+  "   if not cur.fetchone(): return res",
+  "   cols={r[1] for r in conn.execute('PRAGMA table_info(conversation_summaries)')}",
+  "   if 'conversation_id' not in cols: return res",
+  "   has_par='parent_conversation_id' in cols",
+  "   has_dep='nesting_depth' in cols",
+  "   q='SELECT conversation_id,'+('workspace_uris' if 'workspace_uris' in cols else \"''\")+','+('parent_conversation_id' if has_par else \"''\")+','+('nesting_depth' if has_dep else '0')+' FROM conversation_summaries'",
+  "   for cid,ws,par,dep in conn.execute(q):",
+  "    if isinstance(cid,str) and cid.strip():",
+  "     is_sub=(has_dep and isinstance(dep,(int,float)) and dep>0) or (has_par and isinstance(par,str) and len(par.strip())>0)",
+  "     has_non_sub=(has_par or has_dep) and (not is_sub)",
+  "     res[cid.strip()]={'workspacePaths':parse_ws(ws if isinstance(ws,str) else ''),'isSubagent':is_sub,'hasNonSubagentEvidence':has_non_sub}",
+  "  finally: conn.close()",
+  " except Exception: pass",
+  " finally:",
+  "  os.close(fd)",
+  "  if tmp: shutil.rmtree(tmp,ignore_errors=True)",
+  " return res",
+  "if mode=='scan':",
+  " cands=[]; trunc=False",
+  " for ridx,rparts in enumerate(ROOT_PARTS[agent]):",
+  "  verified=verify_dir_chain(home,rparts)",
+  "  if not verified: continue",
+  "  root_dir,_=verified",
+  "  if agent=='antigravity':",
+  "   summ=load_agy_db(rparts)",
+  "   dirs=[]",
+  "   try:",
+  "    for ent in os.scandir(root_dir):",
+  "     if ent.is_symlink() or not ent.is_dir(follow_symlinks=False): continue",
+  "     st=ent.stat(follow_symlinks=False)",
+  "     dirs.append((int(st.st_mtime*1000),ent.name))",
+  "   except Exception: continue",
+  "   dirs.sort(key=lambda x:x[0],reverse=True)",
+  "   for _,dname in dirs:",
+  "    if len(cands)>=MAX_SCAN: trunc=True; break",
+  "    parts=[dname,'.system_generated','logs','transcript.jsonl']",
+  "    opened=open_safe(rparts,parts,MAX_FILE)",
+  "    if not opened: continue",
+  "    fd,fst=opened",
+  "    try:",
+  "     hl,flt=read_head(fd,fst.st_size)",
+  "     item={'rootIndex':ridx,'relPath':'/'.join(parts),'fileIdentity':f'{fst.st_dev}:{fst.st_ino}','mtimeMs':int(fst.st_mtime*1000),'birthtimeMs':int(getattr(fst,'st_birthtime',fst.st_ctime)*1000),'size':fst.st_size,'headLines':hl,'firstLineTruncated':flt}",
+  "     if dname in summ: item['agySummary']=summ[dname]",
+  "     cands.append(item)",
+  "    finally: os.close(fd)",
+  "  else:",
+  "   skip={'subagents'} if agent=='claude-code' else set()",
+  "   stack=[[]]",
+  "   while stack:",
+  "    if len(cands)>=MAX_SCAN: trunc=True; break",
+  "    rel_dir=stack.pop()",
+  "    abs_dir=os.path.join(root_dir,*rel_dir) if rel_dir else root_dir",
+  "    subs=[]; files=[]",
+  "    try:",
+  "     for ent in os.scandir(abs_dir):",
+  "      if ent.is_symlink(): continue",
+  "      if ent.is_dir(follow_symlinks=False):",
+  "       if ent.name not in skip:",
+  "        st=ent.stat(follow_symlinks=False)",
+  "        subs.append((int(st.st_mtime*1000),ent.name))",
+  "      elif ent.is_file(follow_symlinks=False) and ent.name.endswith('.jsonl'):",
+  "       files.append(ent.name)",
+  "    except Exception: continue",
+  "    subs.sort(key=lambda x:(x[0],x[1]))",
+  "    for _,sn in subs: stack.append(rel_dir+[sn])",
+  "    files.sort(reverse=True)",
+  "    for fn in files:",
+  "     if len(cands)>=MAX_SCAN: trunc=True; break",
+  "     parts=rel_dir+[fn]",
+  "     opened=open_safe(rparts,parts,MAX_FILE)",
+  "     if not opened: continue",
+  "     fd,fst=opened",
+  "     try:",
+  "      hl,flt=read_head(fd,fst.st_size)",
+  "      cands.append({'rootIndex':ridx,'relPath':'/'.join(parts),'fileIdentity':f'{fst.st_dev}:{fst.st_ino}','mtimeMs':int(fst.st_mtime*1000),'birthtimeMs':int(getattr(fst,'st_birthtime',fst.st_ctime)*1000),'size':fst.st_size,'headLines':hl,'firstLineTruncated':flt})",
+  "     finally: os.close(fd)",
+  " emit({'ok':True,'candidates':cands,'truncated':trunc})",
+  "elif mode=='read':",
+  " if len(sys.argv)<7: emit({'ok':False,'reason':'read_error'})",
+  " ridx=int(sys.argv[3]); rel=sys.argv[4]; exp_id=sys.argv[5]; off=int(sys.argv[6]); max_b=int(sys.argv[7]) if len(sys.argv)>7 else 4194304",
+  " if ridx<0 or ridx>=len(ROOT_PARTS[agent]) or off<0 or max_b<=0 or max_b>4194304: emit({'ok':False,'reason':'read_error'})",
+  " parts=[p for p in rel.split('/') if p]",
+  " if not parts or any(p in ('.','..') for p in parts): emit({'ok':False,'reason':'read_error'})",
+  " opened=open_safe(ROOT_PARTS[agent][ridx],parts,MAX_FILE)",
+  " if not opened: emit({'ok':False,'reason':'read_error'})",
+  " fd,fst=opened",
+  " try:",
+  "  fid=f'{fst.st_dev}:{fst.st_ino}'",
+  "  if fid!=exp_id or off>fst.st_size: emit({'ok':False,'reason':'identity_mismatch'})",
+  "  if fst.st_size>MAX_FILE: emit({'ok':False,'reason':'too_large'})",
+  "  to_read=min(max_b,fst.st_size-off)",
+  "  data=os.pread(fd,to_read,off) if to_read>0 else b''",
+  "  eof=(off+len(data))>=fst.st_size",
+  "  emit({'ok':True,'dataBase64':base64.b64encode(data).decode('ascii'),'bytesRead':len(data),'totalSize':fst.st_size,'fileIdentity':fid,'eof':eof})",
+  " finally: os.close(fd)",
+  "emit({'ok':False,'reason':'read_error'})",
+].join("\n");
+
+function isSafeRemoteRelPath(relPath: string): boolean {
+  if (relPath.length === 0 || relPath.length > 512) return false;
+  if (relPath.startsWith("/") || relPath.includes("\\") || relPath.includes("\0")) return false;
+  const parts = relPath.split("/");
+  if (parts.length === 0) return false;
+  for (const seg of parts) {
+    if (seg.length === 0 || seg === "." || seg === "..") return false;
+  }
+  return true;
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1277,5 +1516,193 @@ export class HcConnectBackend implements HerdrCoreBackend {
   async rmTerminal(terminal: string, signal?: AbortSignal): Promise<void> {
     const ch = this.requireChannel("fast");
     await ch.request("terminal.rm", { terminal }, this.fastTimeoutMs, signal);
+  }
+
+  private async runRemoteTranscriptProbe(
+    machine: string,
+    probeArgs: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown> | null> {
+    if (!machine || machine === "local") return null;
+    if (!this.helloInfo?.methods.includes("machine.exec")) {
+      return null;
+    }
+    const ch = this.requireChannel("long");
+    const res = await ch.request(
+      "machine.exec",
+      {
+        on: machine,
+        argv: ["python3", "-I", "-c", REMOTE_TRANSCRIPT_PROBE_PYTHON, ...probeArgs],
+        timeout: REMOTE_PROBE_TIMEOUT_SEC,
+      },
+      REMOTE_PROBE_RPC_TIMEOUT_MS,
+      signal,
+    );
+    if (!isPlainRecord(res)) return null;
+    if (res["timed_out"] === true || res["truncated"] === true || res["code"] !== 0) {
+      return null;
+    }
+    if (typeof res["stdout"] !== "string" || res["stdout"].length === 0) {
+      return null;
+    }
+    const decoded = Buffer.from(res["stdout"], "base64").toString("utf8").trim();
+    if (!decoded) return null;
+    const parsed: unknown = JSON.parse(decoded);
+    return isPlainRecord(parsed) ? parsed : null;
+  }
+
+  async scanRemoteTranscripts(
+    params: {
+      readonly machine: string;
+      readonly agent: "claude-code" | "codex" | "antigravity";
+    },
+    signal?: AbortSignal,
+  ): Promise<HerdrRemoteTranscriptScanResult> {
+    try {
+      const payload = await this.runRemoteTranscriptProbe(
+        params.machine,
+        ["scan", params.agent],
+        signal,
+      );
+      if (!payload) {
+        return { ok: false, reason: "unavailable" };
+      }
+      if (payload["ok"] !== true) {
+        const reason = payload["reason"];
+        if (
+          reason === "unsupported_platform" ||
+          reason === "missing_home" ||
+          reason === "unavailable"
+        ) {
+          return { ok: false, reason };
+        }
+        return { ok: false, reason: "read_error" };
+      }
+      const rawCandidates = Array.isArray(payload["candidates"]) ? payload["candidates"] : [];
+      const candidates: HerdrRemoteTranscriptCandidate[] = [];
+      for (const item of rawCandidates) {
+        if (!isPlainRecord(item)) continue;
+        const rootIndex = typeof item["rootIndex"] === "number" ? item["rootIndex"] : -1;
+        const relPath = typeof item["relPath"] === "string" ? item["relPath"] : "";
+        const fileIdentity = typeof item["fileIdentity"] === "string" ? item["fileIdentity"] : "";
+        const mtimeMs = typeof item["mtimeMs"] === "number" ? item["mtimeMs"] : 0;
+        const birthtimeMs = typeof item["birthtimeMs"] === "number" ? item["birthtimeMs"] : mtimeMs;
+        const size = typeof item["size"] === "number" ? item["size"] : 0;
+        if (
+          rootIndex < 0 ||
+          !isSafeRemoteRelPath(relPath) ||
+          !REMOTE_FILE_IDENTITY_PATTERN.test(fileIdentity)
+        ) {
+          continue;
+        }
+        const headLines = Array.isArray(item["headLines"])
+          ? item["headLines"].filter((l): l is string => typeof l === "string")
+          : [];
+        const rawSummary = isPlainRecord(item["agySummary"]) ? item["agySummary"] : undefined;
+        const agySummary = rawSummary
+          ? {
+              workspacePaths: Array.isArray(rawSummary["workspacePaths"])
+                ? rawSummary["workspacePaths"].filter((p): p is string => typeof p === "string")
+                : [],
+              isSubagent: rawSummary["isSubagent"] === true,
+              hasNonSubagentEvidence: rawSummary["hasNonSubagentEvidence"] === true,
+            }
+          : undefined;
+        candidates.push({
+          rootIndex,
+          relPath,
+          fileIdentity,
+          mtimeMs,
+          birthtimeMs,
+          size,
+          headLines,
+          ...(item["firstLineTruncated"] === true ? { firstLineTruncated: true } : {}),
+          ...(agySummary ? { agySummary } : {}),
+        });
+      }
+      return {
+        ok: true,
+        candidates,
+        truncated: payload["truncated"] === true,
+      };
+    } catch {
+      return { ok: false, reason: "unavailable" };
+    }
+  }
+
+  async readRemoteTranscriptChunk(
+    params: {
+      readonly machine: string;
+      readonly agent: "claude-code" | "codex" | "antigravity";
+      readonly rootIndex: number;
+      readonly relPath: string;
+      readonly expectedFileIdentity: string;
+      readonly offset: number;
+      readonly maxBytes: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<HerdrRemoteTranscriptReadResult> {
+    if (
+      !Number.isInteger(params.rootIndex) ||
+      params.rootIndex < 0 ||
+      !isSafeRemoteRelPath(params.relPath) ||
+      !REMOTE_FILE_IDENTITY_PATTERN.test(params.expectedFileIdentity) ||
+      !Number.isInteger(params.offset) ||
+      params.offset < 0 ||
+      !Number.isInteger(params.maxBytes) ||
+      params.maxBytes <= 0
+    ) {
+      return { ok: false, reason: "read_error" };
+    }
+    const clampedMaxBytes = Math.min(params.maxBytes, REMOTE_PROBE_MAX_CHUNK_BYTES);
+    try {
+      const payload = await this.runRemoteTranscriptProbe(
+        params.machine,
+        [
+          "read",
+          params.agent,
+          String(params.rootIndex),
+          params.relPath,
+          params.expectedFileIdentity,
+          String(params.offset),
+          String(clampedMaxBytes),
+        ],
+        signal,
+      );
+      if (!payload) {
+        return { ok: false, reason: "unavailable" };
+      }
+      if (payload["ok"] !== true) {
+        const reason = payload["reason"];
+        if (
+          reason === "identity_mismatch" ||
+          reason === "too_large" ||
+          reason === "unsupported_platform" ||
+          reason === "missing_home" ||
+          reason === "unavailable"
+        ) {
+          return { ok: false, reason };
+        }
+        return { ok: false, reason: "read_error" };
+      }
+      if (
+        typeof payload["dataBase64"] !== "string" ||
+        typeof payload["bytesRead"] !== "number" ||
+        typeof payload["totalSize"] !== "number" ||
+        typeof payload["fileIdentity"] !== "string"
+      ) {
+        return { ok: false, reason: "read_error" };
+      }
+      return {
+        ok: true,
+        dataBase64: payload["dataBase64"],
+        bytesRead: payload["bytesRead"],
+        totalSize: payload["totalSize"],
+        fileIdentity: payload["fileIdentity"],
+        eof: payload["eof"] === true,
+      };
+    } catch {
+      return { ok: false, reason: "unavailable" };
+    }
   }
 }

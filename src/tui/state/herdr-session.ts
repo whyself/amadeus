@@ -8,7 +8,7 @@ import type {
   HerdrTerminalItem,
 } from "../ports/types.ts";
 import { sanitizeSingleLine, sanitizeUntrustedText } from "./sanitize.ts";
-import type { TuiFoldedPaste, TuiPendingAttachment } from "./types.ts";
+import type { TuiFoldedPaste, TuiMessageItem, TuiPendingAttachment } from "./types.ts";
 
 export const HERDR_CHAT_PAGE_SIZE = 40;
 export const HERDR_CHAT_MAX_LIMIT = 200;
@@ -70,6 +70,8 @@ export interface HerdrBlockedReplyTarget {
 export interface HerdrOptimisticMessage {
   readonly id: string;
   readonly text: string;
+  readonly sentText?: string;
+  readonly attachmentLabels?: readonly string[];
 }
 
 export interface HerdrSessionState {
@@ -89,6 +91,7 @@ export interface HerdrSessionState {
   readonly chatAvailable: boolean;
   readonly unavailableReason?: string;
   readonly transcriptSessionId?: string;
+  readonly transcriptFileGeneration?: string;
   readonly messages: readonly HerdrChatEntry[];
   readonly optimisticMessages: readonly HerdrOptimisticMessage[];
   readonly hasMore: boolean;
@@ -138,6 +141,12 @@ export type HerdrSessionAction =
   | { readonly type: "set_blocked_reply_draft"; readonly text: string }
   | { readonly type: "cancel_blocked_reply" }
   | { readonly type: "append_optimistic_user"; readonly message: HerdrOptimisticMessage }
+  | {
+      readonly type: "update_optimistic_user";
+      readonly id: string;
+      readonly sentText?: string;
+    }
+  | { readonly type: "remove_optimistic_user"; readonly id: string }
   | {
       readonly type: "enqueue_message";
       readonly queueKey: string;
@@ -327,14 +336,28 @@ export function reconcileOptimisticMessages(
   transcriptMessages: readonly HerdrChatEntry[],
 ): readonly HerdrOptimisticMessage[] {
   if (optimistic.length === 0) return optimistic;
-  const recentUsers = new Set<string>();
+  const recentUsers: string[] = [];
   for (let i = Math.max(0, transcriptMessages.length - 12); i < transcriptMessages.length; i++) {
     const m = transcriptMessages[i];
     if (m && m.role === "user") {
-      recentUsers.add(normalizeMessageForCompare(m.text));
+      recentUsers.push(normalizeMessageForCompare(m.text));
     }
   }
-  const remaining = optimistic.filter((item) => !recentUsers.has(normalizeMessageForCompare(item.text)));
+  const recentSet = new Set(recentUsers);
+  const remaining = optimistic.filter((item) => {
+    if (item.sentText) {
+      const normSent = normalizeMessageForCompare(item.sentText);
+      if (normSent.length > 0 && recentSet.has(normSent)) {
+        return false;
+      }
+      return true;
+    }
+    const normDisplay = normalizeMessageForCompare(item.text);
+    if (normDisplay.length > 0 && recentSet.has(normDisplay)) {
+      return false;
+    }
+    return true;
+  });
   return remaining.length === optimistic.length ? optimistic : remaining;
 }
 
@@ -500,17 +523,120 @@ export function canRenderFullHerdrBlockedPrompt(
 export function describeHerdrUnavailableReason(reason: string | undefined): string {
   switch (reason ?? "") {
     case "remote_terminal":
-      return "该外部助手运行在远端机器上，暂不支持同步本机结构化对话记录。";
+      return "该远端机器暂不支持受控只读对话记录同步（缺少已适配运行时或未连通），请切回原窗口查看。";
     case "unsupported_agent":
       return "该外部助手类型暂未适配结构化对话记录视图。";
     case "ambiguous":
-      return "检测到多个候选本机对话记录，为避免错配已暂停展示。";
+      return "检测到多个候选对话记录，为避免错配已暂停展示。";
     case "read_error":
-      return "读取本机对话记录失败，可能正在写入或超出大小限制。";
+      return "读取对话记录失败，可能正在写入、远端离线或超出大小限制。";
     case "not_found":
     default:
-      return "暂未匹配到该外部助手的本机对话记录（可能尚未开始首轮对话）。";
+      return "暂未匹配到该外部助手的对话记录（可能尚未开始首轮对话）。";
   }
+}
+
+export function projectHerdrMessagesToTuiItems(
+  messages: readonly HerdrChatEntry[],
+  optimisticMessages: readonly HerdrOptimisticMessage[],
+): readonly TuiMessageItem[] {
+  const items: TuiMessageItem[] = [];
+
+  for (const entry of messages) {
+    const cleanText = sanitizeUntrustedText(entry.text);
+    const baseId = `herdr-msg-${entry.id}`;
+
+    if (entry.role === "user") {
+      const attachmentLabels = (entry.attachmentLabels ?? [])
+        .map((label) => sanitizeSingleLine(label, 80))
+        .filter((label) => label.length > 0);
+      if (cleanText.trim().length === 0 && attachmentLabels.length === 0) {
+        continue;
+      }
+      items.push({
+        id: baseId,
+        kind: "human",
+        text: cleanText,
+        attachmentLabels,
+      });
+      continue;
+    }
+
+    if (entry.role === "system") {
+      const summary = sanitizeSingleLine(cleanText, 160);
+      if (summary.length > 0) {
+        items.push({
+          id: `${baseId}-sys`,
+          kind: "compaction",
+          summary,
+        });
+      }
+      continue;
+    }
+
+    if (entry.thinking && entry.thinking.trim().length > 0) {
+      const cleanThinking = sanitizeUntrustedText(entry.thinking).trim();
+      if (cleanThinking.length > 0) {
+        items.push({
+          id: `${baseId}-thinking`,
+          kind: "thinking",
+          content: cleanThinking,
+        });
+      }
+    }
+
+    for (let i = 0; i < entry.toolCalls.length; i++) {
+      const tc = entry.toolCalls[i];
+      if (!tc) continue;
+      const name = sanitizeSingleLine(tc.name, 48) || "tool";
+      const argsSummary = tc.summary ? sanitizeSingleLine(tc.summary, 96) : "";
+      const resultSummary = tc.resultSummary ? sanitizeSingleLine(tc.resultSummary, 110) : "";
+      const status: "success" | "error" | "unknown" =
+        tc.isError === true ? "error" : tc.isError === false ? "success" : "unknown";
+      items.push({
+        id: `${baseId}-tool-${i}`,
+        kind: "tool",
+        callId: `${baseId}-tool-${i}`,
+        name,
+        status,
+        ...(argsSummary.length > 0 ? { argsSummary } : {}),
+        ...(status === "error"
+          ? resultSummary.length > 0
+            ? { errorLine: resultSummary }
+            : {}
+          : resultSummary.length > 0
+            ? { resultSummary }
+            : {}),
+      });
+    }
+
+    if (cleanText.trim().length > 0) {
+      items.push({
+        id: `${baseId}-md`,
+        kind: "assistant",
+        content: cleanText,
+        streaming: false,
+      });
+    }
+  }
+
+  for (const opt of optimisticMessages) {
+    const cleanText = sanitizeUntrustedText(opt.text);
+    const attachmentLabels = (opt.attachmentLabels ?? [])
+      .map((label) => sanitizeSingleLine(label, 80))
+      .filter((label) => label.length > 0);
+    if (cleanText.trim().length === 0 && attachmentLabels.length === 0) {
+      continue;
+    }
+    items.push({
+      id: `herdr-opt-${opt.id}`,
+      kind: "human",
+      text: cleanText,
+      attachmentLabels,
+    });
+  }
+
+  return items;
 }
 
 export function formatHerdrToolSummary(tool: HerdrChatEntry["toolCalls"][number]): {
@@ -670,8 +796,14 @@ export function reduceHerdrSessionSlice(
         cur.transcriptSessionId !== undefined &&
         action.page.sessionId !== undefined &&
         action.page.sessionId !== cur.transcriptSessionId;
+      const generationChanged =
+        action.page.generationChanged === true ||
+        (cur.transcriptFileGeneration !== undefined &&
+          action.page.fileGeneration !== undefined &&
+          action.page.fileGeneration !== cur.transcriptFileGeneration);
+      const baselineReset = sessionChanged || generationChanged;
       const hasOlderLoaded =
-        !sessionChanged &&
+        !baselineReset &&
         cur.oldestIndex !== null &&
         cur.messages.length > action.page.messages.length;
       const tailMerge = action.page.available
@@ -691,7 +823,7 @@ export function reduceHerdrSessionSlice(
       const prevLast = cur.messages[cur.messages.length - 1];
       const nextLast = mergedMessages[mergedMessages.length - 1];
       const hasNewTail =
-        sessionChanged ||
+        baselineReset ||
         mergedMessages.length > cur.messages.length ||
         (nextLast !== undefined &&
           (nextLast.id !== prevLast?.id ||
@@ -704,11 +836,15 @@ export function reduceHerdrSessionSlice(
       const {
         unavailableReason: _prevUnavailableReason,
         transcriptSessionId: _prevTranscriptSessionId,
+        transcriptFileGeneration: _prevFileGeneration,
         ...restCur
       } = cur;
       const nextTranscriptSessionId = action.page.available
-        ? (action.page.sessionId ?? (sessionChanged ? undefined : cur.transcriptSessionId))
+        ? (action.page.sessionId ?? (baselineReset ? undefined : cur.transcriptSessionId))
         : cur.transcriptSessionId;
+      const nextFileGeneration = action.page.available
+        ? (action.page.fileGeneration ?? (baselineReset ? undefined : cur.transcriptFileGeneration))
+        : undefined;
       const nextBlurred =
         nextPrompt && cur.manuallyBlurredBlockedFingerprint === nextPrompt.screenFingerprint
           ? cur.manuallyBlurredBlockedFingerprint
@@ -723,11 +859,16 @@ export function reduceHerdrSessionSlice(
           ...(nextTranscriptSessionId !== undefined
             ? { transcriptSessionId: nextTranscriptSessionId }
             : {}),
+          ...(nextFileGeneration !== undefined
+            ? { transcriptFileGeneration: nextFileGeneration }
+            : {}),
           messages: mergedMessages,
           optimisticMessages: nextOptimistic,
           hasMore: nextHasMore,
           oldestIndex: nextOldestIndex,
-          loadedLimit: Math.max(cur.loadedLimit, action.loadedLimit),
+          loadedLimit: baselineReset
+            ? action.loadedLimit
+            : Math.max(cur.loadedLimit, action.loadedLimit),
           blockedPrompt: nextPrompt,
           manuallyBlurredBlockedFingerprint: nextBlurred,
           ...(invalidated ? { blockedReplyTarget: null, blockedReplyDraft: "" } : {}),
@@ -759,10 +900,51 @@ export function reduceHerdrSessionSlice(
           },
         };
       }
+      if (action.page.generationChanged) {
+        const nextFileGeneration = action.page.fileGeneration;
+        const {
+          transcriptFileGeneration: _prevGen,
+          transcriptSessionId: _prevSession,
+          ...restCur
+        } = cur;
+        return {
+          ...params,
+          herdrSession: {
+            ...restCur,
+            loading: false,
+            loadingOlder: false,
+            chatAvailable: action.page.available,
+            ...(action.page.sessionId !== undefined
+              ? { transcriptSessionId: action.page.sessionId }
+              : {}),
+            ...(nextFileGeneration !== undefined
+              ? { transcriptFileGeneration: nextFileGeneration }
+              : {}),
+            messages: action.page.available ? action.page.messages : [],
+            hasMore: action.page.available ? action.page.hasMore : false,
+            oldestIndex: action.page.available ? (action.page.startIndex ?? null) : null,
+            loadedLimit: action.loadedLimit,
+          },
+        };
+      }
       if (
         cur.transcriptSessionId !== undefined &&
         action.page.sessionId !== undefined &&
         action.page.sessionId !== cur.transcriptSessionId
+      ) {
+        return {
+          ...params,
+          herdrSession: {
+            ...cur,
+            loading: false,
+            loadingOlder: false,
+          },
+        };
+      }
+      if (
+        cur.transcriptFileGeneration !== undefined &&
+        action.page.fileGeneration !== undefined &&
+        action.page.fileGeneration !== cur.transcriptFileGeneration
       ) {
         return {
           ...params,
@@ -784,6 +966,9 @@ export function reduceHerdrSessionSlice(
           loading: false,
           loadingOlder: false,
           chatAvailable: action.page.available,
+          ...(action.page.fileGeneration !== undefined
+            ? { transcriptFileGeneration: action.page.fileGeneration }
+            : {}),
           messages: merged,
           hasMore: action.page.hasMore,
           oldestIndex:
@@ -897,6 +1082,38 @@ export function reduceHerdrSessionSlice(
           hasUnreadBelow: false,
         },
       };
+
+    case "update_optimistic_user":
+      if (!params.herdrSession) return params;
+      return {
+        ...params,
+        herdrSession: {
+          ...params.herdrSession,
+          optimisticMessages: params.herdrSession.optimisticMessages.map((item) =>
+            item.id === action.id
+              ? {
+                  ...item,
+                  ...(action.sentText !== undefined ? { sentText: action.sentText } : {}),
+                }
+              : item,
+          ),
+        },
+      };
+
+    case "remove_optimistic_user": {
+      if (!params.herdrSession) return params;
+      const filtered = params.herdrSession.optimisticMessages.filter((item) => item.id !== action.id);
+      if (filtered.length === params.herdrSession.optimisticMessages.length) {
+        return params;
+      }
+      return {
+        ...params,
+        herdrSession: {
+          ...params.herdrSession,
+          optimisticMessages: filtered,
+        },
+      };
+    }
 
     case "enqueue_message": {
       const existing = params.herdrQueues[action.queueKey] ?? [];

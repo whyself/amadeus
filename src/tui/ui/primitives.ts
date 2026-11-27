@@ -3,6 +3,7 @@ import {
   BoxRenderable,
   fg,
   link,
+  MarkdownRenderable,
   RGBA,
   StyledText,
   TextAttributes,
@@ -14,6 +15,7 @@ import type {
   MouseEvent,
   OptimizedBuffer,
   RenderContext,
+  SyntaxStyle,
   TextChunk,
 } from "@opentui/core";
 import { TUI_GLYPHS, TUI_LAYOUT } from "../design/tokens.ts";
@@ -24,6 +26,7 @@ import {
   truncateToDisplayColumns,
   validateOpenableUrl,
 } from "../state/sanitize.ts";
+import type { TuiMessageItem } from "../state/types.ts";
 
 export function plainChunk(text: string): TextChunk {
   return { __isChunk: true, text };
@@ -257,6 +260,58 @@ export function createClickableLinkText(params: {
   });
 }
 
+export function createStreamMarkdownNode(params: {
+  readonly ctx: RenderContext;
+  readonly id: string;
+  readonly theme: TuiThemeTokens;
+  readonly syntaxStyle: SyntaxStyle;
+  readonly content: string;
+  readonly streaming: boolean;
+  readonly maxWidth: number;
+  readonly onCtrlClickLink: (displayText: string, url: string) => void;
+}): MarkdownRenderable {
+  const md = new MarkdownRenderable(params.ctx, {
+    id: params.id,
+    content: params.content,
+    syntaxStyle: params.syntaxStyle,
+    fg: params.theme.ink,
+    conceal: true,
+    streaming: params.streaming,
+    maxWidth: params.maxWidth,
+    tableOptions: {
+      style: "columns",
+      borderColor: params.theme.hairlineSoft,
+    },
+    inlineHook: (spans: MarkdownInlineSpan[]) => linkifyMarkdownInlineSpans(spans, params.theme),
+    onMouseDown: (event: MouseEvent) => {
+      if (event.button === 0 && event.modifiers.ctrl) {
+        const rawTarget = md.targetAt(event.x, event.y);
+        if (rawTarget) {
+          event.preventDefault();
+          event.stopPropagation();
+          try {
+            const parsed: unknown = JSON.parse(rawTarget);
+            if (
+              typeof parsed === "object" &&
+              parsed !== null &&
+              "url" in parsed &&
+              typeof (parsed as Record<string, unknown>)["url"] === "string"
+            ) {
+              const rec = parsed as Record<string, unknown>;
+              const url = String(rec["url"]);
+              const text = typeof rec["text"] === "string" ? rec["text"] : url;
+              params.onCtrlClickLink(text, url);
+            }
+          } catch {
+            params.onCtrlClickLink(rawTarget, rawTarget);
+          }
+        }
+      }
+    },
+  });
+  return md;
+}
+
 export function createHumanMessageBlock(params: {
   readonly ctx: RenderContext;
   readonly id: string;
@@ -273,13 +328,21 @@ export function createHumanMessageBlock(params: {
     maxWidth: params.maxWidth,
     flexDirection: "column",
   });
-  const chunks: TextChunk[] = [bold(fg(params.theme.ink)(params.text))];
+  const chunks: TextChunk[] = [];
+  if (params.text.length > 0) {
+    chunks.push(bold(fg(params.theme.ink)(params.text)));
+  }
   if (params.attachmentLabels.length > 0) {
-    chunks.push(plainChunk("\n"));
+    if (chunks.length > 0) {
+      chunks.push(plainChunk("\n"));
+    }
     for (let i = 0; i < params.attachmentLabels.length; i++) {
       if (i > 0) chunks.push(plainChunk(" "));
       chunks.push(fg(params.theme.inkSecondary)(`[${params.attachmentLabels[i]}]`));
     }
+  }
+  if (chunks.length === 0) {
+    chunks.push(bold(fg(params.theme.ink)("")));
   }
   box.add(
     new TextRenderable(params.ctx, {
@@ -378,10 +441,84 @@ export function updateToolLineBlock(
 export interface ToolGroupItemView {
   readonly id: string;
   readonly name: string;
-  readonly status: "running" | "success" | "error";
+  readonly status: "running" | "success" | "error" | "unknown";
   readonly argsSummary?: string;
   readonly resultSummary?: string;
   readonly errorLine?: string;
+}
+
+export type RenderableMessageBlock =
+  | Exclude<TuiMessageItem, { readonly kind: "tool" }>
+  | {
+      readonly id: string;
+      readonly kind: "tool_group";
+      readonly items: readonly ToolGroupItemView[];
+    };
+
+export function buildRenderableMessageBlocks(
+  messages: readonly TuiMessageItem[],
+  includeThinking = false,
+): readonly RenderableMessageBlock[] {
+  const blocks: RenderableMessageBlock[] = [];
+  let pendingTools: ToolGroupItemView[] = [];
+
+  const flushTools = (): void => {
+    if (pendingTools.length === 0) return;
+    const first = pendingTools[0];
+    if (first) {
+      blocks.push({
+        id: `tool-group-${first.id}`,
+        kind: "tool_group",
+        items: pendingTools,
+      });
+    }
+    pendingTools = [];
+  };
+
+  for (const item of messages) {
+    if (item.kind === "thinking" && !includeThinking) {
+      continue;
+    }
+    if (item.kind === "tool") {
+      pendingTools.push({
+        id: item.id,
+        name: item.name,
+        status: item.status,
+        ...(item.argsSummary ? { argsSummary: item.argsSummary } : {}),
+        ...(item.resultSummary ? { resultSummary: item.resultSummary } : {}),
+        ...(item.errorLine ? { errorLine: item.errorLine } : {}),
+      });
+    } else {
+      flushTools();
+      blocks.push(item);
+    }
+  }
+  flushTools();
+  return blocks;
+}
+
+export function buildToolGroupStructureSignature(
+  items: readonly ToolGroupItemView[],
+  expanded: boolean,
+  maxWidth: number,
+): string {
+  const itemSig = items
+    .map(
+      (item) =>
+        `${item.id}:${item.name}:${item.status}:${item.argsSummary ?? ""}:${item.resultSummary ?? ""}:${item.errorLine ?? ""}`,
+    )
+    .join("|");
+  return `${expanded ? "1" : "0"}|${maxWidth}|${itemSig}`;
+}
+
+export function buildToolGroupSignature(
+  items: readonly ToolGroupItemView[],
+  expanded: boolean,
+  spinnerGlyph: string,
+  maxWidth: number,
+): string {
+  const hasRunning = items.some((item) => item.status === "running");
+  return `${buildToolGroupStructureSignature(items, expanded, maxWidth)}|${hasRunning ? spinnerGlyph : ""}`;
 }
 
 export function formatToolGroupCompactSummary(
@@ -519,13 +656,17 @@ export function updateToolGroupBlock(
         ? params.spinnerGlyph
         : item.status === "success"
           ? TUI_GLYPHS.success
-          : TUI_GLYPHS.failure;
+          : item.status === "error"
+            ? TUI_GLYPHS.failure
+            : "·";
     const glyphColor =
       item.status === "running"
         ? params.theme.accent
         : item.status === "success"
           ? params.theme.success
-          : params.theme.danger;
+          : item.status === "error"
+            ? params.theme.danger
+            : params.theme.inkMuted;
     const lineChunks: TextChunk[] = [
       fg(glyphColor)(glyph),
       plainChunk(" "),

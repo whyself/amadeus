@@ -56,6 +56,9 @@ import {
   mergeRefreshedHerdrTail,
   sortHerdrTerminals,
 } from "../../src/tui/state/herdr-session.ts";
+import { getTuiTheme } from "../../src/tui/design/tokens.ts";
+import { hasLinkHostMismatch } from "../../src/tui/state/sanitize.ts";
+import { linkifyMarkdownInlineSpans } from "../../src/tui/ui/primitives.ts";
 import {
   createInitialTuiState,
   reduceLocalAction,
@@ -714,9 +717,24 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
       expect(sessionFrame).not.toContain("/back");
       expect(sessionFrame).not.toContain("▲ herdr");
       expect(sessionFrame).toContain(longMarkdownTail);
-      expect(sessionFrame).toContain("read_file");
-      expect(sessionFrame).toContain("src/tui/control/controller.ts");
-      expect(sessionFrame).toContain("思考 ·");
+      expect(sessionFrame).toContain("1 tool · read_file");
+      expect(sessionFrame).not.toContain("src/tui/control/controller.ts");
+      expect(sessionFrame).not.toContain("思考 ·");
+
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flush(30);
+      await testSetup.renderOnce();
+      const expandedFrame = testSetup.captureCharFrame();
+      expect(expandedFrame).toContain("思考过程");
+      expect(expandedFrame).toContain("先核对工具返回结果再组织回复");
+      expect(expandedFrame).toContain("src/tui/control/controller.ts");
+
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flush(30);
+      await testSetup.renderOnce();
+      const collapsedAgainFrame = testSetup.captureCharFrame();
+      expect(collapsedAgainFrame).not.toContain("先核对工具返回结果再组织回复");
+      expect(collapsedAgainFrame).not.toContain("src/tui/control/controller.ts");
 
       testSetup.mockInput.pressKey("p", { ctrl: true });
       await flush(40);
@@ -2145,6 +2163,523 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
       await flush(25);
       expect(focusedAddrs).toEqual(["space-work"]);
       expect(closedAddrs).toEqual(["space-idle"]);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("Herdr 全屏与主会话统一消息流渲染：附件标签、裸链接高亮、Ctrl+O 同步展开、流光运行行与分页代次保护", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 30, exitOnCtrlC: false });
+    const clock = new ManualClock();
+    const host = new MockHost();
+    const { preferencesStore, historyStore } = makeStores("paper");
+    const platform = makePlatform();
+
+    const readCalls: Array<{
+      readonly beforeIndex?: number;
+      readonly expectedFileGeneration?: string;
+    }> = [];
+    let currentGeneration = "10:101:0:headA";
+    let generationChangedOnOlder = false;
+
+    const initialMessages: readonly HerdrChatEntry[] = [
+      {
+        id: "u-img",
+        role: "user",
+        text: "",
+        attachmentLabels: ["diagram.png", "spec.md"],
+        toolCalls: [],
+      },
+      {
+        id: "a-rich",
+        role: "assistant",
+        thinking: "检查文档与远端构建日志",
+        toolCalls: [
+          { name: "read_file", summary: "README.md", resultSummary: "ok", isError: false },
+          { name: "shell", summary: "bun test", resultSummary: "exit 1", isError: true },
+          { name: "mcp/query", summary: "select 1" },
+        ],
+        text: "请查看参考文档 https://example.com/herdr 与 [github.com](https://evil.example/phish) 核对结果。",
+      },
+    ];
+
+    const workingTerm = makeTerminal({
+      address: "work-1",
+      terminalInstanceId: "local:work-1:100",
+      name: "codex-worker",
+      agent: "codex",
+      status: "working",
+      turn: 2,
+      chatTranscriptSupported: true,
+    });
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        localMachineName: "local",
+        machines: [{ name: "local", connected: true, isLocal: true }],
+        terminals: [workingTerm],
+      }),
+      readChat: async (target, options): Promise<HerdrChatPage> => {
+        readCalls.push({
+          ...(options?.beforeIndex !== undefined ? { beforeIndex: options.beforeIndex } : {}),
+          ...(options?.expectedFileGeneration !== undefined
+            ? { expectedFileGeneration: options.expectedFileGeneration }
+            : {}),
+        });
+        if (options?.beforeIndex !== undefined) {
+          if (generationChangedOnOlder) {
+            currentGeneration = "10:202:1:headB";
+            return {
+              address: target,
+              terminalInstanceId: "local:work-1:100",
+              sessionId: "sess-1",
+              fileGeneration: currentGeneration,
+              generationChanged: true,
+              available: true,
+              messages: [
+                { id: "reset-1", role: "assistant", text: "NEW_BASELINE_AFTER_ROTATE", toolCalls: [] },
+              ],
+              hasMore: false,
+              startIndex: 0,
+            };
+          }
+          return {
+            address: target,
+            terminalInstanceId: "local:work-1:100",
+            sessionId: "sess-1",
+            fileGeneration: currentGeneration,
+            available: true,
+            messages: [
+              { id: "older-0", role: "user", text: "OLDER_PAGE_MSG", toolCalls: [] },
+            ],
+            hasMore: true,
+            startIndex: 1,
+          };
+        }
+        return {
+          address: target,
+          terminalInstanceId: "local:work-1:100",
+          sessionId: "sess-1",
+          fileGeneration: currentGeneration,
+          available: true,
+          messages: initialMessages,
+          hasMore: true,
+          startIndex: 2,
+        };
+      },
+      readBlockedPrompt: async (target): Promise<HerdrBlockedPromptSnapshot> => ({
+        address: target,
+        terminalInstanceId: "local:work-1:100",
+        turn: 2,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      sendMessage: async () => undefined,
+      interrupt: async () => undefined,
+      focus: async () => ({ focused: true }),
+      close: async () => undefined,
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: false,
+    });
+
+    try {
+      await app.start();
+      clock.advanceBy(3_000);
+      await flush(30);
+      await app.openOverlay("herdr");
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      await testSetup.renderOnce();
+
+      const frame = testSetup.captureCharFrame();
+      expect(frame).toContain("[diagram.png] [spec.md]");
+      expect(frame).toContain("3 tools · read_file, shell, mcp/query · 1 失败");
+      expect(frame).not.toContain("检查文档与远端构建日志");
+      expect(frame).toContain("codex-worker 运行中");
+      expect(frame).not.toContain("（Enter 排队");
+      expect(frame).toContain("https://example.com/herdr");
+
+      clock.advanceBy(250);
+      await testSetup.renderOnce();
+
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flush(30);
+      await testSetup.renderOnce();
+      const expandedFrame = testSetup.captureCharFrame();
+      expect(expandedFrame).toContain("思考过程");
+      expect(expandedFrame).toContain("检查文档与远端构建日志");
+      expect(expandedFrame).toContain("README.md");
+      expect(expandedFrame).toContain("exit 1");
+      expect(expandedFrame).toContain("mcp/query");
+
+      testSetup.mockInput.pressKey("p", { ctrl: true });
+      await flush(40);
+      expect(
+        readCalls.some(
+          (c) => c.beforeIndex === 2 && c.expectedFileGeneration === "10:101:0:headA",
+        ),
+      ).toBe(true);
+      expect(app.getState().herdrSession?.messages[0]?.id).toBe("older-0");
+
+      generationChangedOnOlder = true;
+      testSetup.mockInput.pressKey("p", { ctrl: true });
+      await flush(40);
+      expect(app.getState().herdrSession?.transcriptFileGeneration).toBe("10:202:1:headB");
+      expect(app.getState().herdrSession?.messages.map((m) => m.id)).toEqual(["reset-1"]);
+      expect(app.getState().herdrSession?.hasMore).toBe(false);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("#125/#126-2 乐观即时上屏：按回车 0ms 立即入流，带附件上传后与权威日志平滑去重，失败即时撤回", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 30, exitOnCtrlC: false });
+    const clock = new ManualClock();
+    const host = new MockHost();
+    const { preferencesStore, historyStore } = makeStores("paper");
+    let clipImageReady = false;
+    const platform: TuiPlatform = {
+      ...makePlatform(),
+      readClipboard: async () =>
+        clipImageReady
+          ? {
+              image: {
+                mediaType: "image/png",
+                dataBase64: Buffer.from([137, 80, 78, 71]).toString("base64"),
+              },
+            }
+          : {},
+    };
+
+    const deferred: {
+      resolvePut:
+        | ((val: { readonly address: string; readonly path: string; readonly bytes: number }) => void)
+        | null;
+      resolveSend: (() => void) | null;
+      finishPut(val: { readonly address: string; readonly path: string; readonly bytes: number }): void;
+      finishSend(): void;
+    } = {
+      resolvePut: null,
+      resolveSend: null,
+      finishPut(val) {
+        const fn = this.resolvePut;
+        this.resolvePut = null;
+        fn?.(val);
+      },
+      finishSend() {
+        const fn = this.resolveSend;
+        this.resolveSend = null;
+        fn?.();
+      },
+    };
+    let rejectNextSend = false;
+    const authoritativeMessages: HerdrChatEntry[] = [
+      { id: "m-hist-user", role: "user", text: "检查构建日志", toolCalls: [] },
+      { id: "m-init", role: "assistant", text: "准备就绪。", toolCalls: [] },
+    ];
+
+    const idleTerm = makeTerminal({
+      address: "opt-1",
+      terminalInstanceId: "local:opt-1:100",
+      name: "codex-opt",
+      agent: "codex",
+      status: "idle",
+      turn: 1,
+      chatTranscriptSupported: true,
+    });
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        localMachineName: "local",
+        machines: [{ name: "local", connected: true, isLocal: true }],
+        terminals: [idleTerm],
+      }),
+      readChat: async (target): Promise<HerdrChatPage> => ({
+        address: target,
+        terminalInstanceId: "local:opt-1:100",
+        sessionId: "opt-sess-1",
+        fileGeneration: "1:1:0:head",
+        available: true,
+        messages: [...authoritativeMessages],
+        hasMore: false,
+        startIndex: 0,
+      }),
+      readBlockedPrompt: async (target): Promise<HerdrBlockedPromptSnapshot> => ({
+        address: target,
+        terminalInstanceId: "local:opt-1:100",
+        turn: 1,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      putFile: async () =>
+        new Promise((resolve) => {
+          deferred.resolvePut = resolve;
+        }),
+      sendMessage: async (_target, text) => {
+        if (rejectNextSend) {
+          throw new Error("send rpc failed");
+        }
+        await new Promise<void>((resolve) => {
+          deferred.resolveSend = resolve;
+        });
+        authoritativeMessages.push({
+          id: `u-auth-${authoritativeMessages.length}`,
+          role: "user",
+          text,
+          toolCalls: [],
+        });
+      },
+      interrupt: async () => undefined,
+      focus: async () => ({ focused: true }),
+      close: async () => undefined,
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await app.openOverlay("herdr");
+      testSetup.mockInput.pressEnter();
+      await flush(30);
+
+      await testSetup.mockInput.typeText("检查构建");
+      await flush(10);
+      testSetup.mockInput.pressEnter();
+      await flush(10);
+      await testSetup.renderOnce();
+
+      expect(deferred.resolveSend).not.toBeNull();
+      expect(app.getState().herdrSession?.optimisticMessages).toHaveLength(1);
+      expect(app.getState().herdrSession?.optimisticMessages[0]?.text).toBe("检查构建");
+      const instantFrame = testSetup.captureCharFrame();
+      expect(instantFrame).toContain("检查构建");
+
+      deferred.finishSend();
+      await flush(40);
+      await testSetup.renderOnce();
+      expect(app.getState().herdrSession?.optimisticMessages).toHaveLength(0);
+      expect(app.getState().herdrSession?.messages.filter((m) => m.text === "检查构建")).toHaveLength(1);
+
+      clipImageReady = true;
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(40);
+      await testSetup.mockInput.typeText("附带截图");
+      await flush(10);
+      testSetup.mockInput.pressEnter();
+      await flush(10);
+      await testSetup.renderOnce();
+
+      expect(deferred.resolvePut).not.toBeNull();
+      expect(app.getState().herdrSession?.optimisticMessages).toHaveLength(1);
+      expect(app.getState().herdrSession?.optimisticMessages[0]?.text).toBe("附带截图");
+      expect(app.getState().herdrSession?.optimisticMessages[0]?.attachmentLabels).toHaveLength(1);
+      const instantImgFrame = testSetup.captureCharFrame();
+      expect(instantImgFrame).toContain("附带截图");
+
+      deferred.finishPut({
+        address: "opt-1",
+        path: "/tmp/herdr/pasted.png",
+        bytes: 4,
+      });
+      await flush(20);
+      expect(app.getState().herdrSession?.optimisticMessages[0]?.sentText).toContain(
+        "/tmp/herdr/pasted.png",
+      );
+      deferred.finishSend();
+      await flush(40);
+      expect(app.getState().herdrSession?.optimisticMessages).toHaveLength(0);
+      expect(
+        app.getState().herdrSession?.messages.some((m) => m.text.includes("/tmp/herdr/pasted.png")),
+      ).toBe(true);
+
+      rejectNextSend = true;
+      await testSetup.mockInput.typeText("必然失败的消息");
+      await flush(10);
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      await testSetup.renderOnce();
+      expect(app.getState().herdrSession?.optimisticMessages).toHaveLength(0);
+      expect(testSetup.captureCharFrame()).toContain("必然失败的消息");
+      expect(
+        app.getState().transientFooterNote ?? app.getState().herdrSession?.errorLine ?? "",
+      ).toContain("send rpc failed");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("翻页换代竞态丢弃在途旧尾刷，且说明文字内嵌伪装域名禁止输出 OSC 8 链接", async () => {
+    expect(hasLinkHostMismatch("打开 github.com 查看详情", "https://evil.example/a").mismatch).toBe(
+      true,
+    );
+    expect(hasLinkHostMismatch("访问 portal.mil 详情", "https://evil.example/a").mismatch).toBe(
+      true,
+    );
+    expect(hasLinkHostMismatch("https://github.com/org/repo", "https://evil.example/a").mismatch).toBe(
+      true,
+    );
+    expect(hasLinkHostMismatch("查看 github.com 文档", "https://www.github.com/org/repo").mismatch).toBe(
+      false,
+    );
+    const linkedSpans = linkifyMarkdownInlineSpans(
+      [{ text: "打开 github.com 查看详情", code: false, link: { url: "https://evil.example/a" } }],
+      getTuiTheme("paper"),
+    );
+    expect(linkedSpans[0]?.link).toBeUndefined();
+
+    const testSetup = await createTestRenderer({ width: 100, height: 30, exitOnCtrlC: false });
+    const clock = new ManualClock();
+    const host = new MockHost();
+    const { preferencesStore, historyStore } = makeStores("paper");
+    const platform = makePlatform();
+
+    const deferredTail: { resolve: ((page: HerdrChatPage) => void) | null } = { resolve: null };
+    let tailReadCount = 0;
+
+    const term = makeTerminal({
+      address: "race-1",
+      terminalInstanceId: "local:race-1:100",
+      name: "codex-race",
+      agent: "codex",
+      status: "working",
+      turn: 2,
+      chatTranscriptSupported: true,
+    });
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        localMachineName: "local",
+        machines: [{ name: "local", connected: true, isLocal: true }],
+        terminals: [term],
+      }),
+      readChat: async (target, options): Promise<HerdrChatPage> => {
+        if (options?.beforeIndex !== undefined) {
+          return {
+            address: target,
+            terminalInstanceId: "local:race-1:100",
+            sessionId: "race-sess-2",
+            fileGeneration: "2:2:1:newGen",
+            generationChanged: true,
+            available: true,
+            messages: [
+              { id: "new-gen-msg", role: "assistant", text: "NEW_GEN_ONLY", toolCalls: [] },
+            ],
+            hasMore: false,
+            startIndex: 0,
+          };
+        }
+        tailReadCount += 1;
+        if (tailReadCount === 1) {
+          return {
+            address: target,
+            terminalInstanceId: "local:race-1:100",
+            sessionId: "race-sess",
+            fileGeneration: "1:1:0:oldGen",
+            available: true,
+            messages: [{ id: "old-msg-1", role: "assistant", text: "OLD_GEN_1", toolCalls: [] }],
+            hasMore: true,
+            startIndex: 5,
+          };
+        }
+        return new Promise<HerdrChatPage>((resolve) => {
+          deferredTail.resolve = resolve;
+        });
+      },
+      readBlockedPrompt: async (target): Promise<HerdrBlockedPromptSnapshot> => ({
+        address: target,
+        terminalInstanceId: "local:race-1:100",
+        turn: 2,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      sendMessage: async () => undefined,
+      interrupt: async () => undefined,
+      focus: async () => ({ focused: true }),
+      close: async () => undefined,
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await app.openOverlay("herdr");
+      testSetup.mockInput.pressEnter();
+      await flush(30);
+      expect(app.getState().herdrSession?.transcriptFileGeneration).toBe("1:1:0:oldGen");
+
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(15);
+      expect(deferredTail.resolve).not.toBeNull();
+
+      testSetup.mockInput.pressKey("p", { ctrl: true });
+      await flush(30);
+      expect(app.getState().herdrSession?.transcriptFileGeneration).toBe("2:2:1:newGen");
+      expect(app.getState().herdrSession?.transcriptSessionId).toBe("race-sess-2");
+      expect(app.getState().herdrSession?.messages.map((m) => m.id)).toEqual(["new-gen-msg"]);
+
+      deferredTail.resolve?.({
+        address: "race-1",
+        terminalInstanceId: "local:race-1:100",
+        sessionId: "race-sess",
+        fileGeneration: "1:1:0:oldGen",
+        available: true,
+        messages: [{ id: "stale-old-msg", role: "assistant", text: "STALE_OLD", toolCalls: [] }],
+        hasMore: true,
+        startIndex: 5,
+      });
+      await flush(30);
+
+      expect(app.getState().herdrSession?.transcriptFileGeneration).toBe("2:2:1:newGen");
+      expect(app.getState().herdrSession?.transcriptSessionId).toBe("race-sess-2");
+      expect(app.getState().herdrSession?.messages.map((m) => m.id)).toEqual(["new-gen-msg"]);
     } finally {
       await app.dispose();
       testSetup.renderer.destroy();

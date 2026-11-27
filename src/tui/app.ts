@@ -213,12 +213,17 @@ export function bindHerdrPort(getHandle: () => HerdrPluginHandle | null): HerdrP
         address: chat.address,
         terminalInstanceId: chat.terminalInstanceId,
         ...(chat.sessionId ? { sessionId: chat.sessionId } : {}),
+        ...(chat.fileGeneration ? { fileGeneration: chat.fileGeneration } : {}),
+        ...(chat.generationChanged ? { generationChanged: true } : {}),
         available: chat.available,
         ...(chat.reason ? { reason: chat.reason } : {}),
         messages: chat.messages.map((m) => ({
           id: m.id,
           role: m.role,
           text: m.text,
+          ...(m.attachmentLabels && m.attachmentLabels.length > 0
+            ? { attachmentLabels: [...m.attachmentLabels] }
+            : {}),
           ...(m.thinking ? { thinking: m.thinking } : {}),
           toolCalls: (m.toolCalls ?? []).map((tc) => ({
             name: tc.name,

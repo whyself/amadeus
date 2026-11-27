@@ -110,7 +110,7 @@ export type TuiMessageItem =
       readonly kind: "tool";
       readonly callId: string;
       readonly name: string;
-      readonly status: "running" | "success" | "error";
+      readonly status: "running" | "success" | "error" | "unknown";
       readonly argsSummary?: string;
       readonly resultSummary?: string;
       readonly errorLine?: string;

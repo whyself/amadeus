@@ -227,6 +227,53 @@ export type HerdrCoreEvent =
       readonly machines: readonly HerdrMachineInfo[];
     };
 
+export interface HerdrRemoteTranscriptCandidate {
+  readonly rootIndex: number;
+  readonly relPath: string;
+  readonly fileIdentity: string;
+  readonly mtimeMs: number;
+  readonly birthtimeMs: number;
+  readonly size: number;
+  readonly headLines: readonly string[];
+  readonly firstLineTruncated?: boolean;
+  readonly agySummary?: {
+    readonly workspacePaths: readonly string[];
+    readonly isSubagent: boolean;
+    readonly hasNonSubagentEvidence?: boolean;
+  };
+}
+
+export type HerdrRemoteTranscriptScanResult =
+  | {
+      readonly ok: true;
+      readonly candidates: readonly HerdrRemoteTranscriptCandidate[];
+      readonly truncated: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "unsupported_platform" | "missing_home" | "unavailable" | "read_error";
+    };
+
+export type HerdrRemoteTranscriptReadResult =
+  | {
+      readonly ok: true;
+      readonly dataBase64: string;
+      readonly bytesRead: number;
+      readonly totalSize: number;
+      readonly fileIdentity: string;
+      readonly eof: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "identity_mismatch"
+        | "too_large"
+        | "unsupported_platform"
+        | "missing_home"
+        | "unavailable"
+        | "read_error";
+    };
+
 export interface HerdrCoreBackend {
   connect(signal?: AbortSignal): Promise<HerdrCoreHelloInfo | null>;
   disconnect(): Promise<void>;
@@ -252,6 +299,25 @@ export interface HerdrCoreBackend {
   putFile(params: HerdrPutParams, signal?: AbortSignal): Promise<HerdrPutResult>;
   killTerminal(terminal: string, signal?: AbortSignal): Promise<void>;
   rmTerminal(terminal: string, signal?: AbortSignal): Promise<void>;
+  scanRemoteTranscripts?(
+    params: {
+      readonly machine: string;
+      readonly agent: "claude-code" | "codex" | "antigravity";
+    },
+    signal?: AbortSignal,
+  ): Promise<HerdrRemoteTranscriptScanResult>;
+  readRemoteTranscriptChunk?(
+    params: {
+      readonly machine: string;
+      readonly agent: "claude-code" | "codex" | "antigravity";
+      readonly rootIndex: number;
+      readonly relPath: string;
+      readonly expectedFileIdentity: string;
+      readonly offset: number;
+      readonly maxBytes: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<HerdrRemoteTranscriptReadResult>;
   subscribeEvents(listener: (event: HerdrCoreEvent) => void): () => void;
   onDisconnected(listener: (reason: string) => void): () => void;
 }
@@ -305,6 +371,7 @@ export interface HerdrChatMessage {
   readonly id: string;
   readonly role: "user" | "assistant" | "system";
   readonly text: string;
+  readonly attachmentLabels?: readonly string[];
   readonly thinking?: string;
   readonly toolCalls?: readonly HerdrChatToolCall[];
   readonly timestampMs: number;
@@ -318,6 +385,8 @@ export interface HerdrChatView {
   readonly sourceAgent?: "claude-code" | "codex" | "antigravity";
   readonly transcriptPath?: string;
   readonly sessionId?: string;
+  readonly fileGeneration?: string;
+  readonly generationChanged?: boolean;
   readonly messages: readonly HerdrChatMessage[];
   readonly hasMore: boolean;
   readonly startIndex?: number;
@@ -403,6 +472,7 @@ export interface HerdrPluginOptions {
   readonly reconnectMaxMs?: number;
   readonly fastTimeoutMs?: number;
   readonly longTimeoutMs?: number;
+  readonly enterFallbackDelayMs?: number;
   readonly now?: () => Date;
   readonly onError?: (source: string, error: unknown) => void;
 }
@@ -424,7 +494,12 @@ export interface HerdrPluginHandle {
   getSnapshot(): HerdrPluginSnapshot;
   readAgentChat(
     target: string,
-    options?: { readonly limit?: number; readonly beforeIndex?: number; readonly explicitSessionId?: string },
+    options?: {
+      readonly limit?: number;
+      readonly beforeIndex?: number;
+      readonly expectedFileGeneration?: string;
+      readonly explicitSessionId?: string;
+    },
     signal?: AbortSignal,
   ): Promise<HerdrChatView>;
   readBlockedPrompt(target: string, signal?: AbortSignal): Promise<HerdrBlockedPromptView>;

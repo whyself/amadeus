@@ -543,6 +543,7 @@ export class HerdrSessionController {
     const targetAddress = session.address;
     const targetQueueKey = session.queueKey;
     const expectedOldestIndex = session.oldestIndex;
+    const expectedFileGeneration = session.transcriptFileGeneration;
     this.dispatchHerdr({ type: "set_loading", loading: false, loadingOlder: true });
 
     try {
@@ -553,8 +554,15 @@ export class HerdrSessionController {
       const page = await herdr.readChat(
         targetAddress,
         useCursor
-          ? { limit: HERDR_CHAT_PAGE_SIZE, beforeIndex: expectedOldestIndex }
-          : { limit: nextLimit },
+          ? {
+              limit: HERDR_CHAT_PAGE_SIZE,
+              beforeIndex: expectedOldestIndex,
+              ...(expectedFileGeneration ? { expectedFileGeneration } : {}),
+            }
+          : {
+              limit: nextLimit,
+              ...(expectedFileGeneration ? { expectedFileGeneration } : {}),
+            },
       );
       const cur = this.deps.getState().herdrSession;
       if (
@@ -565,14 +573,24 @@ export class HerdrSessionController {
       ) {
         return;
       }
-      if (cur.oldestIndex !== expectedOldestIndex) {
+      if (
+        cur.oldestIndex !== expectedOldestIndex ||
+        cur.transcriptFileGeneration !== expectedFileGeneration
+      ) {
         this.dispatchHerdr({ type: "set_loading", loading: false, loadingOlder: false });
         return;
+      }
+      if (page.generationChanged) {
+        this.refreshSeq += 1;
       }
       this.dispatchHerdr({
         type: "apply_older_page",
         page,
-        loadedLimit: useCursor ? cur.loadedLimit + page.messages.length : nextLimit,
+        loadedLimit: page.generationChanged
+          ? HERDR_CHAT_PAGE_SIZE
+          : useCursor
+            ? cur.loadedLimit + page.messages.length
+            : nextLimit,
       });
     } catch (error) {
       const cur = this.deps.getState().herdrSession;
@@ -935,9 +953,34 @@ export class HerdrSessionController {
     const herdr = this.deps.ports.getHerdr();
     if (!herdr) return false;
 
+    const attachments = params.attachments ?? [];
+    const attachmentLabels = attachments.map((item) => item.label);
+    const trimmedText = params.text.trim();
+    const optimisticId =
+      this.deps.getState().herdrSession?.queueKey === params.queueKey &&
+      (trimmedText.length > 0 || attachmentLabels.length > 0)
+        ? this.deps.nextSeq("hopt")
+        : null;
+    if (optimisticId !== null) {
+      this.dispatchHerdr({
+        type: "append_optimistic_user",
+        message: {
+          id: optimisticId,
+          text: trimmedText,
+          ...(trimmedText.length > 0 && attachmentLabels.length === 0 ? { sentText: trimmedText } : {}),
+          ...(attachmentLabels.length > 0 ? { attachmentLabels } : {}),
+        },
+      });
+    }
+
+    const rollbackOptimistic = (): void => {
+      if (optimisticId !== null && this.deps.getState().herdrSession?.queueKey === params.queueKey) {
+        this.dispatchHerdr({ type: "remove_optimistic_user", id: optimisticId });
+      }
+    };
+
     try {
       const uploadedPaths: string[] = [];
-      const attachments = params.attachments ?? [];
       if (attachments.length > 0) {
         if (!herdr.putFile) {
           throw new Error("当前 Herdr 端口不支持上传文件附件");
@@ -945,6 +988,7 @@ export class HerdrSessionController {
         let clipboardIndex = 0;
         for (const item of attachments) {
           if (params.shouldAbortBeforeSend?.()) {
+            rollbackOptimistic();
             return false;
           }
           const att = item.attachment;
@@ -971,13 +1015,22 @@ export class HerdrSessionController {
       }
 
       if (params.shouldAbortBeforeSend?.()) {
+        rollbackOptimistic();
         return false;
       }
       params.onUploadPhaseComplete?.();
 
       const finalText = formatHerdrMessageWithUploadedPaths(params.text, uploadedPaths);
       if (finalText.trim().length === 0) {
+        rollbackOptimistic();
         return false;
+      }
+      if (optimisticId !== null && this.deps.getState().herdrSession?.queueKey === params.queueKey) {
+        this.dispatchHerdr({
+          type: "update_optimistic_user",
+          id: optimisticId,
+          sentText: finalText,
+        });
       }
 
       if (params.interruptFirst) {
@@ -1008,6 +1061,7 @@ export class HerdrSessionController {
           : undefined,
       );
       if (res && !res.sent) {
+        rollbackOptimistic();
         const reason = sanitizeSingleLine(res.reason ?? "消息未被外部助手接收", 140);
         if (this.deps.getState().herdrSession?.queueKey === params.queueKey) {
           this.dispatchHerdr({ type: "set_error", errorLine: reason });
@@ -1017,15 +1071,23 @@ export class HerdrSessionController {
       }
       params.onDelivered?.();
       if (this.deps.getState().herdrSession?.queueKey === params.queueKey) {
-        this.dispatchHerdr({
-          type: "append_optimistic_user",
-          message: { id: this.deps.nextSeq("hopt"), text: finalText },
-        });
+        if (optimisticId === null) {
+          this.dispatchHerdr({
+            type: "append_optimistic_user",
+            message: {
+              id: this.deps.nextSeq("hopt"),
+              text: trimmedText,
+              sentText: finalText,
+              ...(attachmentLabels.length > 0 ? { attachmentLabels } : {}),
+            },
+          });
+        }
         this.armPostActionPolling(HERDR_POST_ACTION_POLL_WINDOW_MS, true);
         await this.refreshActiveSession(this.sessionVersion, true);
       }
       return true;
     } catch (error) {
+      rollbackOptimistic();
       if (params.shouldAbortBeforeSend?.()) {
         return false;
       }

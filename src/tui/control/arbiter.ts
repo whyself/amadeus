@@ -192,10 +192,6 @@ export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): Tu
     return { kind: "noop" };
   }
 
-  if (state.herdrSession !== null) {
-    return arbitrateHerdrSessionKeyPress(key, ctx);
-  }
-
   if (
     key.ctrl &&
     name === "o" &&
@@ -203,6 +199,10 @@ export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): Tu
     state.focusLayer !== "herdr_blocked_reply"
   ) {
     return { kind: "toggle_tool_details" };
+  }
+
+  if (state.herdrSession !== null) {
+    return arbitrateHerdrSessionKeyPress(key, ctx);
   }
 
   if (state.focusLayer === "approval_reason" && state.pendingApprovals.length > 0) {

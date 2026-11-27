@@ -605,33 +605,38 @@ export function computeThinkingShimmerCells(params: {
 
 export function renderThinkingLineStyledText(params: {
   readonly theme: TuiThemeTokens;
+  readonly label?: string;
   readonly summary: string | null;
   readonly elapsedMs: number;
-  readonly durationSec: number;
+  readonly durationSec?: number | null;
   readonly reducedMotion: boolean;
   readonly maxWidth?: number;
 }): StyledText {
   const { theme, summary, elapsedMs, durationSec, reducedMotion, maxWidth } = params;
+  const label = params.label && params.label.trim().length > 0 ? params.label.trim() : "思考中";
   const spinner = computeSpinnerGlyph(elapsedMs, reducedMotion);
   const shimmerCells = computeThinkingShimmerCells({
     theme,
-    label: "思考中",
+    label,
     elapsedMs,
     reducedMotion,
   });
-  const safeSec = Math.max(0, Math.floor(durationSec));
-  const secText = `${safeSec}s`;
   const chunks: TextChunk[] = [
     fg(theme.accent)(spinner),
     plainChunk(" "),
     ...shimmerCells.map((cell) => fg(cell.color)(cell.ch)),
-    plainChunk(" · "),
-    fg(theme.inkMuted)(secText),
   ];
+  let prefixPlain = `${spinner} ${label}`;
+  if (durationSec !== undefined && durationSec !== null) {
+    const safeSec = Math.max(0, Math.floor(durationSec));
+    const secText = `${safeSec}s`;
+    chunks.push(plainChunk(" · "), fg(theme.inkMuted)(secText));
+    prefixPlain += ` · ${secText}`;
+  }
   if (summary && summary.length > 0) {
     let displaySummary = summary;
     if (maxWidth !== undefined) {
-      const prefixWidth = estimateDisplayWidth(`${spinner} 思考中 · ${secText} · `);
+      const prefixWidth = estimateDisplayWidth(`${prefixPlain} · `);
       const budget = maxWidth - prefixWidth;
       displaySummary = budget >= 4 ? truncateToDisplayColumns(summary, budget) : "";
     }

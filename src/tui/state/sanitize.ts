@@ -108,18 +108,87 @@ export function validateOpenableUrl(rawUrl: string): {
   return { ok: false, reason: `仅允许 HTTPS 或本机回环 HTTP（拒绝 ${parsed.protocol}）` };
 }
 
-export function extractHostFromDisplayText(displayText: string): string | null {
+const DISPLAY_HOST_COMMON_TLDS = new Set<string>([
+  "com",
+  "org",
+  "net",
+  "io",
+  "dev",
+  "ai",
+  "cn",
+  "tw",
+  "hk",
+  "jp",
+  "uk",
+  "gov",
+  "edu",
+  "mil",
+  "co",
+  "me",
+  "app",
+  "xyz",
+  "gg",
+  "tv",
+  "news",
+  "site",
+  "tech",
+  "info",
+  "wiki",
+  "cloud",
+  "blog",
+  "page",
+  "eu",
+  "de",
+  "fr",
+  "kr",
+  "au",
+  "ca",
+  "example",
+  "local",
+]);
+
+function extractAllHostsFromDisplayText(displayText: string): readonly string[] {
   const trimmed = displayText.trim();
-  if (trimmed.length === 0) return null;
+  if (trimmed.length === 0) return [];
+  const hosts: string[] = [];
+  const pushHost = (raw: string): void => {
+    const normalized = raw.toLowerCase().replace(/^www\./, "");
+    if (normalized.length > 0 && !hosts.includes(normalized)) {
+      hosts.push(normalized);
+    }
+  };
+
   const directUrlMatch = /^https?:\/\/([^/\s:?#]+)/i.exec(trimmed);
   if (directUrlMatch?.[1]) {
-    return directUrlMatch[1].toLowerCase();
+    pushHost(directUrlMatch[1]);
   }
-  const bareDomainMatch = /^(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/:?#]|$)/i.exec(trimmed);
-  if (bareDomainMatch?.[1]) {
-    return bareDomainMatch[1].toLowerCase();
+  const directBareMatch = /^(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[/:?#]|$)/i.exec(trimmed);
+  if (directBareMatch?.[1]) {
+    pushHost(directBareMatch[1]);
   }
-  return null;
+
+  const embeddedUrlRe = /https?:\/\/([^/\s:?#<>"'`]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = embeddedUrlRe.exec(trimmed)) !== null) {
+    if (match[1]) pushHost(match[1]);
+  }
+
+  const embeddedDomainRe =
+    /(?:^|[^a-z0-9_.\-/@:\\])(?:www\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?=$|[^a-z0-9_-])/gi;
+  while ((match = embeddedDomainRe.exec(trimmed)) !== null) {
+    const candidate = match[1];
+    if (!candidate) continue;
+    const labels = candidate.toLowerCase().split(".");
+    const tld = labels[labels.length - 1] ?? "";
+    if (labels.length >= 2 && DISPLAY_HOST_COMMON_TLDS.has(tld)) {
+      pushHost(candidate);
+    }
+  }
+  return hosts;
+}
+
+export function extractHostFromDisplayText(displayText: string): string | null {
+  return extractAllHostsFromDisplayText(displayText)[0] ?? null;
 }
 
 export function hasLinkHostMismatch(displayText: string, targetUrl: string): {
@@ -131,14 +200,15 @@ export function hasLinkHostMismatch(displayText: string, targetUrl: string): {
   if (!validated.ok || !validated.host) {
     return { mismatch: false };
   }
-  const displayHost = extractHostFromDisplayText(displayText);
-  if (!displayHost) {
+  const displayHosts = extractAllHostsFromDisplayText(displayText);
+  if (displayHosts.length === 0) {
     return { mismatch: false };
   }
-  const normDisplay = displayHost.replace(/^www\./, "");
   const normTarget = validated.host.replace(/^www\./, "");
-  if (normDisplay !== normTarget) {
-    return { mismatch: true, displayHost: normDisplay, targetHost: normTarget };
+  for (const normDisplay of displayHosts) {
+    if (normDisplay !== normTarget) {
+      return { mismatch: true, displayHost: normDisplay, targetHost: normTarget };
+    }
   }
   return { mismatch: false };
 }

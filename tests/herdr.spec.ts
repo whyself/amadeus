@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -2628,6 +2628,1015 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
       ]);
 
       sub.unsubscribe();
+      await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("本机三家特化日志映射补全、Antigravity 防串会话与分页 fileGeneration 防漂移", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-rich-transcript-"));
+    try {
+      const claudeRoot = path.join(tmpDir, "claude");
+      const codexRoot = path.join(tmpDir, "codex");
+      const agyAppDir = path.join(tmpDir, "antigravity");
+      const agyBrain = path.join(agyAppDir, "brain");
+      const workCwd = path.join(tmpDir, "repo");
+      const otherCwd = path.join(tmpDir, "other-repo");
+      await mkdir(path.join(claudeRoot, "proj", "subagents"), { recursive: true });
+      await mkdir(path.join(codexRoot, "2026", "11"), { recursive: true });
+      await mkdir(path.join(agyBrain, "agy-main", ".system_generated", "logs"), { recursive: true });
+      await mkdir(path.join(agyBrain, "agy-sub", ".system_generated", "logs"), { recursive: true });
+      await mkdir(path.join(agyBrain, "agy-unverified", ".system_generated", "logs"), { recursive: true });
+
+      const baseMs = Date.now() - 3_000;
+
+      const codexFile = path.join(codexRoot, "2026", "11", "rollout-rich.jsonl");
+      const codexInitialLines = [
+        JSON.stringify({
+          timestamp: new Date(baseMs).toISOString(),
+          type: "session_meta",
+          payload: { id: "cx-rich-1", cwd: workCwd },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 100).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [
+              { type: "input_text", text: "<environment_context>cwd=/tmp</environment_context>" },
+              { type: "input_image", filename: "error-shot.png" },
+            ],
+          },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 200).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "reasoning",
+            summary: [{ type: "summary_text", text: "先定位构建失败原因" }],
+          },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 210).toISOString(),
+          type: "event_msg",
+          payload: { type: "agent_reasoning", text: "先定位构建失败原因" },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 250).toISOString(),
+          type: "response_item",
+          payload: { type: "custom_tool_call", call_id: "ct-1", name: "apply_patch", input: "*** Begin Patch" },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 280).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "custom_tool_call_output",
+            call_id: "ct-1",
+            output: "Process exited with code 2\npatch failed",
+          },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 300).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "web_search_call",
+            id: "ws-1",
+            status: "completed",
+            action: { query: "bun sqlite readonly" },
+          },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 320).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "mcp_tool_call",
+            call_id: "mcp-1",
+            server_label: "docs",
+            name: "search",
+            arguments: { q: "herdr" },
+          },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 340).toISOString(),
+          type: "event_msg",
+          payload: {
+            type: "item_completed",
+            item: {
+              type: "mcp_tool_call",
+              call_id: "mcp-1",
+              server: "docs",
+              tool: "search",
+              result: "matched 3 docs",
+              status: "completed",
+            },
+          },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 360).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "local_shell_call",
+            call_id: "sh-pending",
+            action: { command: ["bun", "test"] },
+          },
+        }),
+        JSON.stringify({
+          timestamp: new Date(baseMs + 400).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "已排查补丁失败。" }],
+          },
+        }),
+      ];
+      await writeFile(codexFile, `${codexInitialLines.join("\n")}\n`, "utf8");
+
+      await writeFile(
+        path.join(claudeRoot, "proj", "subagents", "sub-1.jsonl"),
+        `${JSON.stringify({
+          type: "user",
+          sessionId: "cc-sub-ignored",
+          cwd: workCwd,
+          timestamp: new Date(baseMs + 900).toISOString(),
+          message: { role: "user", content: "subagent should be ignored" },
+        })}\n`,
+        "utf8",
+      );
+      await writeFile(
+        path.join(claudeRoot, "proj", "cc-rich.jsonl"),
+        [
+          JSON.stringify({
+            type: "attachment",
+            sessionId: "cc-rich-1",
+            cwd: workCwd,
+            timestamp: new Date(baseMs).toISOString(),
+            attachment: { type: "credential_org", token: "secret" },
+          }),
+          JSON.stringify({
+            type: "user",
+            uuid: "u-cc-1",
+            sessionId: "cc-rich-1",
+            cwd: workCwd,
+            timestamp: new Date(baseMs + 100).toISOString(),
+            message: {
+              role: "user",
+              content: [
+                { type: "image", source: { type: "base64", filename: "ui.png" } },
+                { type: "document", title: "design.pdf" },
+              ],
+            },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            uuid: "a-cc-1",
+            sessionId: "cc-rich-1",
+            cwd: workCwd,
+            timestamp: new Date(baseMs + 200).toISOString(),
+            message: {
+              id: "msg-cc-grp",
+              role: "assistant",
+              content: [
+                { type: "thinking", thinking: "分析设计稿" },
+                { type: "server_tool_use", id: "stu-1", name: "web_search", input: { query: "opentui" } },
+                {
+                  type: "web_search_tool_result",
+                  tool_use_id: "stu-1",
+                  content: { type: "web_search_tool_result_error", error_code: "rate_limited" },
+                },
+                { type: "mcp_tool_use", id: "mtu-1", server_name: "figma", name: "get_node", input: { id: "1" } },
+                { type: "mcp_tool_result", tool_use_id: "mtu-1", content: "ok" },
+              ],
+            },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            uuid: "a-cc-2",
+            sessionId: "cc-rich-1",
+            cwd: workCwd,
+            timestamp: new Date(baseMs + 250).toISOString(),
+            message: {
+              id: "msg-cc-grp",
+              role: "assistant",
+              content: [{ type: "text", text: "设计稿已核对完成。" }],
+            },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const { Database } = await import("bun:sqlite");
+      const db = new Database(path.join(agyAppDir, "conversation_summaries.db"));
+      db.exec(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)",
+      );
+      db.query("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)").run(
+        "agy-main",
+        "Main",
+        JSON.stringify([workCwd]),
+        "",
+        0,
+      );
+      db.query("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)").run(
+        "agy-sub",
+        "Sub",
+        JSON.stringify([workCwd]),
+        "agy-main",
+        1,
+      );
+      db.close();
+
+      await writeFile(
+        path.join(agyBrain, "agy-sub", ".system_generated", "logs", "transcript.jsonl"),
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "subagent task" })}\n`,
+        "utf8",
+      );
+      await writeFile(
+        path.join(agyBrain, "agy-unverified", ".system_generated", "logs", "transcript.jsonl"),
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", cwd: otherCwd, content: "no non-subagent evidence" })}\n`,
+        "utf8",
+      );
+      await writeFile(
+        path.join(agyBrain, "agy-main", ".system_generated", "logs", "transcript_full.jsonl"),
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "FULL_SHOULD_BE_EXCLUDED" })}\n`,
+        "utf8",
+      );
+      await writeFile(
+        path.join(agyBrain, "agy-main", ".system_generated", "logs", "transcript.jsonl"),
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            created_at: new Date(baseMs + 100).toISOString(),
+            attachments: [{ path: "C:\\tmp\\mock-shot.png" }],
+            content: "<ADDITIONAL_METADATA>attached_file: notes.md</ADDITIONAL_METADATA>",
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            created_at: new Date(baseMs + 200).toISOString(),
+            thinking: "核对调用结果",
+            content: "正在处理。",
+            tool_calls: [
+              { call_id: "c1", name: "read_file", arguments: { Path: "a.ts" } },
+              { name: "search", arguments: { q: "x" } },
+              { name: "search", arguments: { q: "y" } },
+            ],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: "TOOL_RESULT",
+            call_id: "c1",
+            is_error: true,
+            error: "ENOENT",
+          }),
+          JSON.stringify({
+            step_index: 3,
+            type: "TOOL_RESULT",
+            tool_name: "search",
+            output: "ambiguous result",
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const mapper = new HerdrTranscriptMapper({
+        claudeCode: [claudeRoot],
+        codex: [codexRoot],
+        antigravity: [agyBrain],
+      });
+
+      const codexTerm: HerdrTerminalInfo = {
+        address: "cx-rich",
+        machine: "local",
+        agent: "codex",
+        cwd: workCwd,
+        argv: ["codex"],
+        state: "live",
+        status: "done",
+        turn: 1,
+        createdMs: baseMs,
+        labels: {},
+        foreground: { program: "codex", pid: 401 },
+      };
+      const cxView = await mapper.readChatView(codexTerm, { limit: 10 });
+      expect(cxView.available).toBe(true);
+      expect(cxView.fileGeneration).toBeDefined();
+      expect(cxView.messages).toHaveLength(2);
+      expect(cxView.messages[0]?.text).toBe("");
+      expect(cxView.messages[0]?.attachmentLabels).toEqual(["error-shot.png"]);
+      expect(cxView.messages[1]?.thinking).toBe("先定位构建失败原因");
+      expect(cxView.messages[1]?.toolCalls?.map((t) => [t.name, t.isError])).toEqual([
+        ["apply_patch", true],
+        ["web_search", false],
+        ["docs/search", false],
+        ["shell", undefined],
+      ]);
+
+      const genBeforeAppend = cxView.fileGeneration!;
+      const appendLine = JSON.stringify({
+        timestamp: new Date(baseMs + 900).toISOString(),
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "继续下一步" }],
+        },
+      });
+      await writeFile(codexFile, `${codexInitialLines.join("\n")}\n${appendLine}\n`, "utf8");
+      const pagedAfterAppend = await mapper.readChatView(codexTerm, {
+        limit: 1,
+        beforeIndex: 2,
+        expectedFileGeneration: genBeforeAppend,
+      });
+      expect(pagedAfterAppend.available).toBe(true);
+      expect(pagedAfterAppend.fileGeneration).toBe(genBeforeAppend);
+      expect(pagedAfterAppend.generationChanged).toBeUndefined();
+      expect(pagedAfterAppend.startIndex).toBe(1);
+
+      await writeFile(
+        codexFile,
+        `${JSON.stringify({
+          timestamp: new Date(baseMs + 2000).toISOString(),
+          type: "session_meta",
+          payload: { id: "cx-rich-1", cwd: workCwd },
+        })}\n${JSON.stringify({
+          timestamp: new Date(baseMs + 2100).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "截断重写后的新首条" }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      const afterTruncate = await mapper.readChatView(codexTerm, {
+        limit: 10,
+        beforeIndex: 2,
+        expectedFileGeneration: genBeforeAppend,
+      });
+      expect(afterTruncate.available).toBe(true);
+      expect(afterTruncate.generationChanged).toBe(true);
+      expect(afterTruncate.fileGeneration).not.toBe(genBeforeAppend);
+      expect(afterTruncate.messages).toHaveLength(1);
+      expect(afterTruncate.messages[0]?.text).toBe("截断重写后的新首条");
+
+      const claudeView = await mapper.readChatView({
+        ...codexTerm,
+        address: "cc-rich",
+        agent: "claude",
+        foreground: { program: "claude", pid: 402 },
+      });
+      expect(claudeView.available).toBe(true);
+      expect(claudeView.sessionId).toBe("cc-rich-1");
+      expect(claudeView.messages).toHaveLength(2);
+      expect(claudeView.messages[0]?.attachmentLabels).toEqual(["ui.png", "design.pdf"]);
+      expect(claudeView.messages[1]?.thinking).toBe("分析设计稿");
+      expect(claudeView.messages[1]?.text).toBe("设计稿已核对完成。");
+      expect(claudeView.messages[1]?.toolCalls?.map((t) => [t.name, t.isError])).toEqual([
+        ["web_search", true],
+        ["figma/get_node", false],
+      ]);
+
+      const agyView = await mapper.readChatView({
+        ...codexTerm,
+        address: "agy-rich",
+        agent: "antigravity",
+        foreground: { program: "agy", pid: 403 },
+      });
+      expect(agyView.available).toBe(true);
+      expect(agyView.sessionId).toBe("agy-main");
+      expect(agyView.messages).toHaveLength(2);
+      expect(agyView.messages[0]?.attachmentLabels).toEqual(["mock-shot.png", "notes.md"]);
+      expect(agyView.messages[1]?.toolCalls?.map((t) => [t.name, t.isError])).toEqual([
+        ["read_file", true],
+        ["search", undefined],
+        ["search", undefined],
+      ]);
+
+      const unverifiedAgy = await mapper.readChatView({
+        ...codexTerm,
+        address: "agy-unverified-term",
+        agent: "antigravity",
+        cwd: otherCwd,
+        labels: { "herdr.session_id": "agy-unverified" },
+        foreground: { program: "agy", pid: 404 },
+      });
+      expect(unverifiedAgy.available).toBe(false);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("远端 POSIX 受控只读探针：大小写敏感路径匹配、分块读取、identity_mismatch 重试与平台不支持降级", async () => {
+    const baseMs = Date.now() - 2_000;
+    const remoteLines = [
+      JSON.stringify({
+        timestamp: new Date(baseMs).toISOString(),
+        type: "session_meta",
+        payload: { id: "remote-cx-1", cwd: "/home/dev/ProjectA" },
+      }),
+      JSON.stringify({
+        timestamp: new Date(baseMs + 200).toISOString(),
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "远端测试消息" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: new Date(baseMs + 400).toISOString(),
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "远端回复完成。" }],
+        },
+      }),
+    ];
+    const fullBytes = Buffer.from(`${remoteLines.join("\n")}\n`, "utf8");
+    let currentInode = "1:500";
+    let readCallCount = 0;
+
+    const remoteMapper = new HerdrTranscriptMapper(undefined, {
+      scanRemoteTranscripts: async ({ machine, agent }) => {
+        if (machine === "win-remote") {
+          return { ok: false, reason: "unsupported_platform" };
+        }
+        if (machine === "nohome-box") {
+          return { ok: false, reason: "missing_home" };
+        }
+        expect(agent).toBe("codex");
+        return {
+          ok: true,
+          truncated: false,
+          candidates: [
+            {
+              rootIndex: 0,
+              relPath: "2026/11/rollout-lower.jsonl",
+              fileIdentity: "1:499",
+              mtimeMs: baseMs + 500,
+              birthtimeMs: baseMs,
+              size: 120,
+              headLines: [
+                JSON.stringify({
+                  timestamp: new Date(baseMs).toISOString(),
+                  type: "session_meta",
+                  payload: { id: "remote-wrong-case", cwd: "/home/dev/projecta" },
+                }),
+              ],
+            },
+            {
+              rootIndex: 0,
+              relPath: "2026/11/rollout-exact.jsonl",
+              fileIdentity: currentInode,
+              mtimeMs: baseMs + 500,
+              birthtimeMs: baseMs,
+              size: fullBytes.byteLength,
+              headLines: [remoteLines[0]!],
+            },
+          ],
+        };
+      },
+      readRemoteTranscriptChunk: async (params) => {
+        readCallCount += 1;
+        if (readCallCount === 1) {
+          currentInode = "1:501";
+          return { ok: false, reason: "identity_mismatch" };
+        }
+        expect(params.expectedFileIdentity).toBe("1:501");
+        const mid = Math.floor(fullBytes.byteLength / 2);
+        if (params.offset === 0) {
+          const part = fullBytes.subarray(0, mid);
+          return {
+            ok: true,
+            dataBase64: part.toString("base64"),
+            bytesRead: part.byteLength,
+            totalSize: fullBytes.byteLength,
+            fileIdentity: currentInode,
+            eof: false,
+          };
+        }
+        const tail = fullBytes.subarray(params.offset);
+        return {
+          ok: true,
+          dataBase64: tail.toString("base64"),
+          bytesRead: tail.byteLength,
+          totalSize: fullBytes.byteLength,
+          fileIdentity: currentInode,
+          eof: true,
+        };
+      },
+    });
+
+    const remoteTerm: HerdrTerminalInfo = {
+      address: "ubuntu24/t1",
+      machine: "ubuntu24",
+      agent: "codex",
+      cwd: "/home/dev/ProjectA",
+      argv: ["codex"],
+      state: "live",
+      status: "done",
+      turn: 1,
+      createdMs: baseMs,
+      labels: {},
+      foreground: { program: "codex", pid: 77 },
+    };
+
+    const view = await remoteMapper.readChatView(remoteTerm);
+    expect(view.available).toBe(true);
+    expect(view.sessionId).toBe("remote-cx-1");
+    expect(view.generationChanged).toBe(true);
+    expect(view.messages).toHaveLength(2);
+    expect(view.messages[1]?.text).toBe("远端回复完成。");
+    expect(readCallCount).toBe(3);
+
+    const winView = await remoteMapper.readChatView({
+      ...remoteTerm,
+      address: "win-remote/t2",
+      machine: "win-remote",
+    });
+    expect(winView.available).toBe(false);
+    expect(winView.reason).toBe("remote_terminal");
+
+    const noHomeView = await remoteMapper.readChatView({
+      ...remoteTerm,
+      address: "nohome-box/t3",
+      machine: "nohome-box",
+    });
+    expect(noHomeView.available).toBe(false);
+    expect(noHomeView.reason).toBe("remote_terminal");
+  });
+
+  test("Codex 审核回归：真实类实例 this 绑定、本机换文件重校验、截断重长前缀哈希换代与 Antigravity 归属/结果边界", async () => {
+    const baseMs = Date.now() - 2_000;
+    const remotePayload = `${JSON.stringify({
+      timestamp: new Date(baseMs).toISOString(),
+      type: "session_meta",
+      payload: { id: "cls-cx-1", cwd: "/srv/app" },
+    })}\n${JSON.stringify({
+      timestamp: new Date(baseMs + 100).toISOString(),
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "from class backend" }],
+      },
+    })}\n`;
+    const remoteBuf = Buffer.from(remotePayload, "utf8");
+
+    class StatefulRemoteBackend {
+      private readonly expectedTag = "bound-ok";
+
+      async scanRemoteTranscripts(params: {
+        readonly machine: string;
+        readonly agent: "claude-code" | "codex" | "antigravity";
+      }) {
+        if (this.expectedTag !== "bound-ok") {
+          throw new Error("lost this binding in scanRemoteTranscripts");
+        }
+        return {
+          ok: true as const,
+          truncated: false,
+          candidates: [
+            {
+              rootIndex: 0,
+              relPath: `${params.machine}/${params.agent}.jsonl`,
+              fileIdentity: "9:900",
+              mtimeMs: baseMs + 500,
+              birthtimeMs: baseMs,
+              size: remoteBuf.byteLength,
+              headLines: [remotePayload.split("\n")[0]!],
+            },
+          ],
+        };
+      }
+
+      async readRemoteTranscriptChunk(params: {
+        readonly expectedFileIdentity?: string;
+      }) {
+        if (this.expectedTag !== "bound-ok") {
+          throw new Error("lost this binding in readRemoteTranscriptChunk");
+        }
+        return {
+          ok: true as const,
+          dataBase64: remoteBuf.toString("base64"),
+          bytesRead: remoteBuf.byteLength,
+          totalSize: remoteBuf.byteLength,
+          fileIdentity: params.expectedFileIdentity ?? "9:900",
+          eof: true,
+        };
+      }
+    }
+
+    const classMapper = new HerdrTranscriptMapper(undefined, new StatefulRemoteBackend());
+    const classView = await classMapper.readChatView({
+      address: "linux-box/c1",
+      machine: "linux-box",
+      agent: "codex",
+      cwd: "/srv/app",
+      argv: ["codex"],
+      state: "live",
+      status: "done",
+      turn: 1,
+      createdMs: baseMs,
+      labels: {},
+      foreground: { program: "codex", pid: 99 },
+    });
+    expect(classView.available).toBe(true);
+    expect(classView.sessionId).toBe("cls-cx-1");
+    expect(classView.messages[0]?.text).toBe("from class backend");
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-audit-reg-"));
+    try {
+      const workCwd = path.join(tmpDir, "work");
+      const otherCwd = path.join(tmpDir, "other");
+      const codexRoot = path.join(tmpDir, "codex");
+      await mkdir(codexRoot, { recursive: true });
+      const codexFile = path.join(codexRoot, "rollout-reverify.jsonl");
+      const headLine = JSON.stringify({
+        timestamp: new Date(baseMs).toISOString(),
+        type: "session_meta",
+        payload: { id: "cx-prefix-1", cwd: workCwd },
+      });
+      await writeFile(
+        codexFile,
+        `${headLine}\n${JSON.stringify({
+          timestamp: new Date(baseMs + 100).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "short-v1" }],
+          },
+        })}\n`,
+        "utf8",
+      );
+
+      const mapper = new HerdrTranscriptMapper({ codex: [codexRoot] });
+      const codexTerm: HerdrTerminalInfo = {
+        address: "cx-reg",
+        machine: "local",
+        agent: "codex",
+        cwd: workCwd,
+        argv: ["codex"],
+        state: "live",
+        status: "done",
+        turn: 1,
+        createdMs: baseMs,
+        labels: {},
+        foreground: { program: "codex", pid: 501 },
+      };
+
+      const v1 = await mapper.readChatView(codexTerm);
+      expect(v1.available).toBe(true);
+      expect(v1.sessionId).toBe("cx-prefix-1");
+
+      await writeFile(
+        codexFile,
+        `${headLine}\n${JSON.stringify({
+          timestamp: new Date(baseMs + 200).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [
+              {
+                type: "input_text",
+                text: "truncated-and-regrown-longer-message-with-identical-first-line",
+              },
+            ],
+          },
+        })}\n`,
+        "utf8",
+      );
+      const v2 = await mapper.readChatView(codexTerm, {
+        ...(v1.fileGeneration ? { expectedFileGeneration: v1.fileGeneration } : {}),
+      });
+      expect(v2.available).toBe(true);
+      expect(v2.generationChanged).toBe(true);
+      expect(v2.fileGeneration).not.toBe(v1.fileGeneration);
+      expect(v2.messages[0]?.text).toBe(
+        "truncated-and-regrown-longer-message-with-identical-first-line",
+      );
+
+      await writeFile(
+        codexFile,
+        `${JSON.stringify({
+          timestamp: new Date(baseMs + 250).toISOString(),
+          type: "session_meta",
+          payload: { id: "cx-in-place-foreign", cwd: otherCwd },
+        })}\n${JSON.stringify({
+          timestamp: new Date(baseMs + 260).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "in-place-foreign-secret-payload-longer-than-before" }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      const afterInPlaceForeign = await mapper.readChatView(codexTerm);
+      expect(afterInPlaceForeign.available).toBe(false);
+      expect(afterInPlaceForeign.reason).toBe("not_found");
+
+      await writeFile(
+        codexFile,
+        `${headLine}\n${JSON.stringify({
+          timestamp: new Date(baseMs + 270).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "restored-own" }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      expect((await mapper.readChatView(codexTerm)).available).toBe(true);
+
+      await unlink(codexFile);
+      const decoyFile = path.join(codexRoot, "decoy.jsonl");
+      await writeFile(decoyFile, "keep-inode-shifted\n", "utf8");
+      await writeFile(
+        codexFile,
+        `${JSON.stringify({
+          timestamp: new Date(baseMs + 300).toISOString(),
+          type: "session_meta",
+          payload: { id: "cx-foreign-session", cwd: otherCwd },
+        })}\n${JSON.stringify({
+          timestamp: new Date(baseMs + 350).toISOString(),
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "foreign-secret" }],
+          },
+        })}\n`,
+        "utf8",
+      );
+      const afterSwap = await mapper.readChatView(codexTerm);
+      if (afterSwap.available) {
+        expect(afterSwap.sessionId).not.toBe("cx-prefix-1");
+      } else {
+        expect(afterSwap.reason).toBe("not_found");
+      }
+
+      const staleRoot = path.join(tmpDir, "codex-stale");
+      await mkdir(staleRoot, { recursive: true });
+      const staleFile = path.join(staleRoot, "stale.jsonl");
+      const oldMs = baseMs - 4 * 60 * 60 * 1_000;
+      await writeFile(
+        staleFile,
+        `${JSON.stringify({
+          timestamp: new Date(oldMs).toISOString(),
+          type: "session_meta",
+          payload: { id: "stale-labeled-id", cwd: workCwd },
+        })}\n`,
+        "utf8",
+      );
+      const oldDate = new Date(oldMs);
+      await utimes(staleFile, oldDate, oldDate);
+      const staleMapper = new HerdrTranscriptMapper({ codex: [staleRoot] });
+      const staleView = await staleMapper.readChatView({
+        ...codexTerm,
+        address: "cx-stale",
+        labels: { "herdr.session_id": "stale-labeled-id" },
+      });
+      expect(staleView.available).toBe(false);
+      expect(staleView.reason).toBe("not_found");
+
+      const agyAppMissingCols = path.join(tmpDir, "agy-missing-cols");
+      const agyBrainMissing = path.join(agyAppMissingCols, "brain");
+      const agyLogMissing = path.join(agyBrainMissing, "conv-no-cols", ".system_generated", "logs");
+      await mkdir(agyLogMissing, { recursive: true });
+      const { Database } = await import("bun:sqlite");
+      const missingColsDb = new Database(path.join(agyAppMissingCols, "conversation_summaries.db"));
+      missingColsDb.exec(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)",
+      );
+      missingColsDb
+        .query("INSERT INTO conversation_summaries VALUES (?, ?)")
+        .run("conv-no-cols", JSON.stringify([workCwd]));
+      missingColsDb.close();
+      await writeFile(
+        path.join(agyLogMissing, "transcript.jsonl"),
+        `${JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: new Date(baseMs).toISOString(),
+          content: "hello",
+        })}\n`,
+        "utf8",
+      );
+      const missingColsMapper = new HerdrTranscriptMapper({ antigravity: [agyBrainMissing] });
+      const missingColsView = await missingColsMapper.readChatView({
+        ...codexTerm,
+        address: "agy-no-cols",
+        agent: "antigravity",
+        foreground: { program: "agy", pid: 502 },
+      });
+      expect(missingColsView.available).toBe(false);
+      expect(missingColsView.reason).toBe("not_found");
+
+      const agyAppNested = path.join(tmpDir, "agy-nested");
+      const agyBrainNested = path.join(agyAppNested, "brain");
+      const agyLogNested = path.join(agyBrainNested, "conv-nested", ".system_generated", "logs");
+      await mkdir(agyLogNested, { recursive: true });
+      const nestedDb = new Database(path.join(agyAppNested, "conversation_summaries.db"));
+      nestedDb.exec(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)",
+      );
+      nestedDb
+        .query("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)")
+        .run("conv-nested", JSON.stringify([workCwd]), "", 0);
+      nestedDb.close();
+      await writeFile(
+        path.join(agyLogNested, "transcript.jsonl"),
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            created_at: new Date(baseMs).toISOString(),
+            content: "检查构建",
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            created_at: new Date(baseMs + 100).toISOString(),
+            content: "已执行检查。",
+            tool_calls: [
+              { id: "c-inline", name: "read_file", arguments: { path: "README.md" } },
+              { id: "c-cmd", name: "run_command", arguments: { cmd: "bun test" } },
+            ],
+            tool_results: [{ call_id: "c-inline", output: "readme-body", ok: true }],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: "COMMAND_STATUS",
+            call_id: "c-cmd",
+            status: "running",
+            output: "running...",
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const nestedMapper = new HerdrTranscriptMapper({ antigravity: [agyBrainNested] });
+      const agyTerm: HerdrTerminalInfo = {
+        ...codexTerm,
+        address: "agy-nested",
+        agent: "antigravity",
+        foreground: { program: "agy", pid: 503 },
+      };
+      const midView = await nestedMapper.readChatView(agyTerm);
+      expect(midView.available).toBe(true);
+      expect(midView.messages[1]?.toolCalls?.[0]?.resultSummary).toBe("readme-body");
+      expect(midView.messages[1]?.toolCalls?.[0]?.isError).toBe(false);
+      expect(midView.messages[1]?.toolCalls?.[1]?.isError).toBeUndefined();
+
+      await writeFile(
+        path.join(agyLogNested, "transcript.jsonl"),
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            created_at: new Date(baseMs).toISOString(),
+            content: "检查构建",
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            created_at: new Date(baseMs + 100).toISOString(),
+            content: "已执行检查。",
+            tool_calls: [
+              { id: "c-inline", name: "read_file", arguments: { path: "README.md" } },
+              { id: "c-cmd", name: "run_command", arguments: { cmd: "bun test" } },
+            ],
+            tool_results: [{ call_id: "c-inline", output: "readme-body", ok: true }],
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: "COMMAND_STATUS",
+            call_id: "c-cmd",
+            status: "running",
+            output: "running...",
+          }),
+          JSON.stringify({
+            step_index: 3,
+            type: "COMMAND_STATUS",
+            call_id: "c-cmd",
+            status: "failed",
+            exit_code: 1,
+            output: "test failed",
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const finalView = await nestedMapper.readChatView(agyTerm);
+      expect(finalView.available).toBe(true);
+      expect(finalView.messages[1]?.toolCalls?.[1]?.isError).toBe(true);
+      expect(finalView.messages[1]?.toolCalls?.[1]?.resultSummary).toBe("test failed");
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("#126-1 多行/Codex 发送 Enter 补偿：残留末行自动补发 1 次 Enter，已 working 或已清空时不误发", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-enter-fallback-"));
+    try {
+      const core = new MockHerdrCoreBackend();
+      const baseTerm: HerdrTerminalInfo = {
+        address: "cx-enter-1",
+        machine: "local",
+        agent: "codex",
+        cwd: tmpDir,
+        argv: ["codex"],
+        state: "live",
+        status: "idle",
+        turn: 2,
+        createdMs: 1_000,
+        labels: { "amadeus.managed": "true" },
+        foreground: { program: "codex", pid: 700 },
+      };
+      core.terminals.set("cx-enter-1", baseTerm);
+
+      const { plugin, handle } = createHerdrPluginWithHandle({
+        backend: core,
+        enterFallbackDelayMs: 0,
+      });
+      const { provider } = createScriptedProvider([]);
+      const host = createDefaultSessionHost(makeHostConfig(tmpDir, provider, { plugins: [plugin] }));
+      await host.start();
+      await waitForCondition(() => core.isConnected());
+
+      core.sendTerminal = async (params) => {
+        core.sendCalls.push(params);
+        return { sent: true };
+      };
+      core.screens.set(
+        "cx-enter-1",
+        "Codex session\n› 请看这张截图\n  C:\\tmp\\herdr-upload\\shot-01.png\n",
+      );
+      const r1 = await handle.sendToAgent(
+        "cx-enter-1",
+        "请看这张截图\nC:\\tmp\\herdr-upload\\shot-01.png",
+      );
+      expect(r1.sent).toBe(true);
+      expect(core.keysCalls).toEqual([{ terminal: "cx-enter-1", keys: ["Enter"] }]);
+
+      core.keysCalls.length = 0;
+      core.screens.set(
+        "cx-enter-1",
+        "Codex session\n• 用户: 第二条\n• C:\\tmp\\herdr-upload\\shot-02.png\n›\n",
+      );
+      const r2 = await handle.sendToAgent(
+        "cx-enter-1",
+        "第二条\nC:\\tmp\\herdr-upload\\shot-02.png",
+      );
+      expect(r2.sent).toBe(true);
+      expect(core.keysCalls).toHaveLength(0);
+
+      core.keysCalls.length = 0;
+      core.screens.set(
+        "cx-enter-1",
+        "Codex session\n› 第三条\n  C:\\tmp\\herdr-upload\\shot-03.png\n",
+      );
+      core.sendTerminal = async (params) => {
+        core.sendCalls.push(params);
+        core.terminals.set("cx-enter-1", {
+          ...baseTerm,
+          status: "working",
+        });
+        return { sent: true };
+      };
+      const r3 = await handle.sendToAgent(
+        "cx-enter-1",
+        "第三条\nC:\\tmp\\herdr-upload\\shot-03.png",
+      );
+      expect(r3.sent).toBe(true);
+      expect(core.keysCalls).toHaveLength(0);
+
+      core.terminals.set("cx-enter-1", baseTerm);
+      core.sendTerminal = async (params) => {
+        core.sendCalls.push(params);
+        core.terminals.set("cx-enter-1", {
+          ...baseTerm,
+          status: "blocked",
+        });
+        return { sent: true };
+      };
+      const r4 = await handle.sendToAgent(
+        "cx-enter-1",
+        "第四条\nC:\\tmp\\herdr-upload\\shot-04.png",
+      );
+      expect(r4.sent).toBe(true);
+      expect(core.keysCalls).toHaveLength(0);
+
       await host.stop();
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
