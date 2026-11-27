@@ -218,6 +218,7 @@ export interface ActiveModelSnapshot {
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
   readonly nativeWebSearch: boolean;
+  readonly nativeWebFetch?: boolean;
 }
 
 export interface ResolvedModelTarget {

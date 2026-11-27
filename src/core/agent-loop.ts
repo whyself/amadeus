@@ -101,11 +101,13 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
         messages: ctx.messages,
         signal: turnSignal,
       })) {
-        accumulator.push(chunk);
+        const mergedActivity = accumulator.push(chunk);
         if (chunk.type === "text_delta") {
           await deps.onEvent({ type: "text_delta", text: chunk.text });
         } else if (chunk.type === "reasoning_delta") {
           await deps.onEvent({ type: "reasoning_delta", text: chunk.text });
+        } else if (chunk.type === "server_tool_activity" && mergedActivity) {
+          await deps.onEvent({ type: "server_tool_activity", activity: mergedActivity });
         }
       }
     } catch (error) {
@@ -187,6 +189,7 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
         assistantText: turn.assistantText,
         reasoningText: turn.reasoningText,
         ...(providerReasoning ? { providerReasoning } : {}),
+        ...(turn.serverActivities.length > 0 ? { serverActivities: turn.serverActivities } : {}),
         toolCalls: [],
         results: [],
         usage: turn.usage,
@@ -235,6 +238,7 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
       assistantText: turn.assistantText,
       reasoningText: turn.reasoningText,
       ...(providerReasoning ? { providerReasoning } : {}),
+      ...(turn.serverActivities.length > 0 ? { serverActivities: turn.serverActivities } : {}),
       toolCalls: turn.toolCalls,
       results,
       usage: turn.usage,

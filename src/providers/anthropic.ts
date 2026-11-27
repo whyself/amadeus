@@ -1,4 +1,8 @@
-import { parseToolArguments } from "../core/stream-accumulator.ts";
+import {
+  parseToolArguments,
+  sanitizeServerToolActivity,
+} from "../core/stream-accumulator.ts";
+import { MAX_SERVER_ACTIVITIES_PER_TURN } from "../core/types.ts";
 import type {
   ImageInput,
   LlmMessage,
@@ -7,6 +11,9 @@ import type {
   LlmUsage,
   ModelProvider,
   ModelStreamParams,
+  ServerToolActivity,
+  ServerToolKind,
+  ServerToolSourceRef,
   SystemBlock,
   ToolSchema,
 } from "../core/types.ts";
@@ -34,7 +41,7 @@ import {
   sanitizeProviderThrownError,
   sanitizeUpstreamErrorToken,
 } from "./types.ts";
-import type { AnthropicProviderConfig } from "./types.ts";
+import type { AnthropicNativeWebToolsDialect, AnthropicProviderConfig } from "./types.ts";
 
 interface AnthropicTextBlock {
   readonly type: "text";
@@ -92,6 +99,17 @@ interface ActiveThinkingBlock {
   data: string;
 }
 
+interface ActiveServerToolBlock {
+  readonly id: string;
+  tool: ServerToolKind;
+  query?: string;
+  url?: string;
+  inputJson: string;
+  inputTruncated: boolean;
+}
+
+const MAX_SERVER_INPUT_JSON_CHARS = 8_192;
+
 type ImageMediaType = ImageInput["mediaType"];
 
 function encodeSystemBlocks(blocks: readonly SystemBlock[]): readonly AnthropicTextBlock[] {
@@ -109,19 +127,216 @@ const ANTHROPIC_NATIVE_WEB_SEARCH_TOOL: Readonly<Record<string, unknown>> = {
   name: "web_search",
 };
 
+const ANTHROPIC_NATIVE_WEB_FETCH_TOOL: Readonly<Record<string, unknown>> = {
+  type: "web_fetch_20250910",
+  name: "web_fetch",
+};
+
+const DEEPSEEK_NATIVE_WEB_SEARCH_TOOL: Readonly<Record<string, unknown>> = {
+  type: "deepseek_web_search",
+  name: "deepseek_web_search",
+};
+
+const DEEPSEEK_NATIVE_WEB_FETCH_TOOL: Readonly<Record<string, unknown>> = {
+  type: "deepseek_read_url",
+  name: "deepseek_read_url",
+};
+
+function resolveAnthropicNativeWebDialect(
+  raw: AnthropicNativeWebToolsDialect | undefined,
+): AnthropicNativeWebToolsDialect {
+  if (raw === undefined || raw === "standard") return "standard";
+  if (raw === "deepseek") return "deepseek";
+  throw new Error(
+    `Invalid Anthropic nativeWebToolsDialect "${String(raw)}": expected "standard" or "deepseek".`,
+  );
+}
+
 function encodeTools(
   tools: readonly ToolSchema[],
   nativeWebSearch: boolean,
+  nativeWebFetch: boolean,
+  dialect: AnthropicNativeWebToolsDialect,
 ): readonly Record<string, unknown>[] {
   const encoded: Record<string, unknown>[] = tools.map((tool) => ({
     name: tool.name,
     description: tool.description,
     input_schema: tool.inputSchema,
   }));
+  if (dialect === "deepseek") {
+    if (nativeWebSearch && !tools.some((tool) => tool.name === "deepseek_web_search")) {
+      encoded.push({ ...DEEPSEEK_NATIVE_WEB_SEARCH_TOOL });
+    }
+    if (nativeWebFetch && !tools.some((tool) => tool.name === "deepseek_read_url")) {
+      encoded.push({ ...DEEPSEEK_NATIVE_WEB_FETCH_TOOL });
+    }
+    return encoded;
+  }
   if (nativeWebSearch && !tools.some((tool) => tool.name === "web_search")) {
     encoded.push({ ...ANTHROPIC_NATIVE_WEB_SEARCH_TOOL });
   }
+  if (nativeWebFetch && !tools.some((tool) => tool.name === "web_fetch")) {
+    encoded.push({ ...ANTHROPIC_NATIVE_WEB_FETCH_TOOL });
+  }
   return encoded;
+}
+
+function mapAnthropicServerToolKind(name: string | undefined): ServerToolKind | null {
+  if (name === "web_search" || name === "deepseek_web_search") return "web_search";
+  if (name === "web_fetch" || name === "deepseek_read_url") return "web_fetch";
+  return null;
+}
+
+function extractStringList(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && item.trim().length > 0) {
+      out.push(item.trim());
+    }
+  }
+  return out;
+}
+
+function extractAnthropicServerInput(
+  initialTool: ServerToolKind,
+  input: Record<string, unknown> | undefined,
+): {
+  readonly tool: ServerToolKind;
+  readonly query?: string;
+  readonly url?: string;
+} {
+  if (!input) {
+    return { tool: initialTool };
+  }
+  const action = readString(input, "action");
+  const tool: ServerToolKind =
+    action === "open_page" || action === "find_in_page" ? "web_fetch" : initialTool;
+  const queries = extractStringList(input["queries"]);
+  const singleQuery = readString(input, "query") ?? readString(input, "pattern");
+  const query =
+    queries.length > 0
+      ? queries.join("; ")
+      : singleQuery && singleQuery.trim().length > 0
+        ? singleQuery.trim()
+        : undefined;
+  const url = readString(input, "url");
+  return {
+    tool,
+    ...(query !== undefined ? { query } : {}),
+    ...(url !== undefined ? { url } : {}),
+  };
+}
+
+const MAX_RAW_SERVER_SOURCE_SCAN = 64;
+
+function parseAnthropicWebSearchResultBlock(
+  id: string,
+  content: unknown,
+): ServerToolActivity | null {
+  if (isJsonRecord(content)) {
+    const contentType = readString(content, "type");
+    const errorCode = readString(content, "error_code");
+    if (contentType === "web_search_tool_result_error" || errorCode !== undefined) {
+      return sanitizeServerToolActivity({
+        id,
+        tool: "web_search",
+        phase: "failed",
+        error: errorCode ?? "web_search_error",
+      });
+    }
+    return null;
+  }
+  if (!Array.isArray(content)) return null;
+
+  let resultCount = 0;
+  let firstErrorCode: string | undefined;
+  const sources: ServerToolSourceRef[] = [];
+  for (const item of content) {
+    if (!isJsonRecord(item)) continue;
+    const itemType = readString(item, "type");
+    const errCode = readString(item, "error_code");
+    if (itemType === "web_search_tool_result_error" || errCode !== undefined) {
+      firstErrorCode ??= errCode ?? "web_search_error";
+      continue;
+    }
+    const url = readString(item, "url");
+    if (itemType === "web_search_result" || url !== undefined) {
+      resultCount += 1;
+      if (url !== undefined && sources.length < MAX_RAW_SERVER_SOURCE_SCAN) {
+        const title = readString(item, "title");
+        const pageAge = readString(item, "page_age");
+        const snippet = readString(item, "snippet");
+        sources.push({
+          url,
+          ...(title !== undefined ? { title } : {}),
+          ...(pageAge !== undefined ? { pageAge } : {}),
+          ...(snippet !== undefined ? { snippet } : {}),
+        });
+      }
+    }
+  }
+  if (resultCount === 0 && firstErrorCode !== undefined) {
+    return sanitizeServerToolActivity({
+      id,
+      tool: "web_search",
+      phase: "failed",
+      error: firstErrorCode,
+    });
+  }
+  return sanitizeServerToolActivity({
+    id,
+    tool: "web_search",
+    phase: "completed",
+    resultCount,
+    ...(sources.length > 0 ? { sources } : {}),
+  });
+}
+
+function parseAnthropicWebFetchResultBlock(
+  id: string,
+  content: unknown,
+): ServerToolActivity | null {
+  if (Array.isArray(content)) {
+    for (const entry of content) {
+      const parsed = parseAnthropicWebFetchResultBlock(id, entry);
+      if (parsed) return parsed;
+    }
+    return null;
+  }
+  if (!isJsonRecord(content)) return null;
+  const contentType = readString(content, "type");
+  const errorCode = readString(content, "error_code");
+  if (contentType === "web_fetch_tool_result_error" || errorCode !== undefined) {
+    return sanitizeServerToolActivity({
+      id,
+      tool: "web_fetch",
+      phase: "failed",
+      error: errorCode ?? "web_fetch_error",
+    });
+  }
+  const url = readString(content, "url");
+  const doc = readRecord(content, "content");
+  const title = (doc ? readString(doc, "title") : undefined) ?? readString(content, "title");
+  const publishedAt =
+    readString(content, "published_at") ?? (doc ? readString(doc, "published_at") : undefined);
+  const sources: ServerToolSourceRef[] =
+    url !== undefined
+      ? [
+          {
+            url,
+            ...(title !== undefined ? { title } : {}),
+            ...(publishedAt !== undefined ? { pageAge: publishedAt } : {}),
+          },
+        ]
+      : [];
+  return sanitizeServerToolActivity({
+    id,
+    tool: "web_fetch",
+    phase: "completed",
+    ...(url !== undefined ? { url } : {}),
+    ...(sources.length > 0 ? { sources } : {}),
+  });
 }
 
 function encodeAnthropicImage(image: ImageInput): AnthropicImageBlock {
@@ -348,6 +563,8 @@ export function createAnthropicProvider(config: AnthropicProviderConfig): ModelP
   const anthropicVersion = config.anthropicVersion ?? "2023-06-01";
   const maxTokens = config.maxOutputTokens ?? 4_096;
   const nativeWebSearch = config.nativeWebSearch === true;
+  const nativeWebFetch = config.nativeWebFetch === true;
+  const nativeWebToolsDialect = resolveAnthropicNativeWebDialect(config.nativeWebToolsDialect);
   const { thinking, outputConfig } = resolveAnthropicThinkingPayloads(config, maxTokens);
 
   return {
@@ -356,7 +573,12 @@ export function createAnthropicProvider(config: AnthropicProviderConfig): ModelP
     endpointDigest,
     async *stream(params: ModelStreamParams): AsyncIterable<LlmStreamChunk> {
       const systemBlocks = encodeSystemBlocks(params.system);
-      const tools = encodeTools(params.tools, nativeWebSearch);
+      const tools = encodeTools(
+        params.tools,
+        nativeWebSearch,
+        nativeWebFetch,
+        nativeWebToolsDialect,
+      );
       const body: Record<string, unknown> = {
         model: config.modelId,
         max_tokens: maxTokens,
@@ -441,9 +663,18 @@ export function createAnthropicProvider(config: AnthropicProviderConfig): ModelP
       };
       const blockToToolIndex = new Map<number, number>();
       const activeThinkingBlocks = new Map<number, ActiveThinkingBlock>();
+      const activeServerBlocks = new Map<number, ActiveServerToolBlock>();
+      const seenServerIds = new Set<string>();
       let nextToolIndex = 0;
       let stopReason: LlmStopReason | null = null;
       let sawAnyEvent = false;
+
+      const canTrackServerId = (id: string): boolean => {
+        if (seenServerIds.has(id)) return true;
+        if (seenServerIds.size >= MAX_SERVER_ACTIVITIES_PER_TURN) return false;
+        seenServerIds.add(id);
+        return true;
+      };
 
       try {
         for await (const sse of parseSseStream(response.body, params.signal)) {
@@ -502,6 +733,49 @@ export function createAnthropicProvider(config: AnthropicProviderConfig): ModelP
               signature: "",
               data: readString(block, "data") ?? "",
             });
+          } else if (blockIndex !== undefined && block && blockType === "server_tool_use") {
+            const rawToolName = readString(block, "name");
+            const mappedTool = mapAnthropicServerToolKind(rawToolName);
+            if (mappedTool) {
+              const id = readString(block, "id") ?? `server_block_${blockIndex}`;
+              if (canTrackServerId(id)) {
+                const initial = extractAnthropicServerInput(mappedTool, readRecord(block, "input"));
+                activeServerBlocks.set(blockIndex, {
+                  id,
+                  tool: initial.tool,
+                  ...(initial.query !== undefined ? { query: initial.query } : {}),
+                  ...(initial.url !== undefined ? { url: initial.url } : {}),
+                  inputJson: "",
+                  inputTruncated: false,
+                });
+                const activity = sanitizeServerToolActivity({
+                  id,
+                  tool: initial.tool,
+                  phase: "started",
+                  ...(initial.query !== undefined ? { query: initial.query } : {}),
+                  ...(initial.url !== undefined ? { url: initial.url } : {}),
+                });
+                if (activity) {
+                  yield { type: "server_tool_activity", activity };
+                }
+              }
+            }
+          } else if (blockIndex !== undefined && block && blockType === "web_search_tool_result") {
+            const id = readString(block, "tool_use_id") ?? `server_search_${blockIndex}`;
+            if (canTrackServerId(id)) {
+              const activity = parseAnthropicWebSearchResultBlock(id, block["content"]);
+              if (activity) {
+                yield { type: "server_tool_activity", activity };
+              }
+            }
+          } else if (blockIndex !== undefined && block && blockType === "web_fetch_tool_result") {
+            const id = readString(block, "tool_use_id") ?? `server_fetch_${blockIndex}`;
+            if (canTrackServerId(id)) {
+              const activity = parseAnthropicWebFetchResultBlock(id, block["content"]);
+              if (activity) {
+                yield { type: "server_tool_activity", activity };
+              }
+            }
           }
           continue;
         }
@@ -535,14 +809,25 @@ export function createAnthropicProvider(config: AnthropicProviderConfig): ModelP
               active.signature += sig;
             }
           } else if (deltaType === "input_json_delta" && blockIndex !== undefined) {
-            const toolIndex = blockToToolIndex.get(blockIndex);
+            const serverBlock = activeServerBlocks.get(blockIndex);
             const partial = readString(delta, "partial_json");
-            if (toolIndex !== undefined && partial !== undefined && partial.length > 0) {
-              yield {
-                type: "tool_call_delta",
-                index: toolIndex,
-                argumentsDelta: partial,
-              };
+            if (serverBlock) {
+              if (partial !== undefined && partial.length > 0 && !serverBlock.inputTruncated) {
+                if (serverBlock.inputJson.length + partial.length <= MAX_SERVER_INPUT_JSON_CHARS) {
+                  serverBlock.inputJson += partial;
+                } else {
+                  serverBlock.inputTruncated = true;
+                }
+              }
+            } else {
+              const toolIndex = blockToToolIndex.get(blockIndex);
+              if (toolIndex !== undefined && partial !== undefined && partial.length > 0) {
+                yield {
+                  type: "tool_call_delta",
+                  index: toolIndex,
+                  argumentsDelta: partial,
+                };
+              }
             }
           }
           continue;
@@ -551,6 +836,32 @@ export function createAnthropicProvider(config: AnthropicProviderConfig): ModelP
         if (eventType === "content_block_stop") {
           const blockIndex = readNumber(parsed, "index");
           if (blockIndex !== undefined) {
+            const serverBlock = activeServerBlocks.get(blockIndex);
+            if (serverBlock) {
+              activeServerBlocks.delete(blockIndex);
+              if (!serverBlock.inputTruncated && serverBlock.inputJson.trim().length > 0) {
+                const parsedArgs = parseToolArguments(serverBlock.inputJson);
+                if (parsedArgs.ok) {
+                  const extracted = extractAnthropicServerInput(serverBlock.tool, parsedArgs.value);
+                  const changed =
+                    extracted.tool !== serverBlock.tool ||
+                    (extracted.query !== undefined && extracted.query !== serverBlock.query) ||
+                    (extracted.url !== undefined && extracted.url !== serverBlock.url);
+                  if (changed) {
+                    const activity = sanitizeServerToolActivity({
+                      id: serverBlock.id,
+                      tool: extracted.tool,
+                      phase: "in_progress",
+                      ...(extracted.query !== undefined ? { query: extracted.query } : {}),
+                      ...(extracted.url !== undefined ? { url: extracted.url } : {}),
+                    });
+                    if (activity) {
+                      yield { type: "server_tool_activity", activity };
+                    }
+                  }
+                }
+              }
+            }
             const active = activeThinkingBlocks.get(blockIndex);
             if (active) {
               activeThinkingBlocks.delete(blockIndex);

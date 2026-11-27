@@ -979,6 +979,7 @@ export class TuiMainView {
           expanded: toolDetailsExpanded,
           spinnerGlyph: computeSpinnerGlyph(elapsedMs, reducedMotion),
           maxWidth,
+          onCtrlClickLink: this.callbacks.onCtrlClickLink,
         });
 
       case "notice": {
@@ -1392,6 +1393,7 @@ export class TuiMainView {
             spinnerGlyph,
             maxWidth,
             spinnerOnly: existing.toolStructureSignature === structureSig,
+            onCtrlClickLink: this.callbacks.onCtrlClickLink,
           });
           existing.toolSignature = signature;
           existing.toolStructureSignature = structureSig;
@@ -1696,6 +1698,7 @@ export class TuiMainView {
             spinnerGlyph,
             maxWidth,
             spinnerOnly: existing.toolStructureSignature === structureSig,
+            onCtrlClickLink: this.callbacks.onCtrlClickLink,
           });
           existing.toolSignature = signature;
           existing.toolStructureSignature = structureSig;

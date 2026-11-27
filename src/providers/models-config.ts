@@ -12,6 +12,7 @@ import {
   validateBaseUrl,
 } from "./types.ts";
 import type {
+  AnthropicNativeWebToolsDialect,
   AnthropicThinkingMode,
   FetchLike,
   ModelProviderConfig,
@@ -45,6 +46,8 @@ const PROFILE_KEYS = new Set([
   "reasoningDialect",
   "maxTokensField",
   "nativeWebSearch",
+  "nativeWebFetch",
+  "nativeWebToolsDialect",
   "anthropicVersion",
   "anthropicThinkingMode",
   "thinkingBudgets",
@@ -72,6 +75,8 @@ export interface ModelProfileDefinition {
   readonly reasoningDialect?: OpenAiCompletionsReasoningDialect;
   readonly maxTokensField?: OpenAiCompletionsMaxTokensField;
   readonly nativeWebSearch: boolean;
+  readonly nativeWebFetch: boolean;
+  readonly nativeWebToolsDialect?: AnthropicNativeWebToolsDialect;
   readonly anthropicVersion?: string;
   readonly anthropicThinkingMode?: AnthropicThinkingMode;
   readonly thinkingBudgets?: Readonly<Record<string, number>>;
@@ -90,6 +95,7 @@ export interface ModelProfileSummary {
   readonly defaultEffort?: ReasoningEffort;
   readonly supportedEfforts: readonly ReasoningEffort[];
   readonly nativeWebSearch: boolean;
+  readonly nativeWebFetch?: boolean;
   readonly apiKeyConfigured: boolean;
   readonly missingEnvVars: readonly string[];
 }
@@ -221,6 +227,7 @@ function buildProviderConfigFromProfile(
   headers: Readonly<Record<string, string>> | undefined,
   reasoningEffort: ReasoningEffort | undefined,
   nativeWebSearch: boolean,
+  nativeWebFetch: boolean,
   fetchFn?: FetchLike,
 ): ModelProviderConfig {
   const common = {
@@ -244,6 +251,10 @@ function buildProviderConfigFromProfile(
         ...(profile.anthropicThinkingMode ? { thinkingMode: profile.anthropicThinkingMode } : {}),
         ...(profile.thinkingBudgets ? { thinkingBudgets: profile.thinkingBudgets } : {}),
         ...(nativeWebSearch ? { nativeWebSearch: true } : {}),
+        ...(nativeWebFetch ? { nativeWebFetch: true } : {}),
+        ...(profile.nativeWebToolsDialect
+          ? { nativeWebToolsDialect: profile.nativeWebToolsDialect }
+          : {}),
       };
     case "openai-completions":
       return {
@@ -280,6 +291,7 @@ function dryRunValidateProfile(profile: ModelProfileDefinition): void {
       undefined,
       profile.defaultEffort,
       profile.nativeWebSearch,
+      profile.nativeWebFetch,
     );
     createModelProvider(cfg);
     return;
@@ -292,6 +304,7 @@ function dryRunValidateProfile(profile: ModelProfileDefinition): void {
       undefined,
       effort,
       profile.nativeWebSearch,
+      profile.nativeWebFetch,
     );
     createModelProvider(cfg);
   }
@@ -414,6 +427,31 @@ function parseProfileObject(raw: unknown, index: number): ModelProfileDefinition
     );
   }
 
+  const nativeWebFetch = parseOptionalBool(raw["nativeWebFetch"], `${ctx}.nativeWebFetch`) ?? false;
+  if (nativeWebFetch && protocol !== "anthropic-messages") {
+    throw new Error(
+      `Invalid ${ctx}.nativeWebFetch: true requires protocol "anthropic-messages".`,
+    );
+  }
+
+  let nativeWebToolsDialect: AnthropicNativeWebToolsDialect | undefined;
+  if (raw["nativeWebToolsDialect"] !== undefined) {
+    if (protocol !== "anthropic-messages") {
+      throw new Error(
+        `Invalid ${ctx}.nativeWebToolsDialect: requires protocol "anthropic-messages".`,
+      );
+    }
+    if (
+      raw["nativeWebToolsDialect"] !== "standard" &&
+      raw["nativeWebToolsDialect"] !== "deepseek"
+    ) {
+      throw new Error(
+        `Invalid ${ctx}.nativeWebToolsDialect: expected "standard" or "deepseek".`,
+      );
+    }
+    nativeWebToolsDialect = raw["nativeWebToolsDialect"];
+  }
+
   const sendReasoningContent = parseOptionalBool(
     raw["sendReasoningContent"],
     `${ctx}.sendReasoningContent`,
@@ -503,6 +541,8 @@ function parseProfileObject(raw: unknown, index: number): ModelProfileDefinition
     allowInsecureHttp,
     supportedEfforts: Object.freeze(supportedEfforts),
     nativeWebSearch,
+    nativeWebFetch,
+    ...(nativeWebToolsDialect ? { nativeWebToolsDialect } : {}),
     ...(temperature !== undefined ? { temperature } : {}),
     ...(headersTemplates ? { headersTemplates } : {}),
     ...(defaultEffort !== undefined ? { defaultEffort } : {}),
@@ -610,6 +650,27 @@ export function buildModelsConfigFromEnv(
       'AMADEUS_NATIVE_WEB_SEARCH=true requires AMADEUS_PROTOCOL="anthropic-messages" or "openai-responses".',
     );
   }
+  const nativeWebFetch = parseEnvBool(env, "AMADEUS_NATIVE_WEB_FETCH", false);
+  if (nativeWebFetch && protocol !== "anthropic-messages") {
+    throw new Error(
+      'AMADEUS_NATIVE_WEB_FETCH=true requires AMADEUS_PROTOCOL="anthropic-messages".',
+    );
+  }
+  const rawNativeWebDialect = env["AMADEUS_NATIVE_WEB_TOOLS_DIALECT"]?.trim();
+  let nativeWebToolsDialect: AnthropicNativeWebToolsDialect | undefined;
+  if (rawNativeWebDialect) {
+    if (protocol !== "anthropic-messages") {
+      throw new Error(
+        'AMADEUS_NATIVE_WEB_TOOLS_DIALECT requires AMADEUS_PROTOCOL="anthropic-messages".',
+      );
+    }
+    if (rawNativeWebDialect !== "standard" && rawNativeWebDialect !== "deepseek") {
+      throw new Error(
+        `Invalid AMADEUS_NATIVE_WEB_TOOLS_DIALECT "${rawNativeWebDialect}": expected "standard" or "deepseek".`,
+      );
+    }
+    nativeWebToolsDialect = rawNativeWebDialect;
+  }
   const rawDialect = env["AMADEUS_REASONING_DIALECT"]?.trim();
   const reasoningDialect: OpenAiCompletionsReasoningDialect | undefined =
     rawDialect === "openai" || rawDialect === "deepseek" ? rawDialect : undefined;
@@ -660,6 +721,8 @@ export function buildModelsConfigFromEnv(
     allowInsecureHttp,
     supportedEfforts: Object.freeze(supportedEfforts),
     nativeWebSearch,
+    nativeWebFetch,
+    ...(nativeWebToolsDialect ? { nativeWebToolsDialect } : {}),
     ...(defaultEffort !== undefined ? { defaultEffort } : {}),
     ...(protocol === "openai-completions"
       ? {
@@ -704,6 +767,7 @@ function summarizeProfile(
     ...(profile.defaultEffort !== undefined ? { defaultEffort: profile.defaultEffort } : {}),
     supportedEfforts: profile.supportedEfforts,
     nativeWebSearch: profile.nativeWebSearch,
+    nativeWebFetch: profile.nativeWebFetch,
     apiKeyConfigured,
     missingEnvVars: Object.freeze([...missing]),
   });
@@ -785,7 +849,10 @@ export class ModelProfileRegistry {
   resolveProfile(
     profileId: string,
     requestedEffort?: ReasoningEffort,
-    options?: { readonly suppressNativeWebSearch?: boolean },
+    options?: {
+      readonly suppressNativeWebSearch?: boolean;
+      readonly suppressNativeWebFetch?: boolean;
+    },
   ): ResolvedProfileBuild {
     const profile = this.getProfile(profileId);
     if (!profile) {
@@ -837,30 +904,35 @@ export class ModelProfileRegistry {
       resolvedHeaders = Object.freeze(outHeaders);
     }
 
-    const effectiveNative =
+    const effectiveNativeSearch =
       options?.suppressNativeWebSearch === true ? false : profile.nativeWebSearch;
+    const effectiveNativeFetch =
+      options?.suppressNativeWebFetch === true ? false : profile.nativeWebFetch;
     const providerConfig = buildProviderConfigFromProfile(
       profile,
       apiKey,
       resolvedHeaders,
       effort,
-      effectiveNative,
+      effectiveNativeSearch,
+      effectiveNativeFetch,
       this.fetchFn,
     );
     const provider = createModelProvider(providerConfig);
 
-    const providerWithoutNative = effectiveNative
-      ? createModelProvider(
-          buildProviderConfigFromProfile(
-            profile,
-            apiKey,
-            resolvedHeaders,
-            effort,
-            false,
-            this.fetchFn,
-          ),
-        )
-      : provider;
+    const providerWithoutNative =
+      effectiveNativeSearch || effectiveNativeFetch
+        ? createModelProvider(
+            buildProviderConfigFromProfile(
+              profile,
+              apiKey,
+              resolvedHeaders,
+              effort,
+              false,
+              false,
+              this.fetchFn,
+            ),
+          )
+        : provider;
 
     return {
       profile,

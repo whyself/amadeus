@@ -101,10 +101,43 @@ export function totalTurnTokens(usage: LlmUsage): number {
   return totalInputTokens(usage) + usage.outputTokens;
 }
 
+export type ServerToolKind = "web_search" | "web_fetch";
+
+export type ServerToolPhase = "started" | "in_progress" | "completed" | "failed";
+
+export const MAX_SERVER_ACTIVITIES_PER_TURN = 32;
+export const MAX_SERVER_ACTIVITY_SOURCES = 8;
+export const MAX_SERVER_ACTIVITY_ID_CHARS = 128;
+export const MAX_SERVER_ACTIVITY_QUERY_CHARS = 256;
+export const MAX_SERVER_ACTIVITY_URL_CHARS = 1_024;
+export const MAX_SERVER_ACTIVITY_TITLE_CHARS = 200;
+export const MAX_SERVER_ACTIVITY_PAGE_AGE_CHARS = 64;
+export const MAX_SERVER_ACTIVITY_SNIPPET_CHARS = 240;
+export const MAX_SERVER_ACTIVITY_ERROR_CHARS = 240;
+
+export interface ServerToolSourceRef {
+  readonly title?: string;
+  readonly url: string;
+  readonly pageAge?: string;
+  readonly snippet?: string;
+}
+
+export interface ServerToolActivity {
+  readonly id: string;
+  readonly tool: ServerToolKind;
+  readonly phase: ServerToolPhase;
+  readonly query?: string;
+  readonly url?: string;
+  readonly resultCount?: number;
+  readonly sources?: readonly ServerToolSourceRef[];
+  readonly error?: string;
+}
+
 export type LlmStreamChunk =
   | { readonly type: "text_delta"; readonly text: string }
   | { readonly type: "reasoning_delta"; readonly text: string }
   | { readonly type: "reasoning_opaque"; readonly block: Readonly<Record<string, unknown>> }
+  | { readonly type: "server_tool_activity"; readonly activity: ServerToolActivity }
   | {
       readonly type: "tool_call_delta";
       readonly index: number;
@@ -150,6 +183,7 @@ export type AgentLoopEvent =
   | { readonly type: "turn_start"; readonly iteration: number }
   | { readonly type: "text_delta"; readonly text: string }
   | { readonly type: "reasoning_delta"; readonly text: string }
+  | { readonly type: "server_tool_activity"; readonly activity: ServerToolActivity }
   | { readonly type: "usage"; readonly iteration: number; readonly usage: LlmUsage }
   | { readonly type: "tool_exec_start"; readonly call: ToolCallIntent }
   | {
@@ -172,6 +206,7 @@ export interface TurnRecord {
   readonly assistantText: string;
   readonly reasoningText: string;
   readonly providerReasoning?: ProviderReasoningState;
+  readonly serverActivities?: readonly ServerToolActivity[];
   readonly toolCalls: readonly ToolCallIntent[];
   readonly results: readonly ToolResultRecord[];
   readonly usage: LlmUsage;

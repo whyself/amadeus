@@ -1,3 +1,5 @@
+import { sanitizeServerToolActivity } from "../core/stream-accumulator.ts";
+import { MAX_SERVER_ACTIVITIES_PER_TURN } from "../core/types.ts";
 import type {
   ImageInput,
   LlmMessage,
@@ -6,6 +8,10 @@ import type {
   LlmUsage,
   ModelProvider,
   ModelStreamParams,
+  ServerToolActivity,
+  ServerToolKind,
+  ServerToolPhase,
+  ServerToolSourceRef,
   SystemBlock,
   ToolSchema,
 } from "../core/types.ts";
@@ -166,6 +172,108 @@ function normalizeResponsesUsage(usage: Record<string, unknown>): LlmUsage | nul
   };
 }
 
+function extractStringArray(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && item.trim().length > 0) {
+      out.push(item.trim());
+    }
+  }
+  return out;
+}
+
+function mapResponsesWebSearchAction(
+  action: Record<string, unknown> | undefined,
+  fallbackTool: ServerToolKind = "web_search",
+): {
+  readonly tool: ServerToolKind;
+  readonly query?: string;
+  readonly url?: string;
+  readonly sources?: readonly ServerToolSourceRef[];
+} {
+  if (!action) {
+    return { tool: fallbackTool };
+  }
+  const actionType = readString(action, "type");
+  const tool: ServerToolKind =
+    actionType === "open_page" || actionType === "find_in_page"
+      ? "web_fetch"
+      : actionType === "search"
+        ? "web_search"
+        : fallbackTool;
+  const queries = extractStringArray(action["queries"]);
+  const singleQuery = readString(action, "query") ?? readString(action, "pattern");
+  const query =
+    queries.length > 0
+      ? queries.join("; ")
+      : singleQuery && singleQuery.trim().length > 0
+        ? singleQuery.trim()
+        : undefined;
+  const url = readString(action, "url");
+  const rawSources = readArray(action, "sources");
+  const sources: ServerToolSourceRef[] = [];
+  if (rawSources) {
+    for (const rawSource of rawSources) {
+      if (sources.length >= 64) break;
+      if (!isJsonRecord(rawSource)) continue;
+      const srcUrl = readString(rawSource, "url");
+      if (!srcUrl) continue;
+      const srcTitle = readString(rawSource, "title");
+      sources.push({
+        url: srcUrl,
+        ...(srcTitle !== undefined ? { title: srcTitle } : {}),
+      });
+    }
+  }
+  if (sources.length === 0 && tool === "web_fetch" && url !== undefined) {
+    sources.push({ url });
+  }
+  return {
+    tool,
+    ...(query !== undefined ? { query } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(sources.length > 0 ? { sources } : {}),
+  };
+}
+
+function buildResponsesWebSearchActivity(
+  id: string,
+  item: Record<string, unknown>,
+  phaseOverride: ServerToolPhase | null,
+  fallbackTool: ServerToolKind = "web_search",
+): ServerToolActivity | null {
+  const action = readRecord(item, "action");
+  const mapped = mapResponsesWebSearchAction(action, fallbackTool);
+  const rawStatus = readString(item, "status");
+  let phase: ServerToolPhase;
+  let error: string | undefined;
+  if (phaseOverride !== null) {
+    phase = phaseOverride;
+  } else if (rawStatus === "failed") {
+    phase = "failed";
+    error = "web_search_failed";
+  } else if (rawStatus === "incomplete") {
+    phase = "failed";
+    error = "web_search_incomplete";
+  } else if (rawStatus === "completed") {
+    phase = "completed";
+  } else if (rawStatus === "searching" || rawStatus === "in_progress") {
+    phase = "in_progress";
+  } else {
+    phase = "started";
+  }
+  return sanitizeServerToolActivity({
+    id,
+    tool: mapped.tool,
+    phase,
+    ...(mapped.query !== undefined ? { query: mapped.query } : {}),
+    ...(mapped.url !== undefined ? { url: mapped.url } : {}),
+    ...(mapped.sources !== undefined ? { sources: mapped.sources } : {}),
+    ...(error !== undefined ? { error } : {}),
+  });
+}
+
 function responseContainsOutputType(responseObj: Record<string, unknown>, targetType: string): boolean {
   const output = readArray(responseObj, "output");
   if (!output) return false;
@@ -249,7 +357,10 @@ export function createOpenAiResponsesProvider(
       if (config.maxOutputTokens !== undefined) body["max_output_tokens"] = config.maxOutputTokens;
       if (config.temperature !== undefined) body["temperature"] = config.temperature;
       if (reasoning) body["reasoning"] = reasoning;
-      if (includeEncrypted) body["include"] = ["reasoning.encrypted_content"];
+      const includeFields: string[] = [];
+      if (includeEncrypted) includeFields.push("reasoning.encrypted_content");
+      if (nativeWebSearch) includeFields.push("web_search_call.action.sources");
+      if (includeFields.length > 0) body["include"] = includeFields;
 
       let secrets = collectProviderSecretValues("", config.headers);
       let apiKey: string;
@@ -315,12 +426,48 @@ export function createOpenAiResponsesProvider(
 
       const itemIdToToolIndex = new Map<string, number>();
       const outputIndexToToolIndex = new Map<number, number>();
+      const webSearchOutputIndexToId = new Map<number, string>();
+      const webSearchToolById = new Map<string, ServerToolKind>();
       let nextToolIndex = 0;
       let sawFunctionCall = false;
       let sawRefusal = false;
       let latestUsage: LlmUsage | null = null;
       let stopReason: LlmStopReason | null = null;
       let sawAnyEvent = false;
+
+      const trackWebSearchId = (id: string, tool: ServerToolKind): boolean => {
+        if (webSearchToolById.has(id)) {
+          if (tool === "web_fetch") webSearchToolById.set(id, "web_fetch");
+          return true;
+        }
+        if (webSearchToolById.size >= MAX_SERVER_ACTIVITIES_PER_TURN) {
+          return false;
+        }
+        webSearchToolById.set(id, tool);
+        return true;
+      };
+
+      const resolveWebSearchId = (
+        itemId: string | undefined,
+        outputIndex: number | undefined,
+      ): string | undefined => {
+        if (outputIndex !== undefined) {
+          const existing = webSearchOutputIndexToId.get(outputIndex);
+          if (existing) return existing;
+        }
+        if (itemId && itemId.trim().length > 0) {
+          if (outputIndex !== undefined) {
+            webSearchOutputIndexToId.set(outputIndex, itemId);
+          }
+          return itemId;
+        }
+        if (outputIndex !== undefined) {
+          const synthetic = `web_search_${outputIndex}`;
+          webSearchOutputIndexToId.set(outputIndex, synthetic);
+          return synthetic;
+        }
+        return undefined;
+      };
 
       try {
         for await (const sse of parseSseStream(response.body, params.signal)) {
@@ -369,7 +516,8 @@ export function createOpenAiResponsesProvider(
         if (eventType === "response.output_item.added") {
           const item = readRecord(parsed, "item");
           const outputIndex = readNumber(parsed, "output_index");
-          if (item && readString(item, "type") === "function_call") {
+          const itemType = item ? readString(item, "type") : undefined;
+          if (item && itemType === "function_call") {
             const toolIndex = nextToolIndex++;
             sawFunctionCall = true;
             const itemId = readString(item, "id");
@@ -385,14 +533,57 @@ export function createOpenAiResponsesProvider(
               ...(name !== undefined ? { name } : {}),
               argumentsDelta: initialArgs,
             };
+          } else if (item && itemType === "web_search_call") {
+            const id = resolveWebSearchId(readString(item, "id"), outputIndex);
+            if (id) {
+              const activity = buildResponsesWebSearchActivity(id, item, "started");
+              if (activity && trackWebSearchId(activity.id, activity.tool)) {
+                yield { type: "server_tool_activity", activity };
+              }
+            }
+          }
+          continue;
+        }
+
+        if (
+          eventType === "response.web_search_call.in_progress" ||
+          eventType === "response.web_search_call.searching" ||
+          eventType === "response.web_search_call.completed"
+        ) {
+          const itemId = readString(parsed, "item_id");
+          const outputIndex = readNumber(parsed, "output_index");
+          const id = resolveWebSearchId(itemId, outputIndex);
+          if (id) {
+            const fallbackTool = webSearchToolById.get(id) ?? "web_search";
+            const phase: ServerToolPhase =
+              eventType === "response.web_search_call.completed" ? "completed" : "in_progress";
+            const activity = sanitizeServerToolActivity({
+              id,
+              tool: fallbackTool,
+              phase,
+            });
+            if (activity && trackWebSearchId(activity.id, activity.tool)) {
+              yield { type: "server_tool_activity", activity };
+            }
           }
           continue;
         }
 
         if (eventType === "response.output_item.done") {
           const item = readRecord(parsed, "item");
-          if (item && readString(item, "type") === "reasoning") {
+          const outputIndex = readNumber(parsed, "output_index");
+          const itemType = item ? readString(item, "type") : undefined;
+          if (item && itemType === "reasoning") {
             yield { type: "reasoning_opaque", block: { ...item } };
+          } else if (item && itemType === "web_search_call") {
+            const id = resolveWebSearchId(readString(item, "id"), outputIndex);
+            if (id) {
+              const fallbackTool = webSearchToolById.get(id) ?? "web_search";
+              const activity = buildResponsesWebSearchActivity(id, item, null, fallbackTool);
+              if (activity && trackWebSearchId(activity.id, activity.tool)) {
+                yield { type: "server_tool_activity", activity };
+              }
+            }
           }
           continue;
         }
@@ -417,6 +608,20 @@ export function createOpenAiResponsesProvider(
         if (eventType === "response.completed") {
           const responseObj = readRecord(parsed, "response");
           if (responseObj) {
+            const output = readArray(responseObj, "output");
+            if (output) {
+              for (let idx = 0; idx < output.length; idx++) {
+                const item = output[idx];
+                if (!isJsonRecord(item) || readString(item, "type") !== "web_search_call") continue;
+                const id = resolveWebSearchId(readString(item, "id"), idx);
+                if (!id) continue;
+                const fallbackTool = webSearchToolById.get(id) ?? "web_search";
+                const activity = buildResponsesWebSearchActivity(id, item, null, fallbackTool);
+                if (activity && trackWebSearchId(activity.id, activity.tool)) {
+                  yield { type: "server_tool_activity", activity };
+                }
+              }
+            }
             const usageRecord = readRecord(responseObj, "usage");
             if (usageRecord) {
               const normalized = normalizeResponsesUsage(usageRecord);
@@ -434,6 +639,20 @@ export function createOpenAiResponsesProvider(
         if (eventType === "response.incomplete") {
           const responseObj = readRecord(parsed, "response");
           if (responseObj) {
+            const output = readArray(responseObj, "output");
+            if (output) {
+              for (let idx = 0; idx < output.length; idx++) {
+                const item = output[idx];
+                if (!isJsonRecord(item) || readString(item, "type") !== "web_search_call") continue;
+                const id = resolveWebSearchId(readString(item, "id"), idx);
+                if (!id) continue;
+                const fallbackTool = webSearchToolById.get(id) ?? "web_search";
+                const activity = buildResponsesWebSearchActivity(id, item, null, fallbackTool);
+                if (activity && trackWebSearchId(activity.id, activity.tool)) {
+                  yield { type: "server_tool_activity", activity };
+                }
+              }
+            }
             const usageRecord = readRecord(responseObj, "usage");
             if (usageRecord) {
               const normalized = normalizeResponsesUsage(usageRecord);

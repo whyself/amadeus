@@ -14,6 +14,7 @@ import {
   resolveProviderEndpoint,
   runAgentLoop,
   StreamAccumulator,
+  withPreFirstChunkRetry,
 } from "../src/index.ts";
 import type {
   FetchLike,
@@ -1193,5 +1194,310 @@ describe("原生服务端搜索开关（nativeWebSearch）", () => {
     expect(finalized.toolCalls).toHaveLength(0);
     expect(finalized.stopReason).toBe("stop");
     expect(capturedBody?.["tools"]).toEqual([{ type: "web_search" }]);
+    expect(capturedBody?.["include"]).toEqual([
+      "reasoning.encrypted_content",
+      "web_search_call.action.sources",
+    ]);
+  });
+
+  test("anthropic-messages 解析标准与 DeepSeek 原生云端搜索/读网页 SSE 块，绝不混入本地工具且丢弃网页正文与加密块", async () => {
+    const capturedBodies: Record<string, unknown>[] = [];
+    let callIdx = 0;
+    const mockFetch: FetchLike = (_input, init) => {
+      const rawBody = typeof init?.body === "string" ? init.body : "{}";
+      capturedBodies.push(JSON.parse(rawBody) as Record<string, unknown>);
+      callIdx++;
+      if (callIdx === 1) {
+        return Promise.resolve(
+          sseResponse([
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_s1","name":"web_search","input":{}}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"query\\":\\"Bun "}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"1.4 release\\"}"}}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_s1","content":[{"type":"web_search_result","title":"Bun 1.4","url":"https://bun.sh/blog/1.4","page_age":"2 days ago","snippet":"Fast JS runtime","encrypted_content":"SECRET_CIPHER_BLOB"}]}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","id":"srv_s_empty","name":"web_search","input":{"query":"no hits"}}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_s_empty","content":[]}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":4,"content_block":{"type":"server_tool_use","id":"srv_f1","name":"web_fetch","input":{"url":"https://bun.sh/docs"}}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":5,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"srv_f1","content":{"type":"web_fetch_result","url":"https://bun.sh/docs","published_at":"2026-11-20","content":{"type":"document","title":"Bun Docs","source":{"type":"text","media_type":"text/plain","data":"VERY_LONG_PAGE_BODY_MUST_NOT_BE_SAVED"}}}}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":6,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_err","content":{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":7,"delta":{"type":"text_delta","text":"综合搜索完成"}}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30}}\n\n',
+          ]),
+        );
+      }
+      return Promise.resolve(
+        sseResponse([
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"ds_s1","name":"deepseek_web_search","input":{"action":"search","queries":["DeepSeek R2","benchmark"]}}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"ds_f1","name":"deepseek_read_url","input":{"action":"open_page","url":"https://example.com/article"}}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"ds_f1","content":{"type":"web_fetch_tool_result_error","error_code":"unavailable"}}}\n\n',
+          'event: content_block_start\ndata: {"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","tool_use_id":"ds_s1","content":[{"type":"web_search_tool_result_error","error_code":"unavailable"}]}}\n\n',
+          'event: content_block_delta\ndata: {"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"DeepSeek 原生联网回复"}}\n\n',
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}\n\n',
+        ]),
+      );
+    };
+
+    const stdProvider = createModelProvider({
+      protocol: "anthropic-messages",
+      baseUrl: "https://api.anthropic.com",
+      apiKey: "sk-ant-test",
+      modelId: "claude-sonnet-4-5",
+      nativeWebSearch: true,
+      nativeWebFetch: true,
+      fetch: mockFetch,
+    });
+
+    const acc1 = new StreamAccumulator();
+    for await (const chunk of stdProvider.stream({
+      system: [{ text: "sys" }],
+      tools: [],
+      messages: [{ role: "user", content: "check bun" }],
+      signal: new AbortController().signal,
+    })) {
+      acc1.push(chunk);
+    }
+    const turn1 = acc1.finalize();
+    expect(capturedBodies[0]?.["tools"]).toEqual([
+      { type: "web_search_20250305", name: "web_search" },
+      { type: "web_fetch_20250910", name: "web_fetch" },
+    ]);
+    expect(turn1.toolCalls).toHaveLength(0);
+    expect(turn1.stopReason).toBe("stop");
+    expect(turn1.serverActivities).toEqual([
+      {
+        id: "srv_s1",
+        tool: "web_search",
+        phase: "completed",
+        query: "Bun 1.4 release",
+        resultCount: 1,
+        sources: [
+          {
+            url: "https://bun.sh/blog/1.4",
+            title: "Bun 1.4",
+            pageAge: "2 days ago",
+            snippet: "Fast JS runtime",
+          },
+        ],
+      },
+      {
+        id: "srv_s_empty",
+        tool: "web_search",
+        phase: "completed",
+        query: "no hits",
+        resultCount: 0,
+      },
+      {
+        id: "srv_f1",
+        tool: "web_fetch",
+        phase: "completed",
+        url: "https://bun.sh/docs",
+        sources: [
+          {
+            url: "https://bun.sh/docs",
+            title: "Bun Docs",
+            pageAge: "2026-11-20",
+          },
+        ],
+      },
+      {
+        id: "srv_err",
+        tool: "web_search",
+        phase: "failed",
+        error: "max_uses_exceeded",
+      },
+    ]);
+    expect(JSON.stringify(turn1.serverActivities)).not.toContain("SECRET_CIPHER_BLOB");
+    expect(JSON.stringify(turn1.serverActivities)).not.toContain("VERY_LONG_PAGE_BODY");
+
+    const dsProvider = createModelProvider({
+      protocol: "anthropic-messages",
+      baseUrl: "http://127.0.0.1:3425",
+      apiKey: "magpie",
+      modelId: "deepseek-flash",
+      nativeWebSearch: true,
+      nativeWebFetch: true,
+      nativeWebToolsDialect: "deepseek",
+      fetch: mockFetch,
+    });
+    const acc2 = new StreamAccumulator();
+    for await (const chunk of dsProvider.stream({
+      system: [{ text: "sys" }],
+      tools: [],
+      messages: [{ role: "user", content: "ds search" }],
+      signal: new AbortController().signal,
+    })) {
+      acc2.push(chunk);
+    }
+    const turn2 = acc2.finalize();
+    expect(capturedBodies[1]?.["tools"]).toEqual([
+      { type: "deepseek_web_search", name: "deepseek_web_search" },
+      { type: "deepseek_read_url", name: "deepseek_read_url" },
+    ]);
+    expect(turn2.toolCalls).toHaveLength(0);
+    expect(turn2.serverActivities).toEqual([
+      {
+        id: "ds_s1",
+        tool: "web_search",
+        phase: "failed",
+        query: "DeepSeek R2; benchmark",
+        error: "unavailable",
+      },
+      {
+        id: "ds_f1",
+        tool: "web_fetch",
+        phase: "failed",
+        url: "https://example.com/article",
+        error: "unavailable",
+      },
+    ]);
+
+    expect(() =>
+      createModelProvider({
+        protocol: "anthropic-messages",
+        baseUrl: "https://api.anthropic.com",
+        apiKey: "sk-ant-test",
+        modelId: "claude-sonnet-4-5",
+        nativeWebToolsDialect: "invalid" as never,
+      }),
+    ).toThrow(/nativeWebToolsDialect/);
+  });
+
+  test("openai-responses 按 action.type 区分 web_search 与 web_fetch，合并 include 并遵守零发射重试守卫", async () => {
+    let attempts = 0;
+    const mockFetch: FetchLike = () => {
+      attempts++;
+      return Promise.resolve(
+        sseResponse([
+          'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_q1","status":"in_progress"}}\n\n',
+          'data: {"type":"response.web_search_call.searching","output_index":0,"item_id":"ws_q1"}\n\n',
+          'data: {"type":"response.web_search_call.completed","output_index":0,"item_id":"ws_q1"}\n\n',
+          'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws_q1","status":"completed","action":{"type":"search","queries":["TypeScript 6","Bun test"],"sources":[{"url":"https://typescriptlang.org","title":"TypeScript"},{"url":"javascript:alert(1)","title":"Bad"}]}}}\n\n',
+          'data: {"type":"response.output_item.added","output_index":1,"item":{"type":"web_search_call","id":"ws_p1","status":"in_progress","action":{"type":"open_page","url":"https://typescriptlang.org/docs"}}}\n\n',
+          'data: {"type":"response.output_item.done","output_index":1,"item":{"type":"web_search_call","id":"ws_p1","status":"completed","action":{"type":"open_page","url":"https://typescriptlang.org/docs"}}}\n\n',
+          'data: {"type":"response.output_item.done","output_index":2,"item":{"type":"web_search_call","id":"ws_fail","status":"failed","action":{"type":"search","query":"blocked"}}}\n\n',
+          'data: {"type":"response.output_text.delta","delta":"OpenAI 搜索结果"}\n\n',
+          'data: {"type":"response.completed","response":{"output":[{"type":"web_search_call","id":"ws_q1","status":"completed","action":{"type":"search","queries":["TypeScript 6","Bun test"],"sources":[{"url":"https://typescriptlang.org","title":"TypeScript"}]}}],"usage":{"input_tokens":120,"output_tokens":15}}}\n\n',
+        ]),
+      );
+    };
+
+    const provider = createModelProvider({
+      protocol: "openai-responses",
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "sk-test",
+      modelId: "gpt-5",
+      nativeWebSearch: true,
+      fetch: mockFetch,
+    });
+
+    const acc = new StreamAccumulator();
+    for await (const chunk of provider.stream({
+      system: [],
+      tools: [],
+      messages: [{ role: "user", content: "find ts" }],
+      signal: new AbortController().signal,
+    })) {
+      acc.push(chunk);
+    }
+    const turn = acc.finalize();
+    expect(attempts).toBe(1);
+    expect(turn.toolCalls).toHaveLength(0);
+    expect(turn.stopReason).toBe("stop");
+    expect(turn.serverActivities).toEqual([
+      {
+        id: "ws_q1",
+        tool: "web_search",
+        phase: "completed",
+        query: "TypeScript 6; Bun test",
+        sources: [{ url: "https://typescriptlang.org/", title: "TypeScript" }],
+      },
+      {
+        id: "ws_p1",
+        tool: "web_fetch",
+        phase: "completed",
+        url: "https://typescriptlang.org/docs",
+        sources: [{ url: "https://typescriptlang.org/docs" }],
+      },
+      {
+        id: "ws_fail",
+        tool: "web_search",
+        phase: "failed",
+        query: "blocked",
+        error: "web_search_failed",
+      },
+    ]);
+
+    let retryAttempts = 0;
+    const flakyAfterActivity = withPreFirstChunkRetry(
+      {
+        modelId: "flaky",
+        async *stream() {
+          retryAttempts++;
+          yield {
+            type: "server_tool_activity",
+            activity: { id: "ws_1", tool: "web_search", phase: "started", query: "news" },
+          };
+          throw new ProviderError("mid-stream disconnect", {
+            code: "stream_error",
+            protocol: "openai-responses",
+            retryable: true,
+          });
+        },
+      },
+      { maxRetries: 3, initialDelayMs: 1, maxDelayMs: 5 },
+    );
+    let caught: unknown;
+    try {
+      for await (const _chunk of flakyAfterActivity.stream({
+        system: [],
+        tools: [],
+        messages: [],
+        signal: new AbortController().signal,
+      })) {
+        void _chunk;
+      }
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ProviderError);
+    expect(retryAttempts).toBe(1);
+
+    const dupAndIncompleteFetch: FetchLike = () =>
+      Promise.resolve(
+        sseResponse([
+          'data: {"type":"response.web_search_call.searching","output_index":0}\n\n',
+          'data: {"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"web_search_call","id":"ws_late_id","status":"completed","action":{"type":"search","queries":["dedup"],"sources":[{"url":"https://dup.example.com/a"},{"url":"https://dup.example.com/a"},{"url":"https://dup.example.com/a"},{"url":"https://dup.example.com/a"},{"url":"https://dup.example.com/a"},{"url":"https://dup.example.com/a"},{"url":"https://dup.example.com/a"},{"url":"https://dup.example.com/a"},{"url":"https://dup.example.com/b","title":"Distinct B"}]}}]}}\n\n',
+        ]),
+      );
+    const incProvider = createModelProvider({
+      protocol: "openai-responses",
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: "sk-test",
+      modelId: "gpt-5",
+      nativeWebSearch: true,
+      fetch: dupAndIncompleteFetch,
+    });
+    const incAcc = new StreamAccumulator();
+    for await (const chunk of incProvider.stream({
+      system: [],
+      tools: [],
+      messages: [{ role: "user", content: "dedup" }],
+      signal: new AbortController().signal,
+    })) {
+      incAcc.push(chunk);
+    }
+    const incTurn = incAcc.finalize();
+    expect(incTurn.serverActivities).toEqual([
+      {
+        id: "web_search_0",
+        tool: "web_search",
+        phase: "completed",
+        query: "dedup",
+        sources: [
+          { url: "https://dup.example.com/a" },
+          { url: "https://dup.example.com/b", title: "Distinct B" },
+        ],
+      },
+    ]);
   });
 });

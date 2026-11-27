@@ -827,6 +827,7 @@ function activeModelEquals(a: ActiveModelSnapshot, b: ActiveModelSnapshot): bool
     a.contextWindow === b.contextWindow &&
     a.maxOutputTokens === b.maxOutputTokens &&
     a.nativeWebSearch === b.nativeWebSearch &&
+    Boolean(a.nativeWebFetch) === Boolean(b.nativeWebFetch) &&
     stringArraysEqual(a.supportedEfforts, b.supportedEfforts)
   );
 }

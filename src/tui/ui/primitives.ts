@@ -18,11 +18,13 @@ import type {
   SyntaxStyle,
   TextChunk,
 } from "@opentui/core";
+import type { ServerToolSourceRef } from "../../core/types.ts";
 import { TUI_GLYPHS, TUI_LAYOUT } from "../design/tokens.ts";
 import type { TuiThemeTokens } from "../design/tokens.ts";
 import {
   estimateDisplayWidth,
   hasLinkHostMismatch,
+  sanitizeSingleLine,
   truncateToDisplayColumns,
   validateOpenableUrl,
 } from "../state/sanitize.ts";
@@ -441,7 +443,9 @@ export function updateToolLineBlock(
 export interface ToolGroupItemView {
   readonly id: string;
   readonly name: string;
-  readonly status: "running" | "success" | "error" | "unknown";
+  readonly status: "running" | "success" | "error" | "unknown" | "incomplete";
+  readonly isServerTool?: boolean;
+  readonly serverSources?: readonly ServerToolSourceRef[];
   readonly argsSummary?: string;
   readonly resultSummary?: string;
   readonly errorLine?: string;
@@ -484,6 +488,10 @@ export function buildRenderableMessageBlocks(
         id: item.id,
         name: item.name,
         status: item.status,
+        ...(item.isServerTool ? { isServerTool: true } : {}),
+        ...(item.serverSources && item.serverSources.length > 0
+          ? { serverSources: item.serverSources }
+          : {}),
         ...(item.argsSummary ? { argsSummary: item.argsSummary } : {}),
         ...(item.resultSummary ? { resultSummary: item.resultSummary } : {}),
         ...(item.errorLine ? { errorLine: item.errorLine } : {}),
@@ -503,10 +511,12 @@ export function buildToolGroupStructureSignature(
   maxWidth: number,
 ): string {
   const itemSig = items
-    .map(
-      (item) =>
-        `${item.id}:${item.name}:${item.status}:${item.argsSummary ?? ""}:${item.resultSummary ?? ""}:${item.errorLine ?? ""}`,
-    )
+    .map((item) => {
+      const srcSig = item.serverSources
+        ? item.serverSources.map((s) => `${s.title ?? ""}|${s.pageAge ?? ""}@${s.url}`).join(",")
+        : "";
+      return `${item.id}:${item.name}:${item.status}:${item.isServerTool ? "s" : "l"}:${item.argsSummary ?? ""}:${item.resultSummary ?? ""}:${item.errorLine ?? ""}:${srcSig}`;
+    })
     .join("|");
   return `${expanded ? "1" : "0"}|${maxWidth}|${itemSig}`;
 }
@@ -524,23 +534,37 @@ export function buildToolGroupSignature(
 export function formatToolGroupCompactSummary(
   items: readonly ToolGroupItemView[],
 ): {
-  readonly state: "running" | "success" | "error";
+  readonly state: "running" | "success" | "error" | "incomplete";
   readonly headline: string;
   readonly errorCount: number;
+  readonly incompleteCount: number;
 } {
   const total = items.length;
   const runningItems = items.filter((item) => item.status === "running");
   const errorCount = items.filter((item) => item.status === "error").length;
+  const incompleteCount = items.filter((item) => item.status === "incomplete").length;
 
   if (runningItems.length > 0) {
     const active = runningItems[runningItems.length - 1];
     const doneCount = total - runningItems.length;
     const currentIndex = Math.min(total, doneCount + 1);
     const activeName = active?.name ?? "tool";
+    if (active?.isServerTool) {
+      const argPart =
+        active.argsSummary && active.argsSummary.length > 0 ? ` · ${active.argsSummary}` : "";
+      const progressPart = total > 1 ? ` (${currentIndex}/${total})` : "";
+      return {
+        state: "running",
+        headline: `${activeName}${argPart}${progressPart}`,
+        errorCount,
+        incompleteCount,
+      };
+    }
     return {
       state: "running",
       headline: `tool use · ${activeName} (${currentIndex}/${total})`,
       errorCount,
+      incompleteCount,
     };
   }
 
@@ -552,10 +576,13 @@ export function formatToolGroupCompactSummary(
   const shown = entries.slice(0, 3).map(([name, count]) => (count > 1 ? `${name} ×${count}` : name));
   const moreSuffix = entries.length > 3 ? " 等" : "";
   const unit = total === 1 ? "1 tool" : `${total} tools`;
+  const state: "success" | "error" | "incomplete" =
+    errorCount > 0 ? "error" : incompleteCount > 0 ? "incomplete" : "success";
   return {
-    state: errorCount > 0 ? "error" : "success",
+    state,
     headline: `${unit} · ${shown.join(", ")}${moreSuffix}`,
     errorCount,
+    incompleteCount,
   };
 }
 
@@ -567,6 +594,7 @@ export function createToolGroupBlock(params: {
   readonly expanded: boolean;
   readonly spinnerGlyph: string;
   readonly maxWidth: number;
+  readonly onCtrlClickLink?: (displayText: string, url: string) => void;
 }): BoxRenderable {
   const box = new BoxRenderable(params.ctx, {
     id: params.id,
@@ -588,6 +616,7 @@ export function updateToolGroupBlock(
     readonly spinnerGlyph: string;
     readonly maxWidth: number;
     readonly spinnerOnly?: boolean;
+    readonly onCtrlClickLink?: (displayText: string, url: string) => void;
   },
 ): void {
   box.maxWidth = params.maxWidth;
@@ -599,18 +628,25 @@ export function updateToolGroupBlock(
         ? params.spinnerGlyph
         : summary.state === "success"
           ? TUI_GLYPHS.success
-          : TUI_GLYPHS.failure;
+          : summary.state === "incomplete"
+            ? TUI_GLYPHS.incomplete
+            : TUI_GLYPHS.failure;
     const glyphColor =
       summary.state === "running"
         ? params.theme.accent
         : summary.state === "success"
           ? params.theme.success
-          : params.theme.danger;
+          : summary.state === "incomplete"
+            ? params.theme.inkMuted
+            : params.theme.danger;
     const errorSuffix = summary.errorCount > 0 ? ` · ${summary.errorCount} 失败` : "";
+    const incompleteSuffix =
+      summary.incompleteCount > 0 ? ` · ${summary.incompleteCount} 未完成` : "";
     const hintSuffix = params.maxWidth >= 56 ? "  Ctrl+O 展开" : "";
     const reservedCols =
       2 +
       estimateDisplayWidth(errorSuffix) +
+      estimateDisplayWidth(incompleteSuffix) +
       estimateDisplayWidth(hintSuffix);
     const headlineBudget = Math.max(8, params.maxWidth - reservedCols);
     const clippedHeadline = truncateToDisplayColumns(summary.headline, headlineBudget);
@@ -624,6 +660,12 @@ export function updateToolGroupBlock(
       chunks.push(
         plainChunk(" · "),
         fg(params.theme.danger)(`${summary.errorCount} 失败`),
+      );
+    }
+    if (summary.incompleteCount > 0) {
+      chunks.push(
+        plainChunk(" · "),
+        fg(params.theme.inkMuted)(`${summary.incompleteCount} 未完成`),
       );
     }
     if (hintSuffix.length > 0) {
@@ -656,17 +698,19 @@ export function updateToolGroupBlock(
         ? params.spinnerGlyph
         : item.status === "success"
           ? TUI_GLYPHS.success
-          : item.status === "error"
-            ? TUI_GLYPHS.failure
-            : "·";
+          : item.status === "incomplete"
+            ? TUI_GLYPHS.incomplete
+            : item.status === "unknown"
+              ? "·"
+              : TUI_GLYPHS.failure;
     const glyphColor =
       item.status === "running"
         ? params.theme.accent
         : item.status === "success"
           ? params.theme.success
-          : item.status === "error"
-            ? params.theme.danger
-            : params.theme.inkMuted;
+          : item.status === "incomplete" || item.status === "unknown"
+            ? params.theme.inkMuted
+            : params.theme.danger;
     const lineChunks: TextChunk[] = [
       fg(glyphColor)(glyph),
       plainChunk(" "),
@@ -717,6 +761,14 @@ export function updateToolGroupBlock(
           wrapMode: "word",
         }),
       );
+    } else if (item.status === "incomplete") {
+      box.add(
+        new TextRenderable(params.ctx, {
+          id: `${params.id}-inc-${i}`,
+          content: styledLine([plainChunk("  "), fg(params.theme.inkMuted)("未完成")]),
+          wrapMode: "word",
+        }),
+      );
     } else if (item.status === "success" && item.resultSummary) {
       box.add(
         new TextRenderable(params.ctx, {
@@ -725,6 +777,61 @@ export function updateToolGroupBlock(
           wrapMode: "word",
         }),
       );
+    }
+    if (item.serverSources && item.serverSources.length > 0) {
+      for (let s = 0; s < item.serverSources.length; s++) {
+        const src = item.serverSources[s];
+        if (!src) continue;
+        const cleanTitle = src.title ? sanitizeSingleLine(src.title, 100) : "";
+        const cleanAge = src.pageAge ? sanitizeSingleLine(src.pageAge, 32) : "";
+        const cleanUrl = sanitizeSingleLine(src.url, 240);
+        const validated = validateOpenableUrl(src.url);
+        const sourceChunks: TextChunk[] = [plainChunk("  · ")];
+        let prefixCols = estimateDisplayWidth("  · ");
+        if (cleanTitle.length > 0) {
+          sourceChunks.push(fg(params.theme.inkSecondary)(cleanTitle));
+          prefixCols += estimateDisplayWidth(cleanTitle);
+          if (cleanAge.length > 0) {
+            const ageText = ` (${cleanAge})`;
+            sourceChunks.push(fg(params.theme.inkMuted)(ageText));
+            prefixCols += estimateDisplayWidth(ageText);
+          }
+          sourceChunks.push(plainChunk("  "));
+          prefixCols += 2;
+        }
+        if (validated.ok && validated.normalizedUrl) {
+          sourceChunks.push(createLinkChunk(params.theme, cleanUrl, validated.normalizedUrl));
+          const clickUrl = validated.normalizedUrl;
+          const urlStartCol = prefixCols;
+          const srcNode = new TextRenderable(params.ctx, {
+            id: `${params.id}-src-${i}-${s}`,
+            content: styledLine(sourceChunks),
+            wrapMode: "word",
+            onMouseDown(event: MouseEvent) {
+              if (event.button === 0 && event.modifiers.ctrl && params.onCtrlClickLink) {
+                const relY = event.y - srcNode.y;
+                const relX = event.x - srcNode.x;
+                if (relY === 0 && relX < urlStartCol) {
+                  return;
+                }
+                event.preventDefault();
+                event.stopPropagation();
+                params.onCtrlClickLink(cleanUrl, clickUrl);
+              }
+            },
+          });
+          box.add(srcNode);
+        } else {
+          sourceChunks.push(fg(params.theme.inkMuted)(cleanUrl));
+          box.add(
+            new TextRenderable(params.ctx, {
+              id: `${params.id}-src-${i}-${s}`,
+              content: styledLine(sourceChunks),
+              wrapMode: "word",
+            }),
+          );
+        }
+      }
     }
   }
 }

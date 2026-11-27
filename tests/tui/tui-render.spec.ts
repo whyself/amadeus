@@ -2485,4 +2485,223 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       testSetup.renderer.destroy();
     }
   });
+
+  test("云端搜索与读网页实时流进度、折叠汇总、Ctrl+O 来源链接与未完成收敛态及历史回放", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 30, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    host.history.push({
+      id: "hist-web-1",
+      seq: 1,
+      parentId: null,
+      ts: "2026-11-27T08:00:00.000Z",
+      type: "assistant_message",
+      content: "历史云端搜索回答",
+      stopReason: "stop",
+      serverActivities: [
+        {
+          id: "hist-ws-1",
+          tool: "web_search",
+          phase: "completed",
+          query: "历史查询词",
+          resultCount: 3,
+          sources: [
+            { url: "https://example.com/hist", title: "历史来源" },
+            { url: "http://plain.example.com/no-click", title: "明文站点" },
+          ],
+        },
+        {
+          id: "hist-ws-inc",
+          tool: "web_fetch",
+          phase: "in_progress",
+          url: "https://example.com/unfinished",
+        },
+      ],
+    });
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+      const afterHydrate = testSetup.captureCharFrame();
+      expect(afterHydrate).toContain("○ 2 tools · web_search, web_fetch · 1 未完成");
+      expect(afterHydrate).toContain("历史云端搜索回答");
+
+      host.status = "running";
+      host.emit({ type: "state_changed", prev: "ready", next: "running" });
+      host.emit({ type: "turn_started", turnId: "t-web-live", channel: "cli" });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-web-live",
+        channel: "cli",
+        event: {
+          type: "server_tool_activity",
+          activity: {
+            id: "live-ws-1",
+            tool: "web_search",
+            phase: "started",
+            query: "Amadeus release",
+          },
+        },
+      });
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("⠋ web_search · Amadeus release");
+
+      host.emit({
+        type: "loop_event",
+        turnId: "t-web-live",
+        channel: "cli",
+        event: {
+          type: "server_tool_activity",
+          activity: {
+            id: "live-ws-1",
+            tool: "web_search",
+            phase: "completed",
+            query: "Amadeus release",
+            resultCount: 2,
+            sources: [
+              { url: "https://bun.sh/blog/amadeus", title: "Amadeus Blog" },
+            ],
+          },
+        },
+      });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-web-live",
+        channel: "cli",
+        event: {
+          type: "server_tool_activity",
+          activity: {
+            id: "live-wf-1",
+            tool: "web_fetch",
+            phase: "started",
+            url: "https://bun.sh/docs/intro",
+          },
+        },
+      });
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("web_fetch · https://bun.sh/docs/intro (2/2)");
+
+      host.emit({ type: "turn_finished", turnId: "t-web-live", channel: "cli", outcome: "aborted" });
+      host.emit({ type: "state_changed", prev: "running", next: "ready" });
+      await testSetup.renderOnce();
+      const collapsedLive = testSetup.captureCharFrame();
+      expect(collapsedLive).toContain("○ 2 tools · web_search, web_fetch · 1 未完成");
+
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      const expandedFrame = testSetup.captureCharFrame();
+      expect(expandedFrame).toContain("历史查询词");
+      expect(expandedFrame).toContain("命中 3 条");
+      expect(expandedFrame).toContain("Amadeus release");
+      expect(expandedFrame).toContain("命中 2 条");
+      expect(expandedFrame).toContain("Amadeus Blog");
+      expect(expandedFrame).toContain("https://bun.sh/blog/amadeus");
+      expect(expandedFrame).toContain("未完成");
+
+      const frameLines = expandedFrame.split("\n");
+      const httpsRow = frameLines.findIndex((l) => l.includes("https://bun.sh/blog/amadeus"));
+      expect(httpsRow).toBeGreaterThanOrEqual(0);
+      const titleCol = frameLines[httpsRow]!.indexOf("Amadeus Blog");
+      expect(titleCol).toBeGreaterThanOrEqual(0);
+      await testSetup.mockMouse.click(titleCol + 2, httpsRow, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(20);
+      expect(mockPlat.openedUrls).not.toContain("https://bun.sh/blog/amadeus");
+
+      const httpsCol = frameLines[httpsRow]!.indexOf("https://bun.sh/blog/amadeus");
+      await testSetup.mockMouse.click(httpsCol + 4, httpsRow, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(30);
+      expect(mockPlat.openedUrls).toContain("https://bun.sh/blog/amadeus");
+
+      const plainHttpRow = frameLines.findIndex((l) =>
+        l.includes("http://plain.example.com/no-click"),
+      );
+      expect(plainHttpRow).toBeGreaterThanOrEqual(0);
+      const plainCol = frameLines[plainHttpRow]!.indexOf("http://plain.example.com/no-click");
+      await testSetup.mockMouse.click(plainCol + 4, plainHttpRow, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(30);
+      expect(mockPlat.openedUrls).not.toContain("http://plain.example.com/no-click");
+
+      host.status = "running";
+      host.emit({ type: "state_changed", prev: "ready", next: "running" });
+      host.emit({ type: "turn_started", turnId: "t-web-turn2", channel: "cli" });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-web-turn2",
+        channel: "cli",
+        event: {
+          type: "server_tool_activity",
+          activity: { id: "live-ws-1", tool: "web_search", phase: "started", query: "turn2 query" },
+        },
+      });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-web-turn2",
+        channel: "cli",
+        event: {
+          type: "tool_exec_end",
+          callId: "live-ws-1",
+          name: "read_file",
+          output: "local output",
+          isError: false,
+          durationMs: 5,
+        },
+      });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-web-turn2",
+        channel: "cli",
+        event: { type: "text_delta", text: "**bold" },
+      });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-web-turn2",
+        channel: "cli",
+        event: {
+          type: "server_tool_activity",
+          activity: { id: "live-ws-1", tool: "web_search", phase: "started", query: "turn2 query" },
+        },
+      });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-web-turn2",
+        channel: "cli",
+        event: { type: "text_delta", text: " text**" },
+      });
+      const turn2Msgs = app.getState().messages;
+      const turn2Srv = turn2Msgs.find(
+        (m) => m.kind === "tool" && m.isServerTool && m.turnId === "t-web-turn2",
+      );
+      expect(turn2Srv?.kind === "tool" && turn2Srv.status).toBe("running");
+      const turn1Srv = turn2Msgs.find(
+        (m) => m.kind === "tool" && m.isServerTool && m.turnId === "t-web-live" && m.callId === "live-ws-1",
+      );
+      expect(turn1Srv?.kind === "tool" && turn1Srv.status).toBe("success");
+      const lastAsst = [...turn2Msgs].reverse().find((m) => m.kind === "assistant");
+      expect(lastAsst?.kind === "assistant" && lastAsst.content).toBe("**bold text**");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
 });

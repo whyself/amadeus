@@ -670,4 +670,115 @@ describe("runAgentLoop", () => {
       truncated: false,
     });
   });
+
+  test("runAgentLoop 透传并单调归并 server_tool_activity，绝不触发本地工具或重复熔断，并在上限内截断来源", async () => {
+    const manySourcesA = Array.from({ length: 6 }, (_, i) => ({
+      url: `https://example.com/a-${i}`,
+      title: `A ${i}`,
+    }));
+    const manySourcesB = Array.from({ length: 6 }, (_, i) => ({
+      url: `https://example.com/b-${i}`,
+      title: `B ${i}`,
+    }));
+
+    const provider = createScriptedProvider([
+      [
+        {
+          type: "server_tool_activity",
+          activity: { id: "srv-1", tool: "web_search", phase: "started", query: "amadeus" },
+        },
+        {
+          type: "server_tool_activity",
+          activity: {
+            id: "srv-1",
+            tool: "web_search",
+            phase: "completed",
+            resultCount: 0,
+            sources: manySourcesA,
+          },
+        },
+        {
+          type: "server_tool_activity",
+          activity: {
+            id: "srv-1",
+            tool: "web_search",
+            phase: "in_progress",
+            sources: manySourcesB,
+          },
+        },
+        {
+          type: "server_tool_activity",
+          activity: {
+            id: "srv-2",
+            tool: "web_search",
+            phase: "completed",
+          },
+        },
+        {
+          type: "server_tool_activity",
+          activity: {
+            id: "srv-2",
+            tool: "web_fetch",
+            phase: "failed",
+            url: "https://example.com/doc",
+            error: "timeout",
+          },
+        },
+        {
+          type: "server_tool_activity",
+          activity: {
+            id: "srv-2",
+            tool: "web_fetch",
+            phase: "failed",
+            url: "https://example.com/doc",
+            error: "timeout",
+          },
+        },
+        { type: "text_delta", text: "done with web" },
+        {
+          type: "usage",
+          usage: { uncachedInputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10 },
+        },
+        { type: "finish", stopReason: "stop" },
+      ],
+    ]);
+
+    let localExecCalls = 0;
+    const events: AgentLoopEvent[] = [];
+    const appended: TurnRecord[] = [];
+
+    await runAgentLoop({
+      provider,
+      getContext: () => Promise.resolve({ system: [], tools: [], messages: [] }),
+      executeTool: () => {
+        localExecCalls++;
+        return Promise.resolve({ output: "never", isError: false });
+      },
+      onEvent: (ev) => {
+        events.push(ev);
+      },
+      appendTurn: (turn) => {
+        appended.push(turn);
+        return Promise.resolve();
+      },
+      guard: DEFAULT_GUARD,
+      signal: new AbortController().signal,
+    });
+
+    expect(localExecCalls).toBe(0);
+    expect(events.filter((e) => e.type === "server_tool_activity")).toHaveLength(5);
+    expect(appended).toHaveLength(1);
+    const saved = appended[0]!.serverActivities!;
+    expect(saved).toHaveLength(2);
+    expect(saved[0]!.phase).toBe("completed");
+    expect(saved[0]!.resultCount).toBe(0);
+    expect(saved[0]!.sources).toHaveLength(8);
+    expect(saved[1]).toEqual({
+      id: "srv-2",
+      tool: "web_fetch",
+      phase: "failed",
+      url: "https://example.com/doc",
+      error: "timeout",
+    });
+  });
 });

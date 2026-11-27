@@ -14,7 +14,20 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { formatIsoDate } from "../context/prefix.ts";
-import type { ImageInput, ImageMediaType, LlmUsage, TurnRecord } from "../core/types.ts";
+import {
+  isValidServerToolKind,
+  isValidServerToolPhase,
+  sanitizeServerToolActivity,
+} from "../core/stream-accumulator.ts";
+import { MAX_SERVER_ACTIVITIES_PER_TURN } from "../core/types.ts";
+import type {
+  ImageInput,
+  ImageMediaType,
+  LlmUsage,
+  ServerToolActivity,
+  ServerToolSourceRef,
+  TurnRecord,
+} from "../core/types.ts";
 import {
   assertValidByteLimit,
   DEFAULT_MAX_IMAGE_BYTES,
@@ -575,6 +588,118 @@ async function resolveCanonicalSegmentFile(
   return { normalizedRelative, filePath };
 }
 
+function parseStoredServerSource(raw: unknown): ServerToolSourceRef | null {
+  if (!isPlainObject(raw) || typeof raw["url"] !== "string") return null;
+  if (raw["title"] !== undefined && typeof raw["title"] !== "string") return null;
+  if (raw["pageAge"] !== undefined && typeof raw["pageAge"] !== "string") return null;
+  if (raw["snippet"] !== undefined && typeof raw["snippet"] !== "string") return null;
+  return {
+    url: raw["url"],
+    ...(typeof raw["title"] === "string" ? { title: raw["title"] } : {}),
+    ...(typeof raw["pageAge"] === "string" ? { pageAge: raw["pageAge"] } : {}),
+    ...(typeof raw["snippet"] === "string" ? { snippet: raw["snippet"] } : {}),
+  };
+}
+
+function parseStoredServerActivity(raw: unknown): ServerToolActivity | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw["id"] !== "string") return null;
+  if (!isValidServerToolKind(raw["tool"]) || !isValidServerToolPhase(raw["phase"])) return null;
+  if (raw["query"] !== undefined && typeof raw["query"] !== "string") return null;
+  if (raw["url"] !== undefined && typeof raw["url"] !== "string") return null;
+  if (
+    raw["resultCount"] !== undefined &&
+    (typeof raw["resultCount"] !== "number" ||
+      !Number.isInteger(raw["resultCount"]) ||
+      raw["resultCount"] < 0)
+  ) {
+    return null;
+  }
+  if (raw["error"] !== undefined && typeof raw["error"] !== "string") return null;
+  let sources: ServerToolSourceRef[] | undefined;
+  if (raw["sources"] !== undefined) {
+    if (!Array.isArray(raw["sources"])) return null;
+    sources = [];
+    for (const entry of raw["sources"]) {
+      const parsedSource = parseStoredServerSource(entry);
+      if (parsedSource) {
+        sources.push(parsedSource);
+      }
+    }
+  }
+  return sanitizeServerToolActivity({
+    id: raw["id"],
+    tool: raw["tool"],
+    phase: raw["phase"],
+    ...(typeof raw["query"] === "string" ? { query: raw["query"] } : {}),
+    ...(typeof raw["url"] === "string" ? { url: raw["url"] } : {}),
+    ...(typeof raw["resultCount"] === "number" ? { resultCount: raw["resultCount"] } : {}),
+    ...(sources && sources.length > 0 ? { sources } : {}),
+    ...(typeof raw["error"] === "string" ? { error: raw["error"] } : {}),
+  });
+}
+
+function normalizeAssistantServerActivities(rawEvent: SessionEvent): {
+  readonly event: SessionEvent;
+  readonly warningReason?: string;
+} {
+  if (rawEvent.type !== "assistant_message") {
+    return { event: rawEvent };
+  }
+  const rawList: unknown = rawEvent.serverActivities;
+  if (rawList === undefined) {
+    return { event: rawEvent };
+  }
+  if (!Array.isArray(rawList)) {
+    const { serverActivities: _dropped, ...rest } = rawEvent;
+    return {
+      event: rest,
+      warningReason: "Dropped malformed assistant_message.serverActivities field.",
+    };
+  }
+  const valid: ServerToolActivity[] = [];
+  let droppedCount = 0;
+  for (const item of rawList) {
+    if (valid.length >= MAX_SERVER_ACTIVITIES_PER_TURN) {
+      droppedCount += 1;
+      continue;
+    }
+    const parsedItem = parseStoredServerActivity(item);
+    if (!parsedItem) {
+      droppedCount += 1;
+      continue;
+    }
+    valid.push(parsedItem);
+  }
+  if (droppedCount === 0 && valid.length === rawList.length) {
+    return {
+      event: {
+        ...rawEvent,
+        ...(valid.length > 0 ? { serverActivities: valid } : {}),
+      },
+    };
+  }
+  const { serverActivities: _dropped, ...rest } = rawEvent;
+  return {
+    event: {
+      ...rest,
+      ...(valid.length > 0 ? { serverActivities: valid } : {}),
+    },
+    warningReason: `Dropped ${droppedCount} malformed or excess assistant_message.serverActivities item(s).`,
+  };
+}
+
+function cloneServerActivities(
+  activities: readonly ServerToolActivity[],
+): readonly ServerToolActivity[] {
+  return activities.map((act) => ({
+    ...act,
+    ...(act.sources !== undefined
+      ? { sources: act.sources.map((src) => ({ ...src })) }
+      : {}),
+  }));
+}
+
 function cloneCarriedPayload(
   ev: Extract<SessionEvent, { type: "user_message" | "assistant_message" | "tool_result" }>,
 ): SessionEventPayload {
@@ -609,6 +734,9 @@ function cloneCarriedPayload(
                 blocks: ev.providerReasoning.blocks.map((block) => ({ ...block })),
               },
             }
+          : {}),
+        ...(ev.serverActivities !== undefined && ev.serverActivities.length > 0
+          ? { serverActivities: cloneServerActivities(ev.serverActivities) }
           : {}),
         ...(ev.toolCalls !== undefined
           ? { toolCalls: ev.toolCalls.map((call) => ({ ...call })) }
@@ -749,7 +877,15 @@ export class JsonlSessionStore {
         continue;
       }
 
-      events.push(parsed);
+      const normalized = normalizeAssistantServerActivities(parsed);
+      if (normalized.warningReason) {
+        warnings.push({
+          line: i + 1,
+          isTrailingLine: false,
+          reason: normalized.warningReason,
+        });
+      }
+      events.push(normalized.event);
       if (parsed.seq >= maxSeq) {
         maxSeq = parsed.seq;
         lastId = parsed.id;
@@ -890,6 +1026,14 @@ export class JsonlSessionStore {
       (isOptionsObj ? (options as AppendTurnOptions).blobDir : undefined) ??
       path.join(this.blobBaseDir, "blobs");
 
+    const sanitizedServerActivities =
+      turn.serverActivities && turn.serverActivities.length > 0
+        ? turn.serverActivities
+            .slice(0, MAX_SERVER_ACTIVITIES_PER_TURN)
+            .map((item) => sanitizeServerToolActivity(item))
+            .filter((item): item is ServerToolActivity => item !== null)
+        : [];
+
     const payloads: SessionEventPayload[] = [
       {
         type: "assistant_message",
@@ -897,6 +1041,9 @@ export class JsonlSessionStore {
         ...(turn.reasoningText.length > 0 ? { reasoning: turn.reasoningText } : {}),
         ...(turn.providerReasoning !== undefined
           ? { providerReasoning: turn.providerReasoning }
+          : {}),
+        ...(sanitizedServerActivities.length > 0
+          ? { serverActivities: sanitizedServerActivities }
           : {}),
         ...(turn.toolCalls.length > 0 ? { toolCalls: turn.toolCalls } : {}),
         stopReason: turn.stopReason,

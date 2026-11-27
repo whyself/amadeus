@@ -4,6 +4,7 @@ import type {
   LlmStopReason,
   LlmUsage,
   ProviderReasoningState,
+  ServerToolActivity,
   SystemBlock,
   ToolCallIntent,
   ToolSchema,
@@ -118,6 +119,7 @@ export type SessionEventPayload =
       readonly content: string;
       readonly reasoning?: string;
       readonly providerReasoning?: ProviderReasoningState;
+      readonly serverActivities?: readonly ServerToolActivity[];
       readonly toolCalls?: readonly ToolCallIntent[];
       readonly stopReason: LlmStopReason;
     }

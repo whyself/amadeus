@@ -1380,4 +1380,101 @@ describe("装配层协同：Mind 代理跟随/固定覆写、ds-web-tools 避让
       await dirs.cleanup();
     }
   });
+
+  test("models.yaml 校验 nativeWebFetch 与 nativeWebToolsDialect 并在切换时协同避让 ds_web_fetch", async () => {
+    const dirs = await createTempWorkspace();
+    try {
+      expect(() =>
+        parseModelsConfigYaml(
+          [
+            "profiles:",
+            "  - id: bad-dialect",
+            "    protocol: anthropic-messages",
+            "    baseUrl: https://api.anthropic.com",
+            "    apiKey: sk-test",
+            "    modelId: claude-sonnet-4-5",
+            "    contextWindow: 200000",
+            "    maxOutputTokens: 4096",
+            "    nativeWebToolsDialect: unknown",
+          ].join("\n"),
+        ),
+      ).toThrow(/nativeWebToolsDialect/);
+
+      expect(() =>
+        parseModelsConfigYaml(
+          [
+            "profiles:",
+            "  - id: bad-fetch-proto",
+            "    protocol: openai-responses",
+            "    baseUrl: https://api.openai.com/v1",
+            "    apiKey: sk-test",
+            "    modelId: gpt-5",
+            "    contextWindow: 200000",
+            "    maxOutputTokens: 4096",
+            "    nativeWebFetch: true",
+          ].join("\n"),
+        ),
+      ).toThrow(/nativeWebFetch/);
+
+      const yamlPath = path.join(dirs.root, "models-ds-native.yaml");
+      await writeFile(
+        yamlPath,
+        [
+          "default: plain",
+          "profiles:",
+          "  - id: plain",
+          "    protocol: anthropic-messages",
+          "    baseUrl: https://api.anthropic.com",
+          "    apiKey: sk-plain",
+          "    modelId: claude-plain",
+          "    contextWindow: 200000",
+          "    maxOutputTokens: 4096",
+          "  - id: ds-native",
+          "    protocol: anthropic-messages",
+          "    baseUrl: http://127.0.0.1:3425",
+          "    apiKey: sk-ds",
+          "    modelId: deepseek-flash",
+          "    contextWindow: 128000",
+          "    maxOutputTokens: 4096",
+          "    nativeWebSearch: true",
+          "    nativeWebFetch: true",
+          "    nativeWebToolsDialect: deepseek",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const runtime = await assembleModelRuntime({
+        configPath: yamlPath,
+        dsWeb: {
+          enabled: true,
+          apiKey: "ds-key",
+          conflictPolicy: "yield_to_native",
+        },
+      });
+      const host = createSessionHost(
+        makeHostConfig(dirs, runtime.initialProvider, {
+          initialModel: runtime.initialModel,
+          modelResolver: runtime.modelResolver,
+          onReconcileModelSwitch: runtime.onReconcileModelSwitch,
+          plugins: [runtime.dsWebBundle.plugin],
+        }),
+      );
+      await host.start();
+      expect(host.getState().tools.some((t) => t.name === "ds_web_search")).toBe(true);
+      expect(host.getState().tools.some((t) => t.name === "ds_web_fetch")).toBe(true);
+
+      await host.switchModel("ds-native");
+      expect(host.getState().activeModel.nativeWebSearch).toBe(true);
+      expect(host.getState().activeModel.nativeWebFetch).toBe(true);
+      expect(host.getState().tools.some((t) => t.name === "ds_web_search")).toBe(false);
+      expect(host.getState().tools.some((t) => t.name === "ds_web_fetch")).toBe(false);
+
+      await host.switchModel("plain");
+      expect(host.getState().tools.some((t) => t.name === "ds_web_search")).toBe(true);
+      expect(host.getState().tools.some((t) => t.name === "ds_web_fetch")).toBe(true);
+      await host.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
 });

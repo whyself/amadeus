@@ -988,4 +988,121 @@ describe("SegmentedSessionStore 切段、崩溃前滚与 100% 请求重建", () 
     expect(danglingErr).toBeInstanceOf(SessionRecoveryError);
     await danglingStore.releaseLock();
   });
+
+  test("assistant_message.serverActivities 持久化、切段抄录保留、畸形降级剥离不伤正文且与模型投影和指标隔离", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "amadeus-server-act-store-"));
+    tempDirs.push(dir);
+    const fixedDate = new Date("2026-11-27T08:00:00.000Z");
+    const store = new SegmentedSessionStore(dir, () => fixedDate);
+    await store.openAndRecover();
+
+    await store.append({
+      type: "request_header",
+      reason: "initial",
+      header: {
+        model: "claude-sonnet-4-5",
+        prefixHash: "hash-1",
+        system: [{ text: "sys" }],
+        tools: [],
+      },
+    });
+    await store.append({ type: "user_message", content: "查下新闻", channel: "cli" });
+    await store.appendTurn({
+      assistantText: "已查到最新进展。",
+      reasoningText: "",
+      serverActivities: [
+        {
+          id: "ws_hist_1",
+          tool: "web_search",
+          phase: "completed",
+          query: "Amadeus news",
+          resultCount: 2,
+          sources: [{ url: "https://example.com/news", title: "News" }],
+        },
+      ],
+      toolCalls: [],
+      results: [],
+      usage: { uncachedInputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 15 },
+      stopReason: "stop",
+    });
+
+    const activeEvents = (await store.loadActive()).events;
+    const asst = activeEvents.find((e) => e.type === "assistant_message");
+    expect(asst?.type === "assistant_message" && asst.serverActivities).toEqual([
+      {
+        id: "ws_hist_1",
+        tool: "web_search",
+        phase: "completed",
+        query: "Amadeus news",
+        resultCount: 2,
+        sources: [{ url: "https://example.com/news", title: "News" }],
+      },
+    ]);
+
+    const projected = projectToLlmMessages(activeEvents);
+    expect(projected).toEqual([
+      { role: "user", content: "查下新闻" },
+      { role: "assistant", content: "已查到最新进展。" },
+    ]);
+    const reconstructed = reconstructRequestAt(activeEvents, asst!.seq);
+    expect(reconstructed.messages).toEqual([{ role: "user", content: "查下新闻" }]);
+    const metrics = projectSessionMetrics(activeEvents);
+    expect(metrics.toolCallCount).toBe(0);
+    expect(metrics.toolErrorCount).toBe(0);
+
+    await store.rotateSegment({
+      coveredUpToSeq: asst!.seq,
+      handoffSummary: "summary",
+      compactionModel: "claude-sonnet-4-5",
+      compactionUsage: {
+        uncachedInputTokens: 10,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 5,
+      },
+      retainedEvents: [asst!],
+    });
+    const seg2Events = (await store.loadActive()).events;
+    const carriedAsst = seg2Events.find((e) => e.type === "assistant_message");
+    expect(carriedAsst?.type === "assistant_message" && carriedAsst.serverActivities).toEqual([
+      {
+        id: "ws_hist_1",
+        tool: "web_search",
+        phase: "completed",
+        query: "Amadeus news",
+        resultCount: 2,
+        sources: [{ url: "https://example.com/news", title: "News" }],
+      },
+    ]);
+
+    const badFilePath = path.join(dir, "bad-server-activities.jsonl");
+    const badLine = JSON.stringify({
+      id: "ev-bad-srv",
+      seq: 1,
+      parentId: null,
+      ts: "2026-11-27T08:01:00.000Z",
+      type: "assistant_message",
+      content: "正文必须保留",
+      stopReason: "stop",
+      serverActivities: [
+        { id: "ok-1", tool: "web_search", phase: "completed", query: "good" },
+        { id: "", tool: "unknown_tool", phase: "completed" },
+      ],
+    });
+    await writeFile(badFilePath, `${badLine}\n`, "utf8");
+    const singleStore = new JsonlSessionStore(badFilePath);
+    const loaded = await singleStore.load();
+    expect(loaded.events).toHaveLength(1);
+    expect(loaded.warnings.length).toBe(1);
+    const recoveredAsst = loaded.events[0]!;
+    expect(recoveredAsst.type).toBe("assistant_message");
+    if (recoveredAsst.type === "assistant_message") {
+      expect(recoveredAsst.content).toBe("正文必须保留");
+      expect(recoveredAsst.serverActivities).toEqual([
+        { id: "ok-1", tool: "web_search", phase: "completed", query: "good" },
+      ]);
+    }
+
+    await store.releaseLock();
+  });
 });

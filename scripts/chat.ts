@@ -15,6 +15,7 @@ import {
   createModelProvider,
   createSchedulerPluginWithHandle,
   DEFAULT_DS_WEB_TOOLS_BASE_URL,
+  DS_WEB_FETCH_TOOL_NAME,
   DS_WEB_SEARCH_TOOL_NAME,
   FileMcpTokenStore,
   formatIsoDate,
@@ -35,6 +36,7 @@ import {
   validateDsWebPolicyConfig,
 } from "../src/index.ts";
 import type {
+  AnthropicNativeWebToolsDialect,
   ApprovalRequestView,
   BrowserTabGroupColor,
   DsWebToolsConflictPolicy,
@@ -218,8 +220,11 @@ interface EnvConfig {
   readonly allowInsecureHttp: boolean;
   readonly sendReasoningContent: boolean;
   readonly requestedNativeWebSearch: boolean;
+  readonly requestedNativeWebFetch: boolean;
+  readonly nativeWebToolsDialect?: AnthropicNativeWebToolsDialect;
   readonly providerConfig: ModelProviderConfig;
   readonly nativeWebSearch: boolean;
+  readonly nativeWebFetch: boolean;
   readonly permissionMode: PermissionMode;
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
@@ -422,7 +427,13 @@ function buildModelProviderConfigFromParts(parts: {
   readonly allowInsecureHttp: boolean;
   readonly sendReasoningContent: boolean;
   readonly nativeWebSearch: boolean;
-}): { readonly providerConfig: ModelProviderConfig; readonly nativeWebSearch: boolean } {
+  readonly nativeWebFetch: boolean;
+  readonly nativeWebToolsDialect?: AnthropicNativeWebToolsDialect;
+}): {
+  readonly providerConfig: ModelProviderConfig;
+  readonly nativeWebSearch: boolean;
+  readonly nativeWebFetch: boolean;
+} {
   switch (parts.protocol) {
     case "anthropic-messages":
       return {
@@ -434,13 +445,23 @@ function buildModelProviderConfigFromParts(parts: {
           maxOutputTokens: parts.maxOutputTokens,
           ...(parts.allowInsecureHttp ? { allowInsecureHttp: true } : {}),
           ...(parts.nativeWebSearch ? { nativeWebSearch: true } : {}),
+          ...(parts.nativeWebFetch ? { nativeWebFetch: true } : {}),
+          ...(parts.nativeWebToolsDialect
+            ? { nativeWebToolsDialect: parts.nativeWebToolsDialect }
+            : {}),
         },
         nativeWebSearch: parts.nativeWebSearch,
+        nativeWebFetch: parts.nativeWebFetch,
       };
     case "openai-completions":
       if (parts.nativeWebSearch) {
         throw new Error(
           'AMADEUS_NATIVE_WEB_SEARCH=true requires AMADEUS_PROTOCOL="anthropic-messages" or "openai-responses".',
+        );
+      }
+      if (parts.nativeWebFetch) {
+        throw new Error(
+          'AMADEUS_NATIVE_WEB_FETCH=true requires AMADEUS_PROTOCOL="anthropic-messages".',
         );
       }
       return {
@@ -454,8 +475,14 @@ function buildModelProviderConfigFromParts(parts: {
           sendReasoningContent: parts.sendReasoningContent,
         },
         nativeWebSearch: false,
+        nativeWebFetch: false,
       };
     case "openai-responses":
+      if (parts.nativeWebFetch) {
+        throw new Error(
+          'AMADEUS_NATIVE_WEB_FETCH=true requires AMADEUS_PROTOCOL="anthropic-messages".',
+        );
+      }
       return {
         providerConfig: {
           protocol: parts.protocol,
@@ -467,19 +494,21 @@ function buildModelProviderConfigFromParts(parts: {
           ...(parts.nativeWebSearch ? { nativeWebSearch: true } : {}),
         },
         nativeWebSearch: parts.nativeWebSearch,
+        nativeWebFetch: false,
       };
   }
 }
 
 function resolveEffectiveEnvConfig(env: EnvConfig, pluginsConfig: CliPluginsConfig): EnvConfig {
   const dsWebEntry = pluginsConfig.plugins.find((entry) => entry.id === "ds-web-tools");
-  const suppressNativeWebSearch =
+  const suppressNativeWeb =
     dsWebEntry?.id === "ds-web-tools" &&
     dsWebEntry.enabled &&
     env.dsWebApiKey.length > 0 &&
     dsWebEntry.config.conflictPolicy === "force_plugin";
-  const effectiveNative = suppressNativeWebSearch ? false : env.requestedNativeWebSearch;
-  const { providerConfig, nativeWebSearch } = buildModelProviderConfigFromParts({
+  const effectiveNativeSearch = suppressNativeWeb ? false : env.requestedNativeWebSearch;
+  const effectiveNativeFetch = suppressNativeWeb ? false : env.requestedNativeWebFetch;
+  const { providerConfig, nativeWebSearch, nativeWebFetch } = buildModelProviderConfigFromParts({
     protocol: env.protocol,
     baseUrl: env.baseUrl,
     apiKey: env.apiKey,
@@ -487,12 +516,15 @@ function resolveEffectiveEnvConfig(env: EnvConfig, pluginsConfig: CliPluginsConf
     maxOutputTokens: env.maxOutputTokens,
     allowInsecureHttp: env.allowInsecureHttp,
     sendReasoningContent: env.sendReasoningContent,
-    nativeWebSearch: effectiveNative,
+    nativeWebSearch: effectiveNativeSearch,
+    nativeWebFetch: effectiveNativeFetch,
+    ...(env.nativeWebToolsDialect ? { nativeWebToolsDialect: env.nativeWebToolsDialect } : {}),
   });
   return {
     ...env,
     providerConfig,
     nativeWebSearch,
+    nativeWebFetch,
   };
 }
 
@@ -528,25 +560,34 @@ function buildProviderPair(
     allowInsecureHttp: env.allowInsecureHttp,
     sendReasoningContent: env.sendReasoningContent,
     nativeWebSearch: false,
+    nativeWebFetch: false,
+    ...(env.nativeWebToolsDialect ? { nativeWebToolsDialect: env.nativeWebToolsDialect } : {}),
   });
   const withoutNative = createModelProvider(baseBuilt.providerConfig);
-  const canEnableNative =
+  const canEnableNativeSearch =
     env.requestedNativeWebSearch &&
     (env.protocol === "anthropic-messages" || env.protocol === "openai-responses");
-  const withNative = canEnableNative
-    ? createModelProvider(
-        buildModelProviderConfigFromParts({
-          protocol: env.protocol,
-          baseUrl: env.baseUrl,
-          apiKey: env.apiKey,
-          modelId: env.modelId,
-          maxOutputTokens: env.maxOutputTokens,
-          allowInsecureHttp: env.allowInsecureHttp,
-          sendReasoningContent: env.sendReasoningContent,
-          nativeWebSearch: true,
-        }).providerConfig,
-      )
-    : null;
+  const canEnableNativeFetch =
+    env.requestedNativeWebFetch && env.protocol === "anthropic-messages";
+  const withNative =
+    canEnableNativeSearch || canEnableNativeFetch
+      ? createModelProvider(
+          buildModelProviderConfigFromParts({
+            protocol: env.protocol,
+            baseUrl: env.baseUrl,
+            apiKey: env.apiKey,
+            modelId: env.modelId,
+            maxOutputTokens: env.maxOutputTokens,
+            allowInsecureHttp: env.allowInsecureHttp,
+            sendReasoningContent: env.sendReasoningContent,
+            nativeWebSearch: canEnableNativeSearch,
+            nativeWebFetch: canEnableNativeFetch,
+            ...(env.nativeWebToolsDialect
+              ? { nativeWebToolsDialect: env.nativeWebToolsDialect }
+              : {}),
+          }).providerConfig,
+        )
+      : null;
   return {
     effectiveEnv,
     withoutNative,
@@ -589,10 +630,31 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
 
   const allowInsecureHttp = parseBooleanEnv("AMADEUS_ALLOW_INSECURE_HTTP", false);
   const requestedNativeWebSearch = parseBooleanEnv("AMADEUS_NATIVE_WEB_SEARCH", false);
+  const requestedNativeWebFetch = parseBooleanEnv("AMADEUS_NATIVE_WEB_FETCH", false);
+  const rawNativeWebDialect = process.env["AMADEUS_NATIVE_WEB_TOOLS_DIALECT"]?.trim();
+  let nativeWebToolsDialect: AnthropicNativeWebToolsDialect | undefined;
+  if (rawNativeWebDialect) {
+    if (protocol !== "anthropic-messages") {
+      throw new Error(
+        'AMADEUS_NATIVE_WEB_TOOLS_DIALECT requires AMADEUS_PROTOCOL="anthropic-messages".',
+      );
+    }
+    if (rawNativeWebDialect !== "standard" && rawNativeWebDialect !== "deepseek") {
+      throw new Error(
+        `Invalid AMADEUS_NATIVE_WEB_TOOLS_DIALECT "${rawNativeWebDialect}": expected "standard" or "deepseek".`,
+      );
+    }
+    nativeWebToolsDialect = rawNativeWebDialect;
+  }
   const sendReasoningContent = parseBooleanEnv("AMADEUS_SEND_REASONING", false);
   if (protocol === "openai-completions" && requestedNativeWebSearch) {
     throw new Error(
       'AMADEUS_NATIVE_WEB_SEARCH=true requires AMADEUS_PROTOCOL="anthropic-messages" or "openai-responses".',
+    );
+  }
+  if (protocol !== "anthropic-messages" && requestedNativeWebFetch) {
+    throw new Error(
+      'AMADEUS_NATIVE_WEB_FETCH=true requires AMADEUS_PROTOCOL="anthropic-messages".',
     );
   }
 
@@ -615,7 +677,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     ? parsePositiveIntEnv("AMADEUS_DS_WEB_TOOLS_TIMEOUT_MS", 20_000)
     : undefined;
 
-  const { providerConfig, nativeWebSearch } = buildModelProviderConfigFromParts({
+  const { providerConfig, nativeWebSearch, nativeWebFetch } = buildModelProviderConfigFromParts({
     protocol,
     baseUrl,
     apiKey,
@@ -624,6 +686,8 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     allowInsecureHttp,
     sendReasoningContent,
     nativeWebSearch: false,
+    nativeWebFetch: false,
+    ...(nativeWebToolsDialect ? { nativeWebToolsDialect } : {}),
   });
 
   const mindEnabled = parseBooleanEnv("AMADEUS_MIND_ENABLED", true);
@@ -657,8 +721,11 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     allowInsecureHttp,
     sendReasoningContent,
     requestedNativeWebSearch,
+    requestedNativeWebFetch,
+    ...(nativeWebToolsDialect ? { nativeWebToolsDialect } : {}),
     providerConfig,
     nativeWebSearch,
+    nativeWebFetch,
     permissionMode,
     contextWindow,
     maxOutputTokens,
@@ -1668,6 +1735,8 @@ async function buildConfiguredPlugin(
     const canModelUseNativeSearch =
       env.requestedNativeWebSearch &&
       (env.protocol === "anthropic-messages" || env.protocol === "openai-responses");
+    const canModelUseNativeFetch =
+      env.requestedNativeWebFetch && env.protocol === "anthropic-messages";
     const bundle = createDsWebToolsPluginWithHandle({
       ...(env.dsWebApiKey.length > 0 ? { apiKey: env.dsWebApiKey } : {}),
       baseUrl: env.dsWebBaseUrl,
@@ -1676,7 +1745,7 @@ async function buildConfiguredPlugin(
       conflictPolicy: entry.config.conflictPolicy,
       nativeCapabilities: {
         webSearch: canModelUseNativeSearch,
-        webFetch: false,
+        webFetch: canModelUseNativeFetch,
       },
       ...(entry.config.allowedDomains || entry.config.denyDomains
         ? {
@@ -2392,10 +2461,16 @@ async function main(): Promise<void> {
   let pluginsConfig = applyCliPluginOverrides(loadedPlugins.config, cli);
   const { effectiveEnv: env, withoutNative, withNative } = buildProviderPair(rawEnv, pluginsConfig);
   let activeDsWebHandle: DsWebToolsPluginHandle | null = null;
-  const isNativeWebSearchEffective = (): boolean => {
+  const isNativeWebToolsEffective = (): boolean => {
     if (!withNative) return false;
     const status = activeDsWebHandle?.getStatus();
-    if (status?.active && status.registeredTools.includes(DS_WEB_SEARCH_TOOL_NAME)) {
+    if (
+      status?.active &&
+      ((env.requestedNativeWebSearch &&
+        status.registeredTools.includes(DS_WEB_SEARCH_TOOL_NAME)) ||
+        (env.requestedNativeWebFetch &&
+          status.registeredTools.includes(DS_WEB_FETCH_TOOL_NAME)))
+    ) {
       return false;
     }
     return true;
@@ -2403,7 +2478,7 @@ async function main(): Promise<void> {
   const provider = createDynamicNativeWebSearchProvider(
     withoutNative,
     withNative,
-    isNativeWebSearchEffective,
+    isNativeWebToolsEffective,
   );
   let pluginsConfigOnDisk = loadedPlugins.existsOnDisk;
   let attached: AttachedSession | null = null;
@@ -2700,6 +2775,18 @@ async function main(): Promise<void> {
                 process.stdout.write(inner.text);
                 printedText = true;
                 break;
+              case "server_tool_activity": {
+                flushInlineStream();
+                const act = inner.activity;
+                const detail = act.query ?? act.url ?? "";
+                const countInfo =
+                  act.resultCount !== undefined ? ` (${act.resultCount} results)` : "";
+                const errInfo = act.error ? ` err=${act.error}` : "";
+                process.stdout.write(
+                  `${ANSI_CYAN}[cloud:${act.tool}] ${act.phase}${detail ? ` ${sliceSafePreview(detail, 120)}` : ""}${countInfo}${errInfo}${ANSI_RESET}\n`,
+                );
+                break;
+              }
               case "tool_exec_start":
                 flushInlineStream();
                 process.stdout.write(
@@ -3254,7 +3341,14 @@ async function main(): Promise<void> {
       .map((entry) => `${entry.id}[${initialMetas.get(entry.id)?.active ? "on" : "off"}]`)
       .join(", ");
 
-    const webSearchBanner = isNativeWebSearchEffective() ? " | web_search=on" : "";
+    const webSearchBanner = isNativeWebToolsEffective()
+      ? [
+          ...(env.requestedNativeWebSearch ? ["web_search=on"] : []),
+          ...(env.requestedNativeWebFetch ? ["web_fetch=on"] : []),
+        ]
+          .map((tag) => ` | ${tag}`)
+          .join("")
+      : "";
 
     process.stdout.write(
       [

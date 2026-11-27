@@ -3,7 +3,16 @@ export const APP_NAME = "amadeus";
 export { runAgentLoop } from "./core/agent-loop.ts";
 export type { AgentLoopContext, AgentLoopDeps } from "./core/agent-loop.ts";
 
-export { parseToolArguments, StreamAccumulator } from "./core/stream-accumulator.ts";
+export {
+  isValidServerToolKind,
+  isValidServerToolPhase,
+  mergeServerToolActivity,
+  normalizeServerToolUrl,
+  parseToolArguments,
+  sanitizeServerToolActivity,
+  sanitizeServerToolSources,
+  StreamAccumulator,
+} from "./core/stream-accumulator.ts";
 export type {
   FinalizedStreamTurn,
   ParsedToolArgumentsResult,
@@ -12,7 +21,14 @@ export type {
 export { executeToolCalls, partitionToolCalls } from "./core/tool-scheduler.ts";
 export type { ExecuteToolCallsParams, ToolExecutionBatch } from "./core/tool-scheduler.ts";
 
-export { addUsage, emptyUsage, totalInputTokens, totalTurnTokens } from "./core/types.ts";
+export {
+  addUsage,
+  emptyUsage,
+  MAX_SERVER_ACTIVITIES_PER_TURN,
+  MAX_SERVER_ACTIVITY_SOURCES,
+  totalInputTokens,
+  totalTurnTokens,
+} from "./core/types.ts";
 export type {
   AgentLoopEvent,
   ImageInput,
@@ -27,6 +43,10 @@ export type {
   ModelProvider,
   ModelStreamParams,
   ProviderReasoningState,
+  ServerToolActivity,
+  ServerToolKind,
+  ServerToolPhase,
+  ServerToolSourceRef,
   SystemBlock,
   ToolCallIntent,
   ToolExecutionOutcome,
@@ -125,6 +145,7 @@ export {
   validateBaseUrl,
 } from "./providers/types.ts";
 export type {
+  AnthropicNativeWebToolsDialect,
   AnthropicProviderConfig,
   AnthropicThinkingMode,
   ApiKeyProvider,

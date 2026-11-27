@@ -1,3 +1,8 @@
+import {
+  mergeServerToolActivity,
+  sanitizeServerToolActivity,
+} from "../../core/stream-accumulator.ts";
+import type { ServerToolActivity } from "../../core/types.ts";
 import type { ApprovalRequestView, HostEvent, HostState } from "../../host/types.ts";
 import type { SessionEvent } from "../../session/types.ts";
 import type { BrandRunTone } from "../brand/logo.ts";
@@ -125,6 +130,77 @@ export function createInitialTuiState(params: {
   };
 }
 
+function buildServerToolItem(
+  id: string,
+  rawActivity: ServerToolActivity,
+  finalizeIncomplete: boolean,
+  turnId?: string,
+): Extract<TuiMessageItem, { readonly kind: "tool" }> {
+  const activity = sanitizeServerToolActivity(rawActivity) ?? rawActivity;
+  const status: "running" | "success" | "error" | "incomplete" =
+    activity.phase === "completed"
+      ? "success"
+      : activity.phase === "failed"
+        ? "error"
+        : finalizeIncomplete
+          ? "incomplete"
+          : "running";
+  const rawArg =
+    activity.tool === "web_fetch"
+      ? (activity.url ?? activity.query ?? "")
+      : (activity.query ?? activity.url ?? "");
+  const argsSummary = rawArg.length > 0 ? sanitizeSingleLine(rawArg, 120) : "";
+
+  let resultSummary = "";
+  if (status === "success") {
+    if (activity.resultCount !== undefined) {
+      resultSummary = `命中 ${activity.resultCount} 条`;
+    } else if (activity.tool === "web_fetch") {
+      const firstTitle = activity.sources?.[0]?.title;
+      resultSummary = firstTitle ? sanitizeSingleLine(firstTitle, 110) : "已读取网页";
+    } else if (activity.sources && activity.sources.length > 0) {
+      resultSummary = `${activity.sources.length} 条来源`;
+    } else {
+      resultSummary = "已完成";
+    }
+  }
+  const errorLine =
+    status === "error"
+      ? sanitizeSingleLine(activity.error ?? "云端请求失败", 110)
+      : undefined;
+
+  return {
+    id,
+    kind: "tool",
+    ...(turnId !== undefined ? { turnId } : {}),
+    callId: activity.id,
+    name: activity.tool,
+    status,
+    isServerTool: true,
+    serverActivity: activity,
+    ...(activity.sources && activity.sources.length > 0
+      ? { serverSources: activity.sources }
+      : {}),
+    ...(argsSummary.length > 0 ? { argsSummary } : {}),
+    ...(resultSummary.length > 0 ? { resultSummary } : {}),
+    ...(errorLine !== undefined ? { errorLine } : {}),
+  };
+}
+
+function finalizeRunningServerTools(
+  messages: readonly TuiMessageItem[],
+): readonly TuiMessageItem[] {
+  let changed = false;
+  const next = messages.map((item) => {
+    if (item.kind === "tool" && item.isServerTool && item.status === "running") {
+      changed = true;
+      return { ...item, status: "incomplete" as const };
+    }
+    return item;
+  });
+  return changed ? next : messages;
+}
+
 export function hydrateHistoryIntoState(
   state: TuiState,
   events: readonly SessionEvent[],
@@ -201,6 +277,13 @@ export function hydrateHistoryIntoState(
             kind: "thinking",
             content: cleanReasoning,
           });
+        }
+      }
+      if (event.serverActivities && event.serverActivities.length > 0) {
+        for (let i = 0; i < event.serverActivities.length; i++) {
+          const act = event.serverActivities[i];
+          if (!act) continue;
+          messages.push(buildServerToolItem(`hist-${event.id}-srv-${i}`, act, true));
         }
       }
       if (event.toolCalls) {
@@ -507,9 +590,11 @@ export function reduceHostEvent(
               thinkingStartedAtMs: null,
               thinkingBuffer: "",
               isStreamingText: false,
-              messages: flushThinkingBufferIntoMessages(
-                finalizeStreamingMessages(base.messages),
-                base.thinkingBuffer,
+              messages: finalizeRunningServerTools(
+                flushThinkingBufferIntoMessages(
+                  finalizeStreamingMessages(base.messages),
+                  base.thinkingBuffer,
+                ),
               ),
             }
           : {}),
@@ -547,9 +632,11 @@ export function reduceHostEvent(
     }
 
     case "turn_finished": {
-      let nextMessages = flushThinkingBufferIntoMessages(
-        finalizeStreamingMessages(base.messages),
-        base.thinkingBuffer,
+      let nextMessages = finalizeRunningServerTools(
+        flushThinkingBufferIntoMessages(
+          finalizeStreamingMessages(base.messages),
+          base.thinkingBuffer,
+        ),
       );
       if (event.outcome === "failed" && event.error) {
         nextMessages = [
@@ -590,6 +677,7 @@ export function reduceHostEvent(
             thinkingStartedAtMs: base.thinkingStartedAtMs ?? nowMs,
             thinkingBuffer: "",
             isStreamingText: false,
+            messages: finalizeRunningServerTools(base.messages),
           };
 
         case "reasoning_delta": {
@@ -642,6 +730,79 @@ export function reduceHostEvent(
           };
         }
 
+        case "server_tool_activity": {
+          const sanitized = sanitizeServerToolActivity(ev.activity);
+          if (!sanitized) return base;
+          let matchedIndex = -1;
+          for (let i = base.messages.length - 1; i >= 0; i--) {
+            const candidate = base.messages[i];
+            if (
+              candidate &&
+              candidate.kind === "tool" &&
+              candidate.isServerTool &&
+              candidate.callId === sanitized.id &&
+              candidate.turnId === event.turnId
+            ) {
+              matchedIndex = i;
+              break;
+            }
+          }
+          if (matchedIndex >= 0) {
+            const existing = base.messages[matchedIndex] as Extract<
+              TuiMessageItem,
+              { readonly kind: "tool" }
+            >;
+            const merged = mergeServerToolActivity(existing.serverActivity, sanitized);
+            const updated = buildServerToolItem(existing.id, merged, false, event.turnId);
+            if (
+              existing.status === updated.status &&
+              existing.name === updated.name &&
+              existing.argsSummary === updated.argsSummary &&
+              existing.resultSummary === updated.resultSummary &&
+              existing.errorLine === updated.errorLine &&
+              JSON.stringify(existing.serverSources ?? []) ===
+                JSON.stringify(updated.serverSources ?? [])
+            ) {
+              return base;
+            }
+            const nextMessages = [
+              ...base.messages.slice(0, matchedIndex),
+              updated,
+              ...base.messages.slice(matchedIndex + 1),
+            ];
+            return {
+              ...base,
+              thinkingLine: null,
+              thinkingSummary: null,
+              thinkingStartedAtMs: null,
+              thinkingBuffer: "",
+              messages: nextMessages,
+              hasUnreadBelow: markUnreadIfScrolled(base),
+              splashDismissed: true,
+              splashDismissedAtMs: base.splashDismissedAtMs ?? nowMs,
+            };
+          }
+          const finalized = flushThinkingBufferIntoMessages(
+            finalizeStreamingMessages(base.messages),
+            base.thinkingBuffer,
+          );
+          return {
+            ...base,
+            thinkingLine: null,
+            thinkingSummary: null,
+            thinkingStartedAtMs: null,
+            thinkingBuffer: "",
+            isStreamingText: false,
+            messages: [
+              ...finalized,
+              buildServerToolItem(makeId("srv"), sanitized, false, event.turnId),
+            ],
+            hasUnreadBelow: markUnreadIfScrolled(base),
+            splashDismissed: true,
+            splashDismissedAtMs: base.splashDismissedAtMs ?? nowMs,
+          };
+        }
+
         case "tool_exec_start": {
           const finalized = flushThinkingBufferIntoMessages(
             finalizeStreamingMessages(base.messages),
@@ -651,6 +812,7 @@ export function reduceHostEvent(
           const item: TuiMessageItem = {
             id: makeId("tool"),
             kind: "tool",
+            turnId: event.turnId,
             callId: ev.call.id,
             name: sanitizeSingleLine(ev.call.name, 48),
             status: "running",
@@ -672,7 +834,12 @@ export function reduceHostEvent(
           let found = false;
           const resultSummary = !ev.isError ? summarizeToolOutput(ev.output) : "";
           const nextMessages = base.messages.map((item) => {
-            if (item.kind === "tool" && item.callId === ev.callId) {
+            if (
+              item.kind === "tool" &&
+              !item.isServerTool &&
+              item.callId === ev.callId &&
+              (item.turnId === undefined || item.turnId === event.turnId)
+            ) {
               found = true;
               return {
                 ...item,
@@ -687,6 +854,7 @@ export function reduceHostEvent(
             nextMessages.push({
               id: makeId("tool"),
               kind: "tool",
+              turnId: event.turnId,
               callId: ev.callId,
               name: sanitizeSingleLine(ev.name, 48),
               status: ev.isError ? "error" : "success",
@@ -713,9 +881,11 @@ export function reduceHostEvent(
             thinkingStartedAtMs: null,
             thinkingBuffer: "",
             isStreamingText: false,
-            messages: flushThinkingBufferIntoMessages(
-              finalizeStreamingMessages(base.messages),
-              base.thinkingBuffer,
+            messages: finalizeRunningServerTools(
+              flushThinkingBufferIntoMessages(
+                finalizeStreamingMessages(base.messages),
+                base.thinkingBuffer,
+              ),
             ),
           };
       }

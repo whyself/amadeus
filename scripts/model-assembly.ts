@@ -1,6 +1,7 @@
 import {
   createDelegatingModelProvider,
   createDsWebToolsPluginWithHandle,
+  DS_WEB_FETCH_TOOL_NAME,
   DS_WEB_SEARCH_TOOL_NAME,
   loadModelsConfig,
   ModelProfileRegistry,
@@ -46,6 +47,7 @@ export interface AssembledModelRuntime {
 function buildActiveModelSnapshot(
   resolved: ResolvedProfileBuild,
   effectiveNativeWebSearch: boolean,
+  effectiveNativeWebFetch: boolean,
 ): ActiveModelSnapshot {
   return {
     profileId: resolved.profile.id,
@@ -60,6 +62,7 @@ function buildActiveModelSnapshot(
     contextWindow: resolved.profile.contextWindow,
     maxOutputTokens: resolved.profile.maxOutputTokens,
     nativeWebSearch: effectiveNativeWebSearch,
+    ...(effectiveNativeWebFetch ? { nativeWebFetch: true } : {}),
   };
 }
 
@@ -84,6 +87,7 @@ function createSwitchableNativeProvider(
 function createDsWebBundleForNative(
   opts: DsWebAssemblyOptions,
   requestedNativeWebSearch: boolean,
+  requestedNativeWebFetch: boolean,
 ): DsWebToolsPluginHandle {
   return createDsWebToolsPluginWithHandle({
     ...(opts.apiKey.length > 0 ? { apiKey: opts.apiKey } : {}),
@@ -93,7 +97,7 @@ function createDsWebBundleForNative(
     conflictPolicy: opts.conflictPolicy,
     nativeCapabilities: {
       webSearch: requestedNativeWebSearch,
-      webFetch: false,
+      webFetch: requestedNativeWebFetch,
     },
     ...(opts.allowedDomains || opts.denyDomains
       ? {
@@ -151,11 +155,13 @@ export async function assembleModelRuntime(params: {
     params.preferredEffort,
   );
 
-  let activeRequestedNative = initialBuild.profile.nativeWebSearch;
+  let activeRequestedNativeSearch = initialBuild.profile.nativeWebSearch;
+  let activeRequestedNativeFetch = initialBuild.profile.nativeWebFetch;
   let activeProviderWithoutNative = initialBuild.providerWithoutNative;
   let dsWebHandleRef: DsWebToolsPluginHandle = createDsWebBundleForNative(
     params.dsWeb,
-    activeRequestedNative,
+    activeRequestedNativeSearch,
+    activeRequestedNativeFetch,
   );
 
   const isNativeWebSearchEffectiveFor = (
@@ -170,17 +176,39 @@ export async function assembleModelRuntime(params: {
     return true;
   };
 
+  const isNativeWebToolsEffectiveFor = (
+    requestedSearch: boolean,
+    requestedFetch: boolean,
+    handle: DsWebToolsPluginHandle | null,
+  ): boolean => {
+    if (!requestedSearch && !requestedFetch) return false;
+    const status = handle?.getStatus();
+    if (
+      status?.active &&
+      ((requestedSearch && status.registeredTools.includes(DS_WEB_SEARCH_TOOL_NAME)) ||
+        (requestedFetch && status.registeredTools.includes(DS_WEB_FETCH_TOOL_NAME)))
+    ) {
+      return false;
+    }
+    return true;
+  };
+
   const isNativeWebSearchEffective = (): boolean =>
-    isNativeWebSearchEffectiveFor(activeRequestedNative, dsWebHandleRef);
+    isNativeWebSearchEffectiveFor(activeRequestedNativeSearch, dsWebHandleRef);
 
   const buildWrappedProvider = (build: ResolvedProfileBuild): ModelProvider => {
-    if (!build.profile.nativeWebSearch) {
+    if (!build.profile.nativeWebSearch && !build.profile.nativeWebFetch) {
       return build.provider;
     }
     return createSwitchableNativeProvider(
       build.providerWithoutNative,
       build.provider,
-      isNativeWebSearchEffective,
+      () =>
+        isNativeWebToolsEffectiveFor(
+          activeRequestedNativeSearch,
+          activeRequestedNativeFetch,
+          dsWebHandleRef,
+        ),
     );
   };
 
@@ -188,9 +216,14 @@ export async function assembleModelRuntime(params: {
     params.dsWeb.enabled &&
     params.dsWeb.apiKey.length > 0 &&
     params.dsWeb.conflictPolicy === "force_plugin";
-  const initialNativeEffective = activeRequestedNative && !initialSuppressNative;
+  const initialNativeSearchEffective = activeRequestedNativeSearch && !initialSuppressNative;
+  const initialNativeFetchEffective = activeRequestedNativeFetch && !initialSuppressNative;
   const initialProvider = buildWrappedProvider(initialBuild);
-  const initialModel = buildActiveModelSnapshot(initialBuild, initialNativeEffective);
+  const initialModel = buildActiveModelSnapshot(
+    initialBuild,
+    initialNativeSearchEffective,
+    initialNativeFetchEffective,
+  );
 
   const fixedMindProfileId = params.mindFixedProfileId?.trim() || undefined;
   let fixedMindProvider: ModelProvider | null = null;
@@ -210,10 +243,15 @@ export async function assembleModelRuntime(params: {
         params.dsWeb.enabled &&
         params.dsWeb.apiKey.length > 0 &&
         params.dsWeb.conflictPolicy === "force_plugin";
-      const nextNativeEffective = built.profile.nativeWebSearch && !nextSuppress;
+      const nextNativeSearchEffective = built.profile.nativeWebSearch && !nextSuppress;
+      const nextNativeFetchEffective = built.profile.nativeWebFetch && !nextSuppress;
       const wrapped = buildWrappedProvider(built);
       return {
-        activeModel: buildActiveModelSnapshot(built, nextNativeEffective),
+        activeModel: buildActiveModelSnapshot(
+          built,
+          nextNativeSearchEffective,
+          nextNativeFetchEffective,
+        ),
         provider: wrapped,
         providerWithoutNative: built.providerWithoutNative,
         contextPressure: {
@@ -231,19 +269,30 @@ export async function assembleModelRuntime(params: {
 
   const onReconcileModelSwitch: ModelSwitchReconciler = ({ next, target }, api) => {
     const profileDef = registry.getProfile(next.profileId);
-    const nextRequestedNative = profileDef ? profileDef.nativeWebSearch : next.nativeWebSearch;
-    const prevRequestedNative = activeRequestedNative;
+    const nextRequestedNativeSearch = profileDef
+      ? profileDef.nativeWebSearch
+      : next.nativeWebSearch;
+    const nextRequestedNativeFetch = profileDef
+      ? profileDef.nativeWebFetch
+      : Boolean(next.nativeWebFetch);
+    const prevRequestedNativeSearch = activeRequestedNativeSearch;
+    const prevRequestedNativeFetch = activeRequestedNativeFetch;
     const dsPluginMeta = api.listPlugins().find((p) => p.name === "ds-web-tools");
 
     const needsDsWebRebuild =
-      prevRequestedNative !== nextRequestedNative &&
+      (prevRequestedNativeSearch !== nextRequestedNativeSearch ||
+        prevRequestedNativeFetch !== nextRequestedNativeFetch) &&
       dsPluginMeta !== undefined &&
       params.dsWeb.apiKey.length > 0 &&
       params.dsWeb.conflictPolicy === "yield_to_native";
 
     let nextBundle: DsWebToolsPluginHandle | null = null;
     if (needsDsWebRebuild) {
-      nextBundle = createDsWebBundleForNative(params.dsWeb, nextRequestedNative);
+      nextBundle = createDsWebBundleForNative(
+        params.dsWeb,
+        nextRequestedNativeSearch,
+        nextRequestedNativeFetch,
+      );
       api.replacePlugin("ds-web-tools", nextBundle.plugin);
     }
 
@@ -251,7 +300,8 @@ export async function assembleModelRuntime(params: {
       if (nextBundle) {
         dsWebHandleRef = nextBundle;
       }
-      activeRequestedNative = nextRequestedNative;
+      activeRequestedNativeSearch = nextRequestedNativeSearch;
+      activeRequestedNativeFetch = nextRequestedNativeFetch;
       if (target.providerWithoutNative) {
         activeProviderWithoutNative = target.providerWithoutNative;
       }
@@ -265,7 +315,7 @@ export async function assembleModelRuntime(params: {
     initialProvider,
     initialContextWindow: initialBuild.profile.contextWindow,
     initialMaxOutputTokens: initialBuild.profile.maxOutputTokens,
-    initialNativeWebSearch: initialNativeEffective,
+    initialNativeWebSearch: initialNativeSearchEffective,
     mindModelProvider,
     dsWebBundle: dsWebHandleRef,
     modelResolver,

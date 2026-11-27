@@ -1,3 +1,4 @@
+import type { ServerToolActivity, ServerToolSourceRef } from "../../core/types.ts";
 import type {
   ActiveModelSnapshot,
   CommandMeta,
@@ -108,9 +109,13 @@ export type TuiMessageItem =
   | {
       readonly id: string;
       readonly kind: "tool";
+      readonly turnId?: string;
       readonly callId: string;
       readonly name: string;
-      readonly status: "running" | "success" | "error" | "unknown";
+      readonly status: "running" | "success" | "error" | "unknown" | "incomplete";
+      readonly isServerTool?: boolean;
+      readonly serverActivity?: ServerToolActivity;
+      readonly serverSources?: readonly ServerToolSourceRef[];
       readonly argsSummary?: string;
       readonly resultSummary?: string;
       readonly errorLine?: string;

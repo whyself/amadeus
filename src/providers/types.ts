@@ -13,6 +13,8 @@ export type OpenAiCompletionsMaxTokensField = "max_tokens" | "max_completion_tok
 
 export type AnthropicThinkingMode = "budget" | "adaptive";
 
+export type AnthropicNativeWebToolsDialect = "standard" | "deepseek";
+
 export type OpenAiReasoningSummary = "auto" | "concise" | "detailed";
 
 export type FetchLike = (
@@ -52,6 +54,8 @@ export interface AnthropicProviderConfig extends BaseProviderConfig {
   readonly protocol: "anthropic-messages";
   readonly anthropicVersion?: string;
   readonly nativeWebSearch?: boolean;
+  readonly nativeWebFetch?: boolean;
+  readonly nativeWebToolsDialect?: AnthropicNativeWebToolsDialect;
   readonly thinkingMode?: AnthropicThinkingMode;
   readonly thinkingBudgets?: Readonly<Record<string, number>>;
 }

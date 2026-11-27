@@ -118,6 +118,7 @@ export const TUI_THEMES: Readonly<Record<TuiThemeId, TuiThemeTokens>> = {
 export const TUI_GLYPHS = {
   brand: "▲",
   running: "◌",
+  incomplete: "○",
   success: "✓",
   failure: "✕",
   queued: "⋯",
