@@ -293,6 +293,7 @@ export class TuiController {
   private mindSyncEventCount = 0;
   private mindOverlayRefreshSeq = 0;
   private readonly keyHandler: (key: KeyEvent) => void;
+  private readonly keyReleaseHandler: (key: KeyEvent) => void;
   private readonly selectionHandler: (selection: Selection) => void;
   private readonly resizeHandler: () => void;
 
@@ -461,6 +462,21 @@ export class TuiController {
     this.keyHandler = (key: KeyEvent) => {
       this.handleGlobalKeyPress(key);
     };
+    this.keyReleaseHandler = (key: KeyEvent) => {
+      if (this.disposed) return;
+      const name = key.name.toLowerCase();
+      if (
+        name === "control" ||
+        name === "ctrl" ||
+        name === "leftctrl" ||
+        name === "rightctrl" ||
+        name === "leftcontrol" ||
+        name === "rightcontrol" ||
+        !key.ctrl
+      ) {
+        this.view.clearHoveredLink();
+      }
+    };
     this.selectionHandler = (selection: Selection) => {
       void this.handleMouseSelectionFinished(selection);
     };
@@ -513,6 +529,7 @@ export class TuiController {
     this.platform.syncTerminalThemeColors?.(resolvedTheme.ink, resolvedTheme.canvas);
 
     this.renderer.keyInput.on("keypress", this.keyHandler);
+    this.renderer.keyInput.on("keyrelease", this.keyReleaseHandler);
     this.renderer.on("selection", this.selectionHandler);
     this.renderer.on("resize", this.resizeHandler);
 
@@ -600,6 +617,7 @@ export class TuiController {
       this.stopAnimTimer?.();
       this.stopAnimTimer = null;
       this.renderer.keyInput.off("keypress", this.keyHandler);
+      this.renderer.keyInput.off("keyrelease", this.keyReleaseHandler);
       this.renderer.off("selection", this.selectionHandler);
       this.renderer.off("resize", this.resizeHandler);
       this.subscription?.unsubscribe();
@@ -638,6 +656,7 @@ export class TuiController {
     this.stopBootTimer?.();
     this.stopBootTimer = null;
     this.renderer.keyInput.off("keypress", this.keyHandler);
+    this.renderer.keyInput.off("keyrelease", this.keyReleaseHandler);
     this.renderer.off("selection", this.selectionHandler);
     this.renderer.off("resize", this.resizeHandler);
     this.stopRenderTimer?.();
@@ -1028,6 +1047,9 @@ export class TuiController {
 
   private handleGlobalKeyPress(key: KeyEvent): void {
     if (this.disposed) return;
+    if (!key.ctrl) {
+      this.view.clearHoveredLink();
+    }
     const editor = this.view.editor;
     const cursor = editor.logicalCursor;
     const lineCount = Math.max(1, editor.lineCount);
@@ -1040,6 +1062,9 @@ export class TuiController {
         this.getEditorCursorStringIndex(),
         this.state.foldedPastes,
       ) !== null;
+    const herdrUploadingHead =
+      this.state.herdrSession !== null &&
+      this.herdrController.isUploadingQueuedHead(this.state.herdrSession.queueKey);
 
     const intent = arbitrateKeyPress(
       {
@@ -1058,6 +1083,7 @@ export class TuiController {
         nowMs: this.clock.now(),
         hasSelection,
         hasFoldedPasteBeforeCursor,
+        herdrUploadingHead,
       },
     );
 
@@ -1443,32 +1469,8 @@ export class TuiController {
 
   private abortAndReturnQueue(): void {
     this.host.abort();
-    if (this.state.localQueue.length > 0) {
-      const currentText = this.view.editor.plainText;
-      const mergedAttachments: TuiPendingAttachment[] = [...this.state.attachments];
-      let mergedPastes: readonly TuiFoldedPaste[] = [...this.state.foldedPastes];
-      const textParts: string[] = [];
-      for (const q of this.state.localQueue) {
-        mergedAttachments.push(...q.attachments);
-        const rebased = this.mergeFoldedPastesUnique(
-          mergedPastes,
-          q.text,
-          q.foldedPastes,
-          `${textParts.join("\n")}\n${currentText}`,
-        );
-        textParts.push(rebased.text);
-        mergedPastes = rebased.pastes;
-      }
-      const mergedText = textParts.join("\n");
-      const combined = currentText.length > 0 ? `${mergedText}\n${currentText}` : mergedText;
-      this.view.editor.setText(combined);
-      this.state = {
-        ...reduceLocalAction(this.state, { type: "clear_local_queue" }),
-        attachments: mergedAttachments,
-        foldedPastes: mergedPastes,
-      };
-    }
     this.renderNow();
+    void this.tryDrainLocalQueue();
   }
 
   private popQueuedIntoEditor(): void {

@@ -20,10 +20,13 @@ import {
   plainChunk,
   styledLine,
 } from "../ui/primitives.ts";
+import type { TuiHoveredLink } from "../ui/primitives.ts";
 import { renderModelPanelBody } from "./panels/model-panel.ts";
 
 export interface OverlayViewCallbacks {
   readonly onCtrlClickLink: (displayText: string, url: string) => void;
+  readonly onHoverLinkChange?: (link: TuiHoveredLink | null) => void;
+  readonly onBackdropMouseMove?: () => void;
 }
 
 const OVERLAY_TITLES: Readonly<Record<TuiOverlayKind, string>> = {
@@ -510,6 +513,9 @@ export function buildOverlayRenderable(params: {
             label: prompt.verificationUrl,
             url: prompt.verificationUrl,
             onCtrlClick: callbacks.onCtrlClickLink,
+            ...(callbacks.onHoverLinkChange
+              ? { onHoverChange: callbacks.onHoverLinkChange }
+              : {}),
           }),
         );
         body.add(authBox);
@@ -762,6 +768,12 @@ export function buildOverlayRenderable(params: {
 
   backdrop.onMouseDown = (event: MouseEvent) => {
     event.stopPropagation();
+  };
+  backdrop.onMouseMove = () => {
+    callbacks.onBackdropMouseMove?.();
+  };
+  backdrop.onMouseOut = () => {
+    callbacks.onHoverLinkChange?.(null);
   };
 
   return backdrop;

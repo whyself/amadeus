@@ -38,8 +38,18 @@ import {
 } from "../design/tokens.ts";
 import type { TuiThemeId, TuiThemeTokens } from "../design/tokens.ts";
 import { formatMindSyncMessageText, selectFooterViewModel } from "../state/reducer.ts";
-import { estimateDisplayWidth, truncateToDisplayColumns } from "../state/sanitize.ts";
-import type { TuiAutoscrollState, TuiMessageItem, TuiState } from "../state/types.ts";
+import {
+  estimateDisplayWidth,
+  hasLinkHostMismatch,
+  sanitizeSingleLine,
+  truncateToDisplayColumns,
+  validateOpenableUrl,
+} from "../state/sanitize.ts";
+import type {
+  TuiAutoscrollState,
+  TuiMessageItem,
+  TuiState,
+} from "../state/types.ts";
 import {
   buildRenderableMessageBlocks,
   buildToolGroupSignature,
@@ -56,7 +66,7 @@ import {
   styledLine,
   updateToolGroupBlock,
 } from "../ui/primitives.ts";
-import type { RenderableMessageBlock } from "../ui/primitives.ts";
+import type { RenderableMessageBlock, TuiHoveredLink } from "../ui/primitives.ts";
 import { HerdrSessionView } from "./herdr-session-view.ts";
 import { MindDocView } from "./mind-doc-view.ts";
 import { buildOverlayRenderable } from "./overlay-view.ts";
@@ -108,6 +118,30 @@ export function computeMessageWindowSlice(
 
 function asRenderCtx(renderer: CliRenderer): RenderContext {
   return renderer as RenderContext;
+}
+
+function formatHoveredLinkFooterPreview(link: TuiHoveredLink): {
+  readonly text: string;
+  readonly tone: "accent" | "warning";
+} {
+  const validated = validateOpenableUrl(link.url);
+  if (!validated.ok || !validated.normalizedUrl) {
+    return {
+      text: `不可打开 ${sanitizeSingleLine(link.url, 120)}`,
+      tone: "warning",
+    };
+  }
+  const mismatch = hasLinkHostMismatch(link.displayText, validated.normalizedUrl);
+  if (mismatch.mismatch) {
+    return {
+      text: `Ctrl+点击核验 ${sanitizeSingleLine(validated.normalizedUrl, 120)}`,
+      tone: "warning",
+    };
+  }
+  return {
+    text: `Ctrl+点击打开 ${sanitizeSingleLine(validated.normalizedUrl, 120)}`,
+    tone: "accent",
+  };
 }
 
 export class TuiMainView {
@@ -167,6 +201,13 @@ export class TuiMainView {
   private liveThinkingDetailNode: BoxRenderable | null = null;
   private lastLiveThinkingDetailSig = "";
   private approvalNode: BoxRenderable | null = null;
+  private hoveredLink: TuiHoveredLink | null = null;
+  private hoveredLinkTouchedThisMove = false;
+  private activeMousePointer: "default" | "pointer" = "default";
+  private lastRenderedState: TuiState | null = null;
+  private lastRenderedNowMs = 0;
+  private lastViewSurface: "splash" | "main" | "herdr" | "mind_doc" = "splash";
+  private lastOverlayLayoutSig = "";
 
   constructor(
     renderer: CliRenderer,
@@ -221,11 +262,24 @@ export class TuiMainView {
         }
       },
       onMouseMove: (event: MouseEvent) => {
+        const touched = this.hoveredLinkTouchedThisMove;
+        this.hoveredLinkTouchedThisMove = false;
         if (this.autoscrollActive) {
+          this.updateHoveredLink(null);
           this.callbacks.onAutoscrollMove?.(event.y);
+          return;
+        }
+        if (!touched) {
+          this.updateHoveredLink(null);
         }
       },
+      onMouseOut: () => {
+        this.hoveredLinkTouchedThisMove = false;
+        this.updateHoveredLink(null);
+      },
       onMouseScroll: () => {
+        this.hoveredLinkTouchedThisMove = false;
+        this.updateHoveredLink(null);
         if (this.autoscrollActive) {
           this.callbacks.onAutoscrollStop?.();
         }
@@ -258,6 +312,8 @@ export class TuiMainView {
         },
       },
       onMouseScroll: (event: MouseEvent) => {
+        this.hoveredLinkTouchedThisMove = false;
+        this.updateHoveredLink(null);
         if (this.autoscrollActive) {
           this.callbacks.onAutoscrollStop?.();
         }
@@ -274,6 +330,7 @@ export class TuiMainView {
 
     this.herdrView = new HerdrSessionView(this.ctx, theme, this.syntaxStyle, {
       onCtrlClickLink: this.callbacks.onCtrlClickLink,
+      onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
       onScrollPinnedChange: this.callbacks.onHerdrScrollPinnedChange,
       onRequestLoadOlder: this.callbacks.onHerdrRequestLoadOlder,
       onRequestFocusWindow: this.callbacks.onHerdrRequestFocusWindow,
@@ -281,6 +338,7 @@ export class TuiMainView {
 
     this.mindDocView = new MindDocView(this.ctx, theme, this.syntaxStyle, {
       onCtrlClickLink: this.callbacks.onCtrlClickLink,
+      onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
       onEditorContentChange: () => {
         this.callbacks.onMindDocEditorContentChange?.();
       },
@@ -557,6 +615,7 @@ export class TuiMainView {
   }
 
   scrollByPage(direction: "up" | "down"): void {
+    this.updateHoveredLink(null);
     if (this.herdrView.scrollBox.visible) {
       this.herdrView.scrollByPage(direction);
       return;
@@ -575,6 +634,7 @@ export class TuiMainView {
   }
 
   scrollToEdge(edge: "top" | "bottom"): void {
+    this.updateHoveredLink(null);
     if (this.herdrView.scrollBox.visible) {
       this.herdrView.scrollToEdge(edge);
       return;
@@ -589,6 +649,65 @@ export class TuiMainView {
     } else {
       this.scrollBox.scrollTo(Number.POSITIVE_INFINITY);
       this.callbacks.onScrollPinnedChange(true);
+    }
+  }
+
+  clearHoveredLink(): void {
+    this.hoveredLinkTouchedThisMove = false;
+    this.updateHoveredLink(null);
+  }
+
+  private setMousePointerIfNeeded(style: "default" | "pointer"): void {
+    if (this.activeMousePointer === style) return;
+    this.activeMousePointer = style;
+    this.renderer.setMousePointer(style);
+  }
+
+  private handleChildHoverLinkChange(link: TuiHoveredLink | null): void {
+    if (this.autoscrollActive) {
+      this.updateHoveredLink(null);
+      return;
+    }
+    if (link !== null) {
+      this.hoveredLinkTouchedThisMove = true;
+      this.updateHoveredLink(link);
+      return;
+    }
+    this.updateHoveredLink(null);
+  }
+
+  private handleOverlayBackdropMouseMove(): void {
+    const touched = this.hoveredLinkTouchedThisMove;
+    this.hoveredLinkTouchedThisMove = false;
+    if (!touched) {
+      this.updateHoveredLink(null);
+    }
+  }
+
+  private updateHoveredLink(next: TuiHoveredLink | null, renderFooter = true): void {
+    const effective = this.destroyed || this.autoscrollActive ? null : next;
+    const prev = this.hoveredLink;
+    const same =
+      (prev === null && effective === null) ||
+      (prev !== null &&
+        effective !== null &&
+        prev.url === effective.url &&
+        prev.displayText === effective.displayText);
+    if (same) {
+      if (effective === null) {
+        this.setMousePointerIfNeeded("default");
+      }
+      return;
+    }
+    this.hoveredLink = effective;
+    this.setMousePointerIfNeeded(effective !== null ? "pointer" : "default");
+    if (renderFooter && !this.destroyed && this.lastRenderedState && this.footerRow.visible) {
+      this.syncFooter(
+        this.lastRenderedState,
+        getTuiTheme(this.lastRenderedState.themeId),
+        this.lastRenderedNowMs,
+      );
+      this.renderer.requestRender();
     }
   }
 
@@ -665,6 +784,7 @@ export class TuiMainView {
   }
 
   private clearMessageNodes(): void {
+    this.updateHoveredLink(null, false);
     this.releasePrependAnchor();
     this.removeLoadOlderNode();
     this.removeLiveThinkingDetailNode();
@@ -700,6 +820,7 @@ export class TuiMainView {
       streaming,
       maxWidth,
       onCtrlClickLink: this.callbacks.onCtrlClickLink,
+      onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
     });
   }
 
@@ -836,6 +957,7 @@ export class TuiMainView {
               label: item.url,
               url: item.url,
               onCtrlClick: this.callbacks.onCtrlClickLink,
+              onHoverChange: (link) => this.handleChildHoverLinkChange(link),
             }),
           );
         }
@@ -886,6 +1008,7 @@ export class TuiMainView {
             label: item.url,
             url: item.url,
             onCtrlClick: this.callbacks.onCtrlClickLink,
+            onHoverChange: (link) => this.handleChildHoverLinkChange(link),
           }),
         );
       }
@@ -980,6 +1103,7 @@ export class TuiMainView {
           spinnerGlyph: computeSpinnerGlyph(elapsedMs, reducedMotion),
           maxWidth,
           onCtrlClickLink: this.callbacks.onCtrlClickLink,
+          onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
         });
 
       case "notice": {
@@ -1040,9 +1164,16 @@ export class TuiMainView {
   renderState(state: TuiState, nowMs: number, elapsedMs: number): void {
     const theme = this.applyThemeIfNeeded(state.themeId);
     const maxWidth = this.getProseWidth();
+    this.lastRenderedState = state;
+    this.lastRenderedNowMs = nowMs;
     this.autoscrollActive = state.autoscroll !== null;
+    if (this.autoscrollActive) {
+      this.updateHoveredLink(null, false);
+    }
 
     if (state.lifecycleStage === "booting" || state.lifecycleStage === "exiting") {
+      this.updateHoveredLink(null, false);
+      this.lastOverlayLayoutSig = "";
       const stageElapsedMs = Math.max(0, nowMs - state.stageStartedAtMs);
       this.splashContainer.visible = true;
       this.scrollBox.visible = false;
@@ -1056,7 +1187,7 @@ export class TuiMainView {
       this.footerRow.visible = false;
       if (this.overlayNode) {
         this.renderer.root.remove(this.overlayNode);
-        this.overlayNode.destroy();
+        this.overlayNode.destroyRecursively();
         this.overlayNode = null;
       }
       this.splashLogoText.content =
@@ -1088,6 +1219,18 @@ export class TuiMainView {
       !state.splashDismissed &&
       state.messages.length === 0 &&
       state.pendingApprovals.length === 0;
+
+    const nextSurface: "splash" | "main" | "herdr" | "mind_doc" = inMindDoc
+      ? "mind_doc"
+      : inHerdr
+        ? "herdr"
+        : showSplash
+          ? "splash"
+          : "main";
+    if (nextSurface !== this.lastViewSurface) {
+      this.lastViewSurface = nextSurface;
+      this.updateHoveredLink(null, false);
+    }
 
     const wasMainHidden = !this.scrollBox.visible;
     this.splashContainer.visible = showSplash;
@@ -1334,6 +1477,8 @@ export class TuiMainView {
 
   renderAnimationTick(state: TuiState, nowMs: number, elapsedMs: number): void {
     const theme = getTuiTheme(state.themeId);
+    this.lastRenderedState = state;
+    this.lastRenderedNowMs = nowMs;
 
     if (state.lifecycleStage === "booting" || state.lifecycleStage === "exiting") {
       const stageElapsedMs = Math.max(0, nowMs - state.stageStartedAtMs);
@@ -1394,6 +1539,7 @@ export class TuiMainView {
             maxWidth,
             spinnerOnly: existing.toolStructureSignature === structureSig,
             onCtrlClickLink: this.callbacks.onCtrlClickLink,
+            onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
           });
           existing.toolSignature = signature;
           existing.toolStructureSignature = structureSig;
@@ -1699,6 +1845,7 @@ export class TuiMainView {
             maxWidth,
             spinnerOnly: existing.toolStructureSignature === structureSig,
             onCtrlClickLink: this.callbacks.onCtrlClickLink,
+            onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
           });
           existing.toolSignature = signature;
           existing.toolStructureSignature = structureSig;
@@ -1886,7 +2033,7 @@ export class TuiMainView {
     const children = [...this.suggestBox.getChildren()];
     for (const child of children) {
       this.suggestBox.remove(child);
-      child.destroy();
+      child.destroyRecursively();
     }
     if (!state.suggestMode || state.suggestItems.length === 0) {
       this.suggestBox.visible = false;
@@ -1910,6 +2057,7 @@ export class TuiMainView {
     }
     const startIdx = this.suggestScrollOffset;
     const endIdx = Math.min(total, startIdx + maxVisible);
+    const rowInnerWidth = Math.max(12, this.renderer.terminalWidth - TUI_LAYOUT.leftGutter * 2 - 6);
 
     for (let i = startIdx; i < endIdx; i++) {
       const item = state.suggestItems[i];
@@ -1920,26 +2068,40 @@ export class TuiMainView {
         backgroundColor: selected ? theme.human : theme.surface,
         flexDirection: "row",
         justifyContent: "space-between",
+        gap: 2,
+        overflow: "hidden",
         paddingLeft: 1,
         paddingRight: 1,
       });
+      const shownLabel =
+        estimateDisplayWidth(item.label) > rowInnerWidth
+          ? truncateToDisplayColumns(item.label, rowInnerWidth)
+          : item.label;
+      const shownLabelWidth = estimateDisplayWidth(shownLabel);
       row.add(
         new TextRenderable(this.ctx, {
           id: `sug-${i}-l`,
+          flexShrink: 0,
           content: styledLine([
-            selected ? bold(fg(theme.ink)(item.label)) : fg(theme.ink)(item.label),
+            selected ? bold(fg(theme.ink)(shownLabel)) : fg(theme.ink)(shownLabel),
           ]),
           wrapMode: "none",
         }),
       );
       if (item.detail) {
-        row.add(
-          new TextRenderable(this.ctx, {
-            id: `sug-${i}-r`,
-            content: styledLine([fg(theme.inkMuted)(item.detail)]),
-            wrapMode: "none",
-          }),
-        );
+        const detailBudget = rowInnerWidth - shownLabelWidth - 2;
+        if (detailBudget >= 4) {
+          const clippedDetail = truncateToDisplayColumns(item.detail, detailBudget);
+          row.add(
+            new TextRenderable(this.ctx, {
+              id: `sug-${i}-r`,
+              flexShrink: 1,
+              overflow: "hidden",
+              content: styledLine([fg(theme.inkMuted)(clippedDetail)]),
+              wrapMode: "none",
+            }),
+          );
+        }
       }
       this.suggestBox.add(row);
     }
@@ -2004,6 +2166,15 @@ export class TuiMainView {
 
     const rightWidth = estimateDisplayWidth(rightPlainText);
     const leftBudget = Math.max(8, footerInnerWidth - rightWidth - 2);
+    if (!vm.transientText && this.hoveredLink !== null && leftBudget > 0) {
+      const preview = formatHoveredLinkFooterPreview(this.hoveredLink);
+      const clippedPreview = truncateToDisplayColumns(preview.text, leftBudget);
+      this.footerLeftText.content = styledLine([
+        fg(preview.tone === "warning" ? theme.warning : theme.accent)(clippedPreview),
+      ]);
+      return;
+    }
+
     const modeBannerLabel = vm.mindDocLabel ?? vm.herdrSessionLabel;
     const effortSuffix = vm.effortLabel ? ` · ${vm.effortLabel}` : "";
     const baseLeftLabel = modeBannerLabel ?? `amadeus · ${vm.modelLabel}${effortSuffix}`;
@@ -2055,9 +2226,21 @@ export class TuiMainView {
   }
 
   private syncOverlay(state: TuiState, theme: TuiThemeTokens, nowMs: number): void {
+    const ov = state.overlay;
+    const selectedMcpServer =
+      ov && ov.kind === "mcp"
+        ? ov.mcpServers[Math.max(0, Math.min(ov.selectedIndex, Math.max(0, ov.mcpServers.length - 1)))]
+        : undefined;
+    const nextOverlayLayoutSig = ov
+      ? `${ov.kind}|${this.renderer.terminalWidth}x${this.renderer.terminalHeight}|${ov.statusLine ?? ""}|${ov.kind === "mcp" ? `${ov.mcpServers.length}:${ov.selectedIndex}:${selectedMcpServer?.lastError ?? ""}:${ov.mcpAuthPrompt?.verificationUrl ?? ""}` : ""}`
+      : "";
+    if (nextOverlayLayoutSig !== this.lastOverlayLayoutSig) {
+      this.lastOverlayLayoutSig = nextOverlayLayoutSig;
+      this.updateHoveredLink(null, true);
+    }
     if (this.overlayNode) {
       this.renderer.root.remove(this.overlayNode);
-      this.overlayNode.destroy();
+      this.overlayNode.destroyRecursively();
       this.overlayNode = null;
     }
     if (!state.overlay) return;
@@ -2070,6 +2253,8 @@ export class TuiMainView {
       terminalHeight: this.renderer.terminalHeight,
       callbacks: {
         onCtrlClickLink: this.callbacks.onCtrlClickLink,
+        onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
+        onBackdropMouseMove: () => this.handleOverlayBackdropMouseMove(),
       },
     });
     if (this.overlayNode) {
@@ -2099,12 +2284,15 @@ export class TuiMainView {
   }
 
   destroy(): void {
+    this.hoveredLink = null;
+    this.hoveredLinkTouchedThisMove = false;
+    this.setMousePointerIfNeeded("default");
     this.destroyed = true;
     this.renderer.removePostProcessFn(this.editorImePostProcess);
     this.callbacks.onResetTerminalThemeColors?.();
     if (this.overlayNode) {
       this.renderer.root.remove(this.overlayNode);
-      this.overlayNode.destroy();
+      this.overlayNode.destroyRecursively();
       this.overlayNode = null;
     }
     if (this.approvalNode) {

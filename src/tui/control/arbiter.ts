@@ -23,6 +23,7 @@ export interface ArbiterContext {
   readonly nowMs: number;
   readonly hasSelection?: boolean;
   readonly hasFoldedPasteBeforeCursor?: boolean;
+  readonly herdrUploadingHead?: boolean;
 }
 
 export type TuiKeyIntent =

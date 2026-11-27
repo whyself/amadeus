@@ -1100,6 +1100,15 @@ export class HerdrSessionController {
     }
   }
 
+  isUploadingQueuedHead(queueKey: string): boolean {
+    const inFlightId = this.inFlightMessageIds.get(queueKey);
+    return (
+      inFlightId !== undefined &&
+      this.inFlightUploadingMessageIds.has(inFlightId) &&
+      !this.cancelledUploadMessageIds.has(inFlightId)
+    );
+  }
+
   async abortCurrentAndReturnQueue(): Promise<void> {
     const state = this.deps.getState();
     const session = state.herdrSession;
@@ -1108,39 +1117,68 @@ export class HerdrSessionController {
 
     const queued = state.herdrQueues[session.queueKey] ?? [];
     const inFlightId = this.inFlightMessageIds.get(session.queueKey);
-    const returnable = inFlightId
-      ? queued.filter(
-          (item) =>
-            item.id !== inFlightId || this.inFlightUploadingMessageIds.has(item.id),
-        )
-      : queued;
-    if (returnable.length > 0) {
-      const mergedText = returnable
-        .map((item) => item.text)
-        .filter((text) => text.length > 0)
-        .join("\n");
+    const uploadingItem =
+      inFlightId &&
+      this.inFlightUploadingMessageIds.has(inFlightId) &&
+      !this.cancelledUploadMessageIds.has(inFlightId)
+        ? queued.find((item) => item.id === inFlightId)
+        : undefined;
+
+    if (uploadingItem) {
+      this.cancelledUploadMessageIds.add(uploadingItem.id);
+      this.inFlightUploadingMessageIds.delete(uploadingItem.id);
+      this.dispatchHerdr({
+        type: "remove_queued_by_id",
+        queueKey: session.queueKey,
+        id: uploadingItem.id,
+      });
       const currentText = this.deps.getEditorText();
-      const combined =
-        mergedText.length > 0 && currentText.length > 0
-          ? `${mergedText}\n${currentText}`
-          : mergedText.length > 0
-            ? mergedText
-            : currentText;
-      for (const item of returnable) {
-        if (this.inFlightUploadingMessageIds.has(item.id)) {
-          this.cancelledUploadMessageIds.add(item.id);
+      const usedTokens = new Set<string>(state.foldedPastes.map((p) => p.token));
+      let returnedText = uploadingItem.text;
+      for (const paste of uploadingItem.foldedPastes) {
+        let token = paste.token;
+        if (usedTokens.has(token) || currentText.includes(token)) {
+          let suffix = 2;
+          const baseLabel = `[粘贴 ${paste.lineCount} 行`;
+          let candidate = `${baseLabel} #${suffix}]`;
+          while (
+            usedTokens.has(candidate) ||
+            returnedText.includes(candidate) ||
+            currentText.includes(candidate)
+          ) {
+            suffix += 1;
+            candidate = `${baseLabel} #${suffix}]`;
+          }
+          returnedText = returnedText.replace(token, () => candidate);
+          token = candidate;
         }
-        this.dispatchHerdr({ type: "remove_queued_by_id", queueKey: session.queueKey, id: item.id });
-        for (const paste of item.foldedPastes) {
-          this.deps.dispatchLocal({ type: "add_folded_paste", paste });
-        }
-        for (const att of item.attachments ?? []) {
-          this.deps.dispatchLocal({ type: "add_attachment", item: att });
-        }
+        usedTokens.add(token);
+        this.deps.dispatchLocal({
+          type: "add_folded_paste",
+          paste: { ...paste, token },
+        });
       }
+      for (const att of uploadingItem.attachments ?? []) {
+        this.deps.dispatchLocal({ type: "add_attachment", item: att });
+      }
+      const combined =
+        returnedText.length > 0 && currentText.length > 0
+          ? `${returnedText}\n${currentText}`
+          : returnedText.length > 0
+            ? returnedText
+            : currentText;
       if (combined.length > 0) {
         this.deps.setEditorText(combined, true);
       }
+      if (!isHerdrSessionWorking(session)) {
+        this.deps.setTransientNote("已撤回正在上传的消息", 2000);
+        return;
+      }
+    } else {
+      if (!isHerdrSessionWorking(session)) {
+        return;
+      }
+      this.pausedQueueKeys.delete(session.queueKey);
     }
 
     try {
@@ -1156,6 +1194,9 @@ export class HerdrSessionController {
       );
       this.deps.setTransientNote(`已打断 ${session.name}`, 2000);
       await this.refreshActiveSession(this.sessionVersion, true);
+      if (!uploadingItem) {
+        void this.tryDrainQueue(session.queueKey);
+      }
     } catch (error) {
       this.deps.setTransientNote(
         error instanceof Error ? error.message : String(error),

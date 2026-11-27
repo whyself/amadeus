@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { TextAttributes } from "@opentui/core";
+import type { KeyEvent } from "@opentui/core";
 import { createTestRenderer, KeyCodes, MouseButtons } from "@opentui/core/testing";
 import type { PressureReliefResult } from "../../src/context/compaction.ts";
 import { emptyUsage } from "../../src/core/types.ts";
@@ -645,6 +646,8 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       await flushMicrotasks(120);
       expect(host.abortCount).toBe(1);
       expect(app.getState().localQueue).toHaveLength(0);
+      expect(host.sentMessages.at(-1)?.text).toBe("queued-after-abort");
+      expect(host.sentMessages.at(-1)?.deliveryMode).toBe("queue");
     } finally {
       await app.dispose();
       testSetup.renderer.destroy();
@@ -2701,6 +2704,373 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       expect(lastAsst?.kind === "assistant" && lastAsst.content).toBe("**bold text**");
     } finally {
       await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("主会话排队中按 Esc 打断保留排队并按 FIFO 依次自动发出，空输入框按 ↑ 仍可取回", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    host.abort = () => {
+      host.abortCount += 1;
+    };
+    const origSend = host.sendMessage.bind(host);
+    host.sendMessage = async (input) => {
+      const receipt = await origSend(input);
+      host.status = "running";
+      host.emit({ type: "state_changed", prev: "ready", next: "running" });
+      return receipt;
+    };
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      host.status = "running";
+      host.emit({ type: "state_changed", prev: "ready", next: "running" });
+      host.emit({ type: "turn_started", turnId: "t-async-abort", channel: "cli" });
+      await flushMicrotasks();
+
+      await testSetup.mockInput.typeText("fifo-queued-1");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks();
+      await testSetup.mockInput.typeText("fifo-queued-2");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks();
+      await testSetup.mockInput.typeText("fifo-queued-3-edit");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks();
+      expect(app.getState().localQueue.map((q) => q.text)).toEqual([
+        "fifo-queued-1",
+        "fifo-queued-2",
+        "fifo-queued-3-edit",
+      ]);
+
+      testSetup.mockInput.pressEscape();
+      await flushMicrotasks(40);
+      expect(host.abortCount).toBe(1);
+      expect(app.getState().localQueue.map((q) => q.text)).toEqual([
+        "fifo-queued-1",
+        "fifo-queued-2",
+        "fifo-queued-3-edit",
+      ]);
+      expect(host.sentMessages).toHaveLength(0);
+
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      expect(app.getState().localQueue.map((q) => q.text)).toEqual([
+        "fifo-queued-1",
+        "fifo-queued-2",
+      ]);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("fifo-queued-3-edit");
+
+      host.status = "ready";
+      host.emit({ type: "state_changed", prev: "running", next: "ready" });
+      await flushMicrotasks(40);
+      expect(host.sentMessages.map((m) => m.text)).toEqual(["fifo-queued-1"]);
+      expect(app.getState().localQueue.map((q) => q.text)).toEqual(["fifo-queued-2"]);
+
+      host.status = "ready";
+      host.emit({ type: "state_changed", prev: "running", next: "ready" });
+      await flushMicrotasks(40);
+      expect(host.sentMessages.map((m) => m.text)).toEqual(["fifo-queued-1", "fifo-queued-2"]);
+      expect(app.getState().localQueue).toHaveLength(0);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("窄屏下斜杠与 @ 文件联想弹层左侧标签完整不挡字且右侧描述双宽安全截断", async () => {
+    const testSetup = await createTestRenderer({ width: 48, height: 24, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    host.commands = [
+      {
+        name: "browser",
+        description: "查看或接管本地浏览器实例以及执行远程调试页面操作",
+        mode: "control",
+        source: "browser",
+        requiresTrustedChannel: true,
+      },
+    ];
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+    const platform: TuiPlatform = {
+      ...mockPlat.platform,
+      listWindowsRecentFiles: async () => [
+        "C:\\Users\\demo\\Documents\\architecture-notes\\very-long-chinese-项目架构设计说明文档.md",
+      ],
+      listPathCompletions: async () => [],
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.mockInput.typeText("/b");
+      await flushMicrotasks(30);
+      await testSetup.renderOnce();
+      const slashFrame = testSetup.captureCharFrame();
+      expect(slashFrame).toContain("/browser");
+      expect(slashFrame).not.toContain("/browse查看");
+      const browserLine = slashFrame.split("\n").find((line) => line.includes("/browser")) ?? "";
+      expect(browserLine).toMatch(/\/browser\s{2,}查看.*…/);
+
+      testSetup.mockInput.pressEscape();
+      await flushMicrotasks(15);
+      testSetup.mockInput.pressKey("c", { ctrl: true });
+      await flushMicrotasks(15);
+      await testSetup.mockInput.typeText("@");
+      await flushMicrotasks(40);
+      await testSetup.renderOnce();
+      const fileFrame = testSetup.captureCharFrame();
+      const fileLine = fileFrame.split("\n").find((line) => line.includes("very-long-chinese")) ?? "";
+      expect(fileLine.length).toBeGreaterThan(0);
+      expect(fileLine).toContain("…");
+      expect(fileLine).not.toContain("系统最近 · C:\\Users\\demo\\Documents\\architecture-notes");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("链接 Ctrl 悬停幂等小手指针与底注预览：覆盖原地松 Ctrl、中键快滑不打断、MCP 授权链接消失复位、Herdr 与框选兼容", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24, exitOnCtrlC: false });
+    const pointerCalls: string[] = [];
+    const origSetMousePointer = testSetup.renderer.setMousePointer.bind(testSetup.renderer);
+    testSetup.renderer.setMousePointer = (style) => {
+      pointerCalls.push(style);
+      origSetMousePointer(style);
+    };
+
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    host.history = [
+      {
+        id: "m-hover-links",
+        seq: 1,
+        parentId: null,
+        ts: "2026-11-27T00:00:00.000Z",
+        type: "assistant_message",
+        content:
+          "裸链接 otter.ai 与伪装链接 [https://safe.example.com](https://evil.example.org/phish) 及普通段落文本",
+        stopReason: "stop",
+      },
+    ];
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        machines: [{ name: "local", connected: true }],
+        terminals: [
+          {
+            address: "dev-link",
+            machine: "local",
+            name: "codex-link",
+            agent: "codex",
+            status: "idle",
+            state: "live",
+            managedByCurrentSession: true,
+            chatTranscriptSupported: true,
+            turn: 1,
+          },
+        ],
+      }),
+      readChat: async (target) => ({
+        address: target,
+        available: true,
+        messages: [
+          {
+            id: "h-link-1",
+            role: "assistant",
+            text: "Herdr 裸链接 docs.amadeus.dev 供测试",
+            toolCalls: [],
+          },
+        ],
+        hasMore: false,
+        startIndex: 0,
+      }),
+      readBlockedPrompt: async (target) => ({
+        address: target,
+        terminalInstanceId: "inst-link",
+        turn: 1,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      sendMessage: async () => ({ sent: true }),
+      interrupt: async () => {},
+      focus: async () => ({ focused: true }),
+      close: async () => {},
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    const findTextCoord = (frame: string, needle: string): { readonly x: number; readonly y: number } => {
+      const lines = frame.split("\n");
+      for (let y = 0; y < lines.length; y++) {
+        const line = lines[y] ?? "";
+        const idx = line.indexOf(needle);
+        if (idx >= 0) {
+          let x = 0;
+          for (const ch of line.slice(0, idx)) {
+            x += (ch.codePointAt(0) ?? 0) > 0xff ? 2 : 1;
+          }
+          return { x, y };
+        }
+      }
+      throw new Error(`Text not found in frame: ${needle}`);
+    };
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+      const initialFrame = testSetup.captureCharFrame();
+      expect(initialFrame).toContain("amadeus · claude-sonnet-4");
+
+      const bareCoord = findTextCoord(initialFrame, "otter.ai");
+      await testSetup.mockMouse.moveTo(bareCoord.x, bareCoord.y, { modifiers: { ctrl: true } });
+      await testSetup.renderOnce();
+      expect(pointerCalls).toEqual(["pointer"]);
+      expect(testSetup.captureCharFrame()).toContain("Ctrl+点击打开 https://otter.ai/");
+
+      await testSetup.mockMouse.moveTo(bareCoord.x + 2, bareCoord.y, { modifiers: { ctrl: true } });
+      await testSetup.renderOnce();
+      expect(pointerCalls).toEqual(["pointer"]);
+
+      testSetup.renderer.keyInput.emit("keyrelease", {
+        name: "control",
+        ctrl: false,
+        meta: false,
+        shift: false,
+        option: false,
+        sequence: "",
+        raw: "",
+        eventType: "release",
+        source: "kitty",
+        number: false,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as KeyEvent);
+      await testSetup.renderOnce();
+      expect(pointerCalls).toEqual(["pointer", "default"]);
+      expect(testSetup.captureCharFrame()).toContain("amadeus · claude-sonnet-4");
+
+      const spoofCoord = findTextCoord(initialFrame, "https://safe.example.com");
+      await testSetup.mockMouse.moveTo(spoofCoord.x, spoofCoord.y, { modifiers: { ctrl: true } });
+      await testSetup.renderOnce();
+      expect(pointerCalls).toEqual(["pointer", "default", "pointer"]);
+      expect(testSetup.captureCharFrame()).toContain(
+        "Ctrl+点击核验 https://evil.example.org/phish",
+      );
+
+      await testSetup.mockMouse.click(bareCoord.x, bareCoord.y, 1);
+      await flushMicrotasks(20);
+      expect(app.getState().autoscroll).not.toBeNull();
+      expect(pointerCalls.at(-1)).toBe("default");
+      await testSetup.mockMouse.moveTo(spoofCoord.x, spoofCoord.y + 4, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(15);
+      expect(app.getState().autoscroll?.currentY).toBe(spoofCoord.y + 4);
+      expect(pointerCalls.at(-1)).toBe("default");
+      testSetup.mockInput.pressEscape();
+      await flushMicrotasks(20);
+      expect(app.getState().autoscroll).toBeNull();
+
+      await testSetup.mockMouse.moveTo(bareCoord.x, bareCoord.y, { modifiers: { ctrl: true } });
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+      await testSetup.mockMouse.scroll(bareCoord.x, bareCoord.y, "up");
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+
+      await testSetup.mockMouse.drag(bareCoord.x, bareCoord.y, bareCoord.x + 6, bareCoord.y);
+      await flushMicrotasks(25);
+      expect(mockPlat.copiedTexts.at(-1)).toContain("otter.");
+      clock.advance(2_000);
+      await flushMicrotasks(25);
+
+      await app.openOverlay("mcp");
+      app.pushMcpAuthPrompt({
+        serverId: "github",
+        verificationUrl: "https://github.com/login/device",
+        userCode: "ABCD-1234",
+        expiresAtMs: clock.now() + 30_000,
+      });
+      await testSetup.renderOnce();
+      const mcpFrame = testSetup.captureCharFrame();
+      const mcpLinkCoord = findTextCoord(mcpFrame, "https://github.com/login/device");
+      await testSetup.mockMouse.moveTo(mcpLinkCoord.x, mcpLinkCoord.y, {
+        modifiers: { ctrl: true },
+      });
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+
+      app.pushMcpAuthPrompt(null);
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+      testSetup.mockInput.pressEscape();
+      await flushMicrotasks(25);
+
+      await app.openOverlay("herdr");
+      await testSetup.renderOnce();
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(40);
+      await testSetup.renderOnce();
+      const herdrFrame = testSetup.captureCharFrame();
+      const herdrLinkCoord = findTextCoord(herdrFrame, "docs.amadeus.dev");
+      const callsBeforeHerdr = pointerCalls.length;
+      await testSetup.mockMouse.moveTo(herdrLinkCoord.x, herdrLinkCoord.y, {
+        modifiers: { ctrl: true },
+      });
+      await testSetup.renderOnce();
+      expect(pointerCalls.slice(callsBeforeHerdr)).toEqual(["pointer"]);
+      expect(testSetup.captureCharFrame()).toContain("Ctrl+点击打开 https://docs.amadeus.dev/");
+    } finally {
+      await app.dispose();
+      expect(pointerCalls.at(-1)).toBe("default");
       testSetup.renderer.destroy();
     }
   });

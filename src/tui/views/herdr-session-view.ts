@@ -40,10 +40,11 @@ import {
   styledLine,
   updateToolGroupBlock,
 } from "../ui/primitives.ts";
-import type { RenderableMessageBlock } from "../ui/primitives.ts";
+import type { RenderableMessageBlock, TuiHoveredLink } from "../ui/primitives.ts";
 
 export interface HerdrSessionViewCallbacks {
   readonly onCtrlClickLink: (displayText: string, url: string) => void;
+  readonly onHoverLinkChange?: (link: TuiHoveredLink | null) => void;
   readonly onScrollPinnedChange: (pinned: boolean) => void;
   readonly onRequestLoadOlder: () => void;
   readonly onRequestFocusWindow: () => void;
@@ -142,6 +143,7 @@ export class HerdrSessionView {
         },
       },
       onMouseScroll: (event: MouseEvent) => {
+        this.callbacks.onHoverLinkChange?.(null);
         const isScrollUp = event.scroll?.direction === "up";
         queueMicrotask(() => {
           if (!this.scrollBox.visible) return;
@@ -272,6 +274,7 @@ export class HerdrSessionView {
   }
 
   private clearAllNodes(): void {
+    this.callbacks.onHoverLinkChange?.(null);
     this.clearEphemeralNodes();
     this.clearBlockNodes();
   }
@@ -313,6 +316,9 @@ export class HerdrSessionView {
           streaming: block.streaming,
           maxWidth,
           onCtrlClickLink: this.callbacks.onCtrlClickLink,
+          ...(this.callbacks.onHoverLinkChange
+            ? { onHoverLinkChange: this.callbacks.onHoverLinkChange }
+            : {}),
         });
 
       case "tool_group":
@@ -324,6 +330,10 @@ export class HerdrSessionView {
           expanded: toolDetailsExpanded,
           spinnerGlyph,
           maxWidth,
+          onCtrlClickLink: this.callbacks.onCtrlClickLink,
+          ...(this.callbacks.onHoverLinkChange
+            ? { onHoverLinkChange: this.callbacks.onHoverLinkChange }
+            : {}),
         });
 
       case "compaction":
@@ -821,6 +831,10 @@ export class HerdrSessionView {
               spinnerGlyph,
               maxWidth,
               spinnerOnly: existing.toolStructureSignature === structureSig,
+              onCtrlClickLink: this.callbacks.onCtrlClickLink,
+              ...(this.callbacks.onHoverLinkChange
+                ? { onHoverLinkChange: this.callbacks.onHoverLinkChange }
+                : {}),
             });
             existing.signature = signature;
             existing.toolStructureSignature = structureSig;

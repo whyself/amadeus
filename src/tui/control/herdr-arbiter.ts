@@ -62,7 +62,7 @@ export function arbitrateHerdrSessionKeyPress(
 
   if (name === "escape") {
     if (state.suggestMode !== null) return { kind: "suggest_close" };
-    if (working) return { kind: "abort_turn" };
+    if (working || ctx.herdrUploadingHead === true) return { kind: "abort_turn" };
     return { kind: "herdr_exit_session" };
   }
 

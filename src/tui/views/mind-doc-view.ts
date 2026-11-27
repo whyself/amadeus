@@ -8,7 +8,6 @@ import {
   TextRenderable,
 } from "@opentui/core";
 import type {
-  MarkdownInlineSpan,
   MouseEvent,
   RenderContext,
   SyntaxStyle,
@@ -17,10 +16,12 @@ import type {
 import type { TuiThemeTokens } from "../design/tokens.ts";
 import type { MindDocViewState } from "../state/mind-doc.ts";
 import { sanitizeUntrustedText } from "../state/sanitize.ts";
-import { plainChunk, styledLine } from "../ui/primitives.ts";
+import { createStreamMarkdownNode, plainChunk, styledLine } from "../ui/primitives.ts";
+import type { TuiHoveredLink } from "../ui/primitives.ts";
 
 export interface MindDocViewCallbacks {
   readonly onCtrlClickLink: (displayText: string, url: string) => void;
+  readonly onHoverLinkChange?: (link: TuiHoveredLink | null) => void;
   readonly onEditorContentChange: () => void;
 }
 
@@ -106,6 +107,9 @@ export class MindDocView {
           foregroundColor: theme.hairline,
         },
       },
+      onMouseScroll: () => {
+        this.callbacks.onHoverLinkChange?.(null);
+      },
     });
 
     this.editEditor = new TextareaRenderable(this.ctx, {
@@ -179,6 +183,7 @@ export class MindDocView {
   }
 
   private clearReadNodes(): void {
+    this.callbacks.onHoverLinkChange?.(null);
     if (this.markdownNode) {
       this.detachNode(this.markdownNode);
       this.markdownNode = null;
@@ -195,53 +200,19 @@ export class MindDocView {
     theme: TuiThemeTokens,
     maxWidth: number,
   ): MarkdownRenderable {
-    const md = new MarkdownRenderable(this.ctx, {
+    return createStreamMarkdownNode({
+      ctx: this.ctx,
       id: "tui-mind-doc-md",
-      content,
+      theme,
       syntaxStyle: this.syntaxStyle,
-      fg: theme.ink,
-      conceal: true,
+      content,
       streaming: false,
       maxWidth,
-      tableOptions: {
-        style: "columns",
-        borderColor: theme.hairlineSoft,
-      },
-      inlineHook: (spans: MarkdownInlineSpan[]) => {
-        for (const span of spans) {
-          if (span.link?.url) {
-            span.target = JSON.stringify({ text: span.text, url: span.link.url });
-          }
-        }
-        return spans;
-      },
-      onMouseDown: (event: MouseEvent) => {
-        if (event.button === 0 && event.modifiers.ctrl) {
-          const rawTarget = md.targetAt(event.x, event.y);
-          if (rawTarget) {
-            event.preventDefault();
-            event.stopPropagation();
-            try {
-              const parsed: unknown = JSON.parse(rawTarget);
-              if (
-                typeof parsed === "object" &&
-                parsed !== null &&
-                "url" in parsed &&
-                typeof (parsed as Record<string, unknown>)["url"] === "string"
-              ) {
-                const rec = parsed as Record<string, unknown>;
-                const url = String(rec["url"]);
-                const text = typeof rec["text"] === "string" ? rec["text"] : url;
-                this.callbacks.onCtrlClickLink(text, url);
-              }
-            } catch {
-              this.callbacks.onCtrlClickLink(rawTarget, rawTarget);
-            }
-          }
-        }
-      },
+      onCtrlClickLink: this.callbacks.onCtrlClickLink,
+      ...(this.callbacks.onHoverLinkChange
+        ? { onHoverLinkChange: this.callbacks.onHoverLinkChange }
+        : {}),
     });
-    return md;
   }
 
   renderDoc(params: {

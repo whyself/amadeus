@@ -914,13 +914,14 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
       testSetup.mockInput.pressEscape();
       await flush(120);
       expect(interruptedAddrs).toEqual(["dev-9", "dev-9"]);
-      expect(app.getState().herdrQueues["local:dev-9"]).toBeUndefined();
+      expect(app.getState().herdrQueues["local:dev-9"]).toHaveLength(1);
+      expect(app.getState().herdrQueues["local:dev-9"]?.[0]?.text).toBe("queued-before-esc");
 
-      testSetup.mockInput.pressKey("c", { ctrl: true });
-      await flush();
       terminalStatus = "done";
       host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
-      await flush(40);
+      await flush(60);
+      expect(sentToHerdr).toEqual(["queued-step-1-edited", "urgent-override", "queued-before-esc"]);
+      expect(app.getState().herdrQueues["local:dev-9"]).toBeUndefined();
       testSetup.mockInput.pressEscape();
       await flush(120);
       await testSetup.renderOnce();
@@ -1768,6 +1769,12 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
       expect(app.getState().herdrQueues["inst-att-1"]).toHaveLength(1);
       testSetup.mockInput.pressEscape();
       await flush(120);
+      expect(interruptedTargets).toEqual(["dev-att", "dev-att"]);
+      expect(app.getState().herdrQueues["inst-att-1"]).toHaveLength(1);
+      expect(app.getState().attachments).toHaveLength(0);
+
+      testSetup.mockInput.pressArrow("up");
+      await flush(40);
       expect(app.getState().herdrQueues["inst-att-1"]).toBeUndefined();
       expect(app.getState().attachments.map((a) => a.label)).toEqual(["截图 1"]);
 
@@ -2680,6 +2687,133 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
       expect(app.getState().herdrSession?.transcriptFileGeneration).toBe("2:2:1:newGen");
       expect(app.getState().herdrSession?.transcriptSessionId).toBe("race-sess-2");
       expect(app.getState().herdrSession?.messages.map((m) => m.id)).toEqual(["new-gen-msg"]);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("Herdr 队头在 done 态上传附件中按真实 Esc 键撤回上传而非退出会话，且延迟上传完成后绝不发送", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24, exitOnCtrlC: false });
+    const clock = new ManualClock();
+    const host = new MockHost();
+    const { preferencesStore, historyStore } = makeStores("paper");
+    const basePlatform = makePlatform();
+    const platform: TuiPlatform = {
+      ...basePlatform,
+      readClipboard: async () => ({
+        image: {
+          mediaType: "image/png",
+          dataBase64: Buffer.from([137, 80, 78, 71]).toString("base64"),
+        },
+      }),
+    };
+
+    let status: "working" | "done" = "working";
+    const sent: string[] = [];
+    let interruptCount = 0;
+    const putGate: {
+      resolve: ((v: { readonly path: string; readonly bytes: number }) => void) | null;
+    } = { resolve: null };
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        localMachineName: "amadeus",
+        machines: [{ name: "amadeus", connected: true, isLocal: true }],
+        terminals: [
+          makeTerminal({
+            address: "dev-up",
+            terminalInstanceId: "inst-up",
+            name: "codex-up",
+            status,
+            turn: 1,
+          }),
+        ],
+      }),
+      readChat: async (target) => ({
+        address: target,
+        terminalInstanceId: "inst-up",
+        available: true,
+        messages: [],
+        hasMore: false,
+        startIndex: 0,
+      }),
+      readBlockedPrompt: async (target) => ({
+        address: target,
+        terminalInstanceId: "inst-up",
+        turn: 1,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      putFile: async () =>
+        await new Promise((resolve) => {
+          putGate.resolve = resolve;
+        }),
+      sendMessage: async (_target, text) => {
+        sent.push(text);
+        return { sent: true };
+      },
+      interrupt: async () => {
+        interruptCount += 1;
+      },
+      focus: async () => ({ focused: true }),
+      close: async () => {},
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await app.openOverlay("herdr");
+      await testSetup.renderOnce();
+      testSetup.mockInput.pressEnter();
+      await flush(40);
+      expect(app.getState().herdrSession?.address).toBe("dev-up");
+
+      testSetup.mockInput.pressKey("v", { meta: true });
+      await flush(30);
+      await testSetup.mockInput.typeText("真实按键撤回上传");
+      testSetup.mockInput.pressEnter();
+      await flush(30);
+      expect(app.getState().herdrQueues["inst-up"]).toHaveLength(1);
+
+      status = "done";
+      host.emit({ type: "plugin_event", source: "herdr", topic: "herdr.agent_status_changed" });
+      await flush(30);
+      expect(putGate.resolve).not.toBeNull();
+
+      testSetup.mockInput.pressEscape();
+      await flush(60);
+      expect(app.getState().herdrSession?.address).toBe("dev-up");
+      expect(app.getState().herdrQueues["inst-up"]).toBeUndefined();
+      expect(app.getState().attachments.map((a) => a.label)).toEqual(["截图 1"]);
+      expect(interruptCount).toBe(0);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("真实按键撤回上传");
+
+      testSetup.mockInput.pressEscape();
+      await flush(40);
+      expect(interruptCount).toBe(0);
+      expect(app.getState().herdrSession).toBeNull();
+
+      putGate.resolve?.({ path: "/tmp/cancelled-via-esc.png", bytes: 4 });
+      await flush(40);
+      expect(sent).toHaveLength(0);
     } finally {
       await app.dispose();
       testSetup.renderer.destroy();
