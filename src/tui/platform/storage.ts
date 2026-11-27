@@ -20,10 +20,12 @@ async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void
 function parsePreferencesRecord(parsed: unknown): TuiPreferences {
   if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
     const rec = parsed as Record<string, unknown>;
-    const themeId =
-      typeof rec["themeId"] === "string" && isTuiThemeId(rec["themeId"])
-        ? rec["themeId"]
-        : DEFAULT_TUI_THEME_ID;
+    const hasValidTheme = typeof rec["themeId"] === "string" && isTuiThemeId(rec["themeId"]);
+    const themeId = hasValidTheme
+      ? (rec["themeId"] as TuiPreferences["themeId"])
+      : DEFAULT_TUI_THEME_ID;
+    const desktopNotifications =
+      typeof rec["desktopNotifications"] === "boolean" ? rec["desktopNotifications"] : undefined;
     const lastModelProfileId =
       typeof rec["lastModelProfileId"] === "string" && rec["lastModelProfileId"].trim().length > 0
         ? rec["lastModelProfileId"].trim()
@@ -34,15 +36,41 @@ function parsePreferencesRecord(parsed: unknown): TuiPreferences {
         : undefined;
     return {
       themeId,
+      hasSavedTheme: hasValidTheme,
+      ...(desktopNotifications !== undefined ? { desktopNotifications } : {}),
       ...(lastModelProfileId !== undefined ? { lastModelProfileId } : {}),
       ...(lastReasoningEffort !== undefined ? { lastReasoningEffort } : {}),
     };
   }
-  return { themeId: DEFAULT_TUI_THEME_ID };
+  return { themeId: DEFAULT_TUI_THEME_ID, hasSavedTheme: false };
+}
+
+function serializePreferences(prefs: TuiPreferences): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  if (prefs.hasSavedTheme !== false) {
+    payload["themeId"] = prefs.themeId;
+  }
+  if (prefs.desktopNotifications !== undefined) {
+    payload["desktopNotifications"] = prefs.desktopNotifications;
+  }
+  if (prefs.lastModelProfileId !== undefined) {
+    payload["lastModelProfileId"] = prefs.lastModelProfileId;
+  }
+  if (prefs.lastReasoningEffort !== undefined) {
+    payload["lastReasoningEffort"] = prefs.lastReasoningEffort;
+  }
+  return payload;
 }
 
 function mergePreferences(base: TuiPreferences, patch: TuiPreferencesPatch): TuiPreferences {
   const themeId = patch.themeId ?? base.themeId;
+  const hasSavedTheme =
+    patch.hasSavedTheme !== undefined
+      ? patch.hasSavedTheme
+      : patch.themeId !== undefined
+        ? true
+        : base.hasSavedTheme;
+  const desktopNotifications = patch.desktopNotifications ?? base.desktopNotifications;
   const lastModelProfileId =
     patch.lastModelProfileId === null
       ? undefined
@@ -53,6 +81,8 @@ function mergePreferences(base: TuiPreferences, patch: TuiPreferencesPatch): Tui
       : (patch.lastReasoningEffort ?? base.lastReasoningEffort);
   return {
     themeId,
+    ...(hasSavedTheme !== undefined ? { hasSavedTheme } : {}),
+    ...(desktopNotifications !== undefined ? { desktopNotifications } : {}),
     ...(lastModelProfileId !== undefined ? { lastModelProfileId } : {}),
     ...(lastReasoningEffort !== undefined ? { lastReasoningEffort } : {}),
   };
@@ -68,7 +98,7 @@ export function createFilePreferencesStore(tuiDataDir: string): TuiPreferencesSt
       const raw = await readFile(prefsPath, "utf8");
       return parsePreferencesRecord(JSON.parse(raw));
     } catch {
-      return { themeId: DEFAULT_TUI_THEME_ID };
+      return { themeId: DEFAULT_TUI_THEME_ID, hasSavedTheme: false };
     }
   };
 
@@ -90,7 +120,7 @@ export function createFilePreferencesStore(tuiDataDir: string): TuiPreferencesSt
     save(prefs: TuiPreferences): Promise<void> {
       return enqueue(async () => {
         cached = prefs;
-        await writeJsonAtomic(prefsPath, prefs);
+        await writeJsonAtomic(prefsPath, serializePreferences(prefs));
       });
     },
     update(patch: TuiPreferencesPatch): Promise<TuiPreferences> {
@@ -98,7 +128,7 @@ export function createFilePreferencesStore(tuiDataDir: string): TuiPreferencesSt
         const current = cached ?? (await readFromDisk());
         const merged = mergePreferences(current, patch);
         cached = merged;
-        await writeJsonAtomic(prefsPath, merged);
+        await writeJsonAtomic(prefsPath, serializePreferences(merged));
         return merged;
       });
     },

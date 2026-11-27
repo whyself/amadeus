@@ -11,6 +11,7 @@ import {
 import type { MouseEvent, RenderContext, TextChunk } from "@opentui/core";
 import { TUI_GLYPHS, TUI_LAYOUT } from "../design/tokens.ts";
 import type { TuiThemeTokens } from "../design/tokens.ts";
+import { estimateDisplayWidth, truncateToDisplayColumns } from "../state/sanitize.ts";
 
 export function plainChunk(text: string): TextChunk {
   return { __isChunk: true, text };
@@ -160,6 +161,219 @@ export function updateToolLineBlock(
   } else if (existingErr) {
     box.remove(existingErr);
     existingErr.destroy();
+  }
+}
+
+export interface ToolGroupItemView {
+  readonly id: string;
+  readonly name: string;
+  readonly status: "running" | "success" | "error";
+  readonly argsSummary?: string;
+  readonly resultSummary?: string;
+  readonly errorLine?: string;
+}
+
+export function formatToolGroupCompactSummary(
+  items: readonly ToolGroupItemView[],
+): {
+  readonly state: "running" | "success" | "error";
+  readonly headline: string;
+  readonly errorCount: number;
+} {
+  const total = items.length;
+  const runningItems = items.filter((item) => item.status === "running");
+  const errorCount = items.filter((item) => item.status === "error").length;
+
+  if (runningItems.length > 0) {
+    const active = runningItems[runningItems.length - 1];
+    const doneCount = total - runningItems.length;
+    const currentIndex = Math.min(total, doneCount + 1);
+    const activeName = active?.name ?? "tool";
+    return {
+      state: "running",
+      headline: `tool use · ${activeName} (${currentIndex}/${total})`,
+      errorCount,
+    };
+  }
+
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
+  }
+  const entries = [...counts.entries()];
+  const shown = entries.slice(0, 3).map(([name, count]) => (count > 1 ? `${name} ×${count}` : name));
+  const moreSuffix = entries.length > 3 ? " 等" : "";
+  const unit = total === 1 ? "1 tool" : `${total} tools`;
+  return {
+    state: errorCount > 0 ? "error" : "success",
+    headline: `${unit} · ${shown.join(", ")}${moreSuffix}`,
+    errorCount,
+  };
+}
+
+export function createToolGroupBlock(params: {
+  readonly ctx: RenderContext;
+  readonly id: string;
+  readonly theme: TuiThemeTokens;
+  readonly items: readonly ToolGroupItemView[];
+  readonly expanded: boolean;
+  readonly spinnerGlyph: string;
+  readonly maxWidth: number;
+}): BoxRenderable {
+  const box = new BoxRenderable(params.ctx, {
+    id: params.id,
+    maxWidth: params.maxWidth,
+    flexDirection: "column",
+  });
+  updateToolGroupBlock(box, params);
+  return box;
+}
+
+export function updateToolGroupBlock(
+  box: BoxRenderable,
+  params: {
+    readonly ctx: RenderContext;
+    readonly id: string;
+    readonly theme: TuiThemeTokens;
+    readonly items: readonly ToolGroupItemView[];
+    readonly expanded: boolean;
+    readonly spinnerGlyph: string;
+    readonly maxWidth: number;
+    readonly spinnerOnly?: boolean;
+  },
+): void {
+  box.maxWidth = params.maxWidth;
+
+  if (!params.expanded) {
+    const summary = formatToolGroupCompactSummary(params.items);
+    const glyph =
+      summary.state === "running"
+        ? params.spinnerGlyph
+        : summary.state === "success"
+          ? TUI_GLYPHS.success
+          : TUI_GLYPHS.failure;
+    const glyphColor =
+      summary.state === "running"
+        ? params.theme.accent
+        : summary.state === "success"
+          ? params.theme.success
+          : params.theme.danger;
+    const errorSuffix = summary.errorCount > 0 ? ` · ${summary.errorCount} 失败` : "";
+    const hintSuffix = params.maxWidth >= 56 ? "  Ctrl+O 展开" : "";
+    const reservedCols =
+      2 +
+      estimateDisplayWidth(errorSuffix) +
+      estimateDisplayWidth(hintSuffix);
+    const headlineBudget = Math.max(8, params.maxWidth - reservedCols);
+    const clippedHeadline = truncateToDisplayColumns(summary.headline, headlineBudget);
+
+    const chunks: TextChunk[] = [
+      fg(glyphColor)(glyph),
+      plainChunk(" "),
+      fg(params.theme.inkSecondary)(clippedHeadline),
+    ];
+    if (summary.errorCount > 0) {
+      chunks.push(
+        plainChunk(" · "),
+        fg(params.theme.danger)(`${summary.errorCount} 失败`),
+      );
+    }
+    if (hintSuffix.length > 0) {
+      chunks.push(plainChunk("  "), fg(params.theme.inkMuted)("Ctrl+O 展开"));
+    }
+
+    const summaryId = `${params.id}-summary`;
+    const children = [...box.getChildren()];
+    if (children.length === 1 && children[0]?.id === summaryId && children[0] instanceof TextRenderable) {
+      children[0].content = styledLine(chunks);
+      return;
+    }
+    for (const child of children) {
+      box.remove(child);
+      child.destroy();
+    }
+    box.add(
+      new TextRenderable(params.ctx, {
+        id: summaryId,
+        content: styledLine(chunks),
+        wrapMode: "none",
+      }),
+    );
+    return;
+  }
+
+  const buildItemLineContent = (item: ToolGroupItemView): ReturnType<typeof styledLine> => {
+    const glyph =
+      item.status === "running"
+        ? params.spinnerGlyph
+        : item.status === "success"
+          ? TUI_GLYPHS.success
+          : TUI_GLYPHS.failure;
+    const glyphColor =
+      item.status === "running"
+        ? params.theme.accent
+        : item.status === "success"
+          ? params.theme.success
+          : params.theme.danger;
+    const lineChunks: TextChunk[] = [
+      fg(glyphColor)(glyph),
+      plainChunk(" "),
+      fg(params.theme.inkSecondary)(item.name),
+    ];
+    if (item.argsSummary && item.argsSummary.length > 0) {
+      lineChunks.push(plainChunk("  "), fg(params.theme.inkMuted)(item.argsSummary));
+    }
+    return styledLine(lineChunks);
+  };
+
+  if (params.spinnerOnly) {
+    const children = box.getChildren();
+    let updatedAny = false;
+    for (let i = 0; i < params.items.length; i++) {
+      const item = params.items[i];
+      if (!item || item.status !== "running") continue;
+      const target = children.find((child) => child.id === `${params.id}-item-${i}`);
+      if (target instanceof TextRenderable) {
+        target.content = buildItemLineContent(item);
+        updatedAny = true;
+      }
+    }
+    if (updatedAny) return;
+  }
+
+  const children = [...box.getChildren()];
+  for (const child of children) {
+    box.remove(child);
+    child.destroy();
+  }
+
+  for (let i = 0; i < params.items.length; i++) {
+    const item = params.items[i];
+    if (!item) continue;
+    box.add(
+      new TextRenderable(params.ctx, {
+        id: `${params.id}-item-${i}`,
+        content: buildItemLineContent(item),
+        wrapMode: "word",
+      }),
+    );
+    if (item.status === "error" && item.errorLine) {
+      box.add(
+        new TextRenderable(params.ctx, {
+          id: `${params.id}-err-${i}`,
+          content: styledLine([plainChunk("  "), fg(params.theme.danger)(item.errorLine)]),
+          wrapMode: "word",
+        }),
+      );
+    } else if (item.status === "success" && item.resultSummary) {
+      box.add(
+        new TextRenderable(params.ctx, {
+          id: `${params.id}-res-${i}`,
+          content: styledLine([plainChunk("  "), fg(params.theme.inkMuted)(item.resultSummary)]),
+          wrapMode: "word",
+        }),
+      );
+    }
   }
 }
 

@@ -1,8 +1,9 @@
 import { lstat, readdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { CliRenderer } from "@opentui/core";
 import type { ClipboardReadResult, TuiPlatform } from "../ports/types.ts";
-import { validateOpenableUrl } from "../state/sanitize.ts";
+import { sanitizeUntrustedText, validateOpenableUrl } from "../state/sanitize.ts";
 import type { ClipboardWorkerResponse } from "./clipboard-worker.ts";
 import { listWindowsRecentTargets } from "./lnk.ts";
 
@@ -172,13 +173,52 @@ function readClipboardViaWorker(timeoutMs = 2000): Promise<ClipboardReadResult> 
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
-export const TERMINAL_THEME_OSC_RESET = "\x1b]110\x07\x1b]111\x07";
+export const TERMINAL_THEME_OSC_RESET = "\x1b]110\x1b\\\x1b]111\x1b\\";
+
+function formatHexToXtermRgb(hex: string): string {
+  const clean = hex.slice(1).toLowerCase();
+  return `rgb:${clean.slice(0, 2)}/${clean.slice(2, 4)}/${clean.slice(4, 6)}`;
+}
 
 export function buildTerminalThemeOscSequence(fgHex: string, bgHex: string): string | null {
   if (!HEX_COLOR_RE.test(fgHex) || !HEX_COLOR_RE.test(bgHex)) {
     return null;
   }
-  return `\x1b]10;${fgHex}\x07\x1b]11;${bgHex}\x07`;
+  return `\x1b]10;${formatHexToXtermRgb(fgHex)}\x1b\\\x1b]11;${formatHexToXtermRgb(bgHex)}\x1b\\`;
+}
+
+export function classifyHexBackgroundScheme(hexColor: string | null | undefined): "dark" | "light" | null {
+  if (!hexColor || !HEX_COLOR_RE.test(hexColor)) return null;
+  const r = Number.parseInt(hexColor.slice(1, 3), 16) / 255;
+  const g = Number.parseInt(hexColor.slice(3, 5), 16) / 255;
+  const b = Number.parseInt(hexColor.slice(5, 7), 16) / 255;
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance < 0.5 ? "dark" : "light";
+}
+
+export async function detectTerminalThemeScheme(
+  renderer: Pick<CliRenderer, "themeMode" | "waitForThemeMode" | "getPalette">,
+  stdout: Pick<NodeJS.WriteStream, "isTTY" | "write"> | undefined,
+  timeoutMs = 150,
+): Promise<"dark" | "light" | null> {
+  if (!stdout || stdout.isTTY !== true) return null;
+  if (renderer.themeMode === "dark" || renderer.themeMode === "light") {
+    return renderer.themeMode;
+  }
+  try {
+    const mode = await renderer.waitForThemeMode(timeoutMs);
+    if (mode === "dark" || mode === "light") {
+      return mode;
+    }
+  } catch {
+    void 0;
+  }
+  try {
+    const palette = await renderer.getPalette({ timeout: timeoutMs, size: 1 });
+    return classifyHexBackgroundScheme(palette.defaultBackground);
+  } catch {
+    return null;
+  }
 }
 
 export function writeTerminalThemeOscColors(
@@ -203,6 +243,79 @@ export function resetTerminalThemeOscColors(
   if (!stdout || stdout.isTTY !== true) return false;
   try {
     stdout.write(TERMINAL_THEME_OSC_RESET);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeOscNotificationText(raw: string, maxChars: number): string {
+  const cleaned = sanitizeUntrustedText(raw);
+  let out = "";
+  for (let i = 0; i < cleaned.length; i++) {
+    const code = cleaned.charCodeAt(i);
+    if (code === 0x0a || code === 0x0d || code === 0x09) {
+      out += " ";
+      continue;
+    }
+    if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+      continue;
+    }
+    const ch = cleaned[i] ?? "";
+    out += ch === ";" ? "：" : ch;
+  }
+  const compact = out.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxChars) return compact;
+  return `${compact.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+export function buildTerminalAttentionSequence(params: {
+  readonly title: string;
+  readonly body?: string;
+  readonly bell?: boolean;
+  readonly protocol?: "osc9" | "osc99";
+}): string {
+  const title = sanitizeOscNotificationText(params.title, 64) || "Amadeus";
+  const body = params.body ? sanitizeOscNotificationText(params.body, 160) : "";
+  const bellPrefix = params.bell === false ? "" : "\x07";
+  const protocol = params.protocol ?? "osc9";
+  if (protocol === "osc99") {
+    if (body.length > 0) {
+      return `${bellPrefix}\x1b]99;i=1:d=0:p=title;${title}\x1b\\\x1b]99;i=1:d=1:p=body;${body}\x1b\\`;
+    }
+    return `${bellPrefix}\x1b]99;i=1:d=1:p=title;${title}\x1b\\`;
+  }
+  const message = body.length > 0 ? `${title} - ${body}` : title;
+  return `${bellPrefix}\x1b]9;${message}\x07`;
+}
+
+export function detectTerminalNotificationProtocol(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): "osc9" | "osc99" {
+  if (env["KITTY_WINDOW_ID"] || env["GHOSTTY_RESOURCES_DIR"]) {
+    return "osc99";
+  }
+  return "osc9";
+}
+
+export function writeTerminalAttentionAlert(
+  stdout: Pick<NodeJS.WriteStream, "isTTY" | "write"> | undefined,
+  params: {
+    readonly title: string;
+    readonly body?: string;
+    readonly bell?: boolean;
+    readonly protocol?: "osc9" | "osc99";
+  },
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (!stdout || stdout.isTTY !== true) return false;
+  if (env["AMADEUS_TUI_NOTIFICATIONS"] === "0") return false;
+  const seq = buildTerminalAttentionSequence({
+    ...params,
+    protocol: params.protocol ?? detectTerminalNotificationProtocol(env),
+  });
+  try {
+    stdout.write(seq);
     return true;
   } catch {
     return false;
@@ -261,6 +374,10 @@ export function createWindowsTuiPlatform(
     },
     resetTerminalThemeColors: () => {
       resetTerminalThemeOscColors(stdout);
+    },
+    detectTerminalColorScheme: (renderer) => detectTerminalThemeScheme(renderer, stdout, 150),
+    notifyTerminalAttention: (params) => {
+      writeTerminalAttentionAlert(stdout, params);
     },
   };
 }

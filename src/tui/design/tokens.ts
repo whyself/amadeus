@@ -144,12 +144,21 @@ export const TUI_LAYOUT = {
 
 export const TUI_MOTION = {
   splashMaxFps: 15,
+  particleMaxFps: 20,
+  activeMaxFps: 12,
   footerMaxFps: 4,
   streamMaxFps: 30,
+  spinnerFrameMs: 90,
   sweepActiveMs: 2400,
   sweepPauseMs: 1600,
   breathCycleMs: 1200,
   splashFadeMs: 300,
+  bootConvergeMs: 550,
+  bootFlashMs: 350,
+  bootTotalMs: 900,
+  wordmarkRevealStartMs: 340,
+  wordmarkRevealDurationMs: 350,
+  exitDissolveMs: 400,
 } as const;
 
 export function isTuiThemeId(raw: string): raw is TuiThemeId {

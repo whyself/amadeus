@@ -32,6 +32,10 @@ export type TuiKeyIntent =
   | { readonly kind: "abort_turn" }
   | { readonly kind: "arm_exit"; readonly untilMs: number }
   | { readonly kind: "exit" }
+  | { readonly kind: "skip_boot_intro" }
+  | { readonly kind: "skip_exit_animation" }
+  | { readonly kind: "cancel_autoscroll" }
+  | { readonly kind: "toggle_tool_details" }
   | { readonly kind: "submit_or_queue" }
   | { readonly kind: "submit_interrupt" }
   | { readonly kind: "insert_newline" }
@@ -92,6 +96,27 @@ export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): Tu
       : isHostBusy(state);
   const composerEmpty = ctx.composerText.length === 0;
   const hasSelection = ctx.hasSelection === true;
+
+  if (state.lifecycleStage === "exiting") {
+    if (key.ctrl && name === "c") {
+      return { kind: "skip_exit_animation" };
+    }
+    return { kind: "noop" };
+  }
+
+  if (state.lifecycleStage === "booting" || !state.hostReady) {
+    if (key.ctrl && name === "c") {
+      return { kind: "exit" };
+    }
+    if (state.lifecycleStage === "booting" && state.hostReady) {
+      return { kind: "skip_boot_intro" };
+    }
+    return { kind: "noop" };
+  }
+
+  if (state.autoscroll !== null && name === "escape") {
+    return { kind: "cancel_autoscroll" };
+  }
 
   if (key.ctrl && name === "c") {
     if (hasSelection) {
@@ -156,6 +181,15 @@ export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): Tu
 
   if (state.herdrSession !== null) {
     return arbitrateHerdrSessionKeyPress(key, ctx);
+  }
+
+  if (
+    key.ctrl &&
+    name === "o" &&
+    state.focusLayer !== "approval_reason" &&
+    state.focusLayer !== "herdr_blocked_reply"
+  ) {
+    return { kind: "toggle_tool_details" };
   }
 
   if (state.focusLayer === "approval_reason" && state.pendingApprovals.length > 0) {

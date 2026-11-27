@@ -502,14 +502,15 @@ async function main(): Promise<void> {
     exitOnCtrlC: false,
     exitSignals: [],
     useMouse: true,
+    enableMouseMovement: true,
     screenMode: "alternate-screen",
     targetFps: 30,
   });
 
-  let cleanupPromise: Promise<void> | null = null;
-  const cleanup = (): Promise<void> => {
-    if (cleanupPromise) return cleanupPromise;
-    cleanupPromise = (async () => {
+  let hostStopPromise: Promise<void> | null = null;
+  const stopHostOnce = (): Promise<void> => {
+    if (hostStopPromise) return hostStopPromise;
+    hostStopPromise = (async () => {
       detachScheduler?.();
       detachScheduler = null;
       try {
@@ -517,10 +518,19 @@ async function main(): Promise<void> {
       } catch {
         void 0;
       }
+      await host.stop().catch(() => undefined);
+    })();
+    return hostStopPromise;
+  };
+
+  let terminalClosedPromise: Promise<void> | null = null;
+  const closeTerminalOnce = (): Promise<void> => {
+    if (terminalClosedPromise) return terminalClosedPromise;
+    terminalClosedPromise = (async () => {
+      controllerRef?.skipExitAnimation();
       if (controllerRef) {
         await withBoundedTimeout(controllerRef.dispose().catch(() => undefined), 1_000);
       }
-      await withBoundedTimeout(host.stop().catch(() => undefined), 5_000);
       try {
         renderer.destroy();
       } catch {
@@ -528,10 +538,21 @@ async function main(): Promise<void> {
       }
       await withBoundedTimeout(renderer.closed.catch(() => undefined), 1_000);
     })();
-    return cleanupPromise;
+    return terminalClosedPromise;
+  };
+
+  const cleanup = async (boundedHostWait: boolean): Promise<void> => {
+    const hostStopping = stopHostOnce();
+    await closeTerminalOnce();
+    if (boundedHostWait) {
+      await withBoundedTimeout(hostStopping, 5_000);
+    } else {
+      await hostStopping;
+    }
   };
 
   let shutdownStarted = false;
+  let forceBoundedExit = false;
   let exitCodeToUse = 0;
   const registeredSignals: NodeJS.Signals[] = [];
 
@@ -548,28 +569,35 @@ async function main(): Promise<void> {
     process.off("unhandledRejection", onFatalError);
   };
 
-  const shutdown = async (exitCode = 0): Promise<void> => {
+  const shutdown = async (exitCode = 0, boundedHostWait = false): Promise<void> => {
     if (exitCode !== 0) {
       exitCodeToUse = exitCode;
     }
+    if (boundedHostWait) {
+      forceBoundedExit = true;
+    }
     if (shutdownStarted) {
-      await cleanup();
+      if (forceBoundedExit) {
+        await cleanup(true);
+        detachProcessListeners();
+        process.exit(exitCodeToUse);
+      }
       return;
     }
     shutdownStarted = true;
-    await cleanup();
+    await cleanup(forceBoundedExit);
     detachProcessListeners();
     process.exit(exitCodeToUse);
   };
 
   const onSignal = (): void => {
-    void shutdown(0);
+    void shutdown(0, true);
   };
 
   const onFatalError = (error: unknown): void => {
     const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
     process.stderr.write(`[amadeus-tui] 异常退出: ${message}\n`);
-    void shutdown(1);
+    void shutdown(1, true);
   };
 
   for (const sig of EXIT_SIGNALS) {
@@ -595,11 +623,14 @@ async function main(): Promise<void> {
       onBeforeStartHost: () => {
         detachScheduler = schedulerBundle.attachHost(host);
       },
-      onExit: () => shutdown(0),
+      onPrepareExit: () => {
+        void stopHostOnce();
+      },
+      onExit: () => shutdown(0, false),
     });
     await controllerRef.start();
   } catch (error) {
-    await cleanup();
+    await cleanup(true);
     detachProcessListeners();
     throw error;
   }

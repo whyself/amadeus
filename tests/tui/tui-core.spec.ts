@@ -14,6 +14,15 @@ import {
   computeSweepLogoCells,
 } from "../../src/tui/brand/logo.ts";
 import { arbitrateKeyPress } from "../../src/tui/control/arbiter.ts";
+import {
+  BRAILLE_SPINNER_FRAMES,
+  computeAutoscrollStep,
+  computeBootParticleCells,
+  computeExitParticleCells,
+  computeFineProgressTrackCells,
+  computeSpinnerGlyph,
+  computeWordmarkFrames,
+} from "../../src/tui/design/animation.ts";
 import { getTuiTheme, TUI_THEME_IDS } from "../../src/tui/design/tokens.ts";
 import {
   encodeUtf16LeNullTerminated,
@@ -26,11 +35,15 @@ import {
   createFilePreferencesStore,
 } from "../../src/tui/platform/storage.ts";
 import {
+  buildTerminalAttentionSequence,
   buildTerminalThemeOscSequence,
+  classifyHexBackgroundScheme,
   resetTerminalThemeOscColors,
   TERMINAL_THEME_OSC_RESET,
+  writeTerminalAttentionAlert,
   writeTerminalThemeOscColors,
 } from "../../src/tui/platform/windows.ts";
+import { formatToolGroupCompactSummary } from "../../src/tui/ui/primitives.ts";
 import {
   buildMindSyncProgressBar,
   createInitialTuiState,
@@ -540,11 +553,14 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     expect(new TextDecoder("utf-16le").decode(utf16.subarray(0, 6))).toBe("你好A");
   });
 
-  test("终端 OSC 10/11 同步与 OSC 110/111 复位在 TTY 下输出且非 TTY 安全跳过", () => {
+  test("终端 OSC 10/11 同步、OSC 110/111 复位与深浅色分类在 TTY 下输出且非 TTY 安全跳过", () => {
     expect(buildTerminalThemeOscSequence("#1B1F24", "#F7F6F2")).toBe(
-      "\x1b]10;#1B1F24\x07\x1b]11;#F7F6F2\x07",
+      "\x1b]10;rgb:1b/1f/24\x1b\\\x1b]11;rgb:f7/f6/f2\x1b\\",
     );
     expect(buildTerminalThemeOscSequence("bad", "#F7F6F2")).toBeNull();
+    expect(classifyHexBackgroundScheme("#0F1420")).toBe("dark");
+    expect(classifyHexBackgroundScheme("#F7F6F2")).toBe("light");
+    expect(classifyHexBackgroundScheme("invalid")).toBeNull();
 
     const writes: string[] = [];
     const ttyStdout = {
@@ -569,9 +585,44 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     expect(writeTerminalThemeOscColors(ttyStdout, "#1B1F24", "#F7F6F2")).toBe(true);
     expect(resetTerminalThemeOscColors(ttyStdout)).toBe(true);
     expect(writes).toEqual([
-      "\x1b]10;#1B1F24\x07\x1b]11;#F7F6F2\x07",
+      "\x1b]10;rgb:1b/1f/24\x1b\\\x1b]11;rgb:f7/f6/f2\x1b\\",
       TERMINAL_THEME_OSC_RESET,
     ]);
+  });
+
+  test("终端 BEL 与 OSC 9/99 桌面通知转义控制字符防注入并遵守开关", () => {
+    const osc9 = buildTerminalAttentionSequence({
+      title: "定时\x1b]52;c;evil\x07提醒;标题",
+      body: "第1行\n第2行\x07",
+      protocol: "osc9",
+    });
+    expect(osc9.startsWith("\x07\x1b]9;")).toBe(true);
+    expect(osc9.endsWith("\x07")).toBe(true);
+    expect(osc9).not.toContain("52;c;evil");
+    expect(osc9).not.toContain("\n");
+    expect(osc9).toContain("定时提醒：标题 - 第1行 第2行");
+
+    const osc99 = buildTerminalAttentionSequence({
+      title: "Amadeus 提醒",
+      body: "待确认操作",
+      protocol: "osc99",
+    });
+    expect(osc99).toContain("\x1b]99;i=1:d=0:p=title;Amadeus 提醒\x1b\\");
+    expect(osc99).toContain("\x1b]99;i=1:d=1:p=body;待确认操作\x1b\\");
+
+    const written: string[] = [];
+    const tty = {
+      isTTY: true as const,
+      write: (chunk: string | Uint8Array) => {
+        written.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      },
+    };
+    expect(writeTerminalAttentionAlert(tty, { title: "hi" }, { AMADEUS_TUI_NOTIFICATIONS: "0" })).toBe(false);
+    expect(writeTerminalAttentionAlert({ isTTY: false, write: () => true }, { title: "hi" }, {})).toBe(false);
+    expect(writeTerminalAttentionAlert(tty, { title: "hi", body: "body" }, {})).toBe(true);
+    expect(written).toHaveLength(1);
+    expect(written[0]).toContain("\x1b]9;hi - body\x07");
   });
 
   test("TUI 默认数据目录收口到 ~/.amadeus 并通过路径策略保护敏感目录与配置文件", () => {
@@ -669,8 +720,16 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     try {
       const prefStore = createFilePreferencesStore(tmpDir);
       expect((await prefStore.load()).themeId).toBe("paper");
-      await prefStore.save({ themeId: "cobalt" });
-      expect((await prefStore.load()).themeId).toBe("cobalt");
+      expect((await prefStore.load()).hasSavedTheme).toBe(false);
+      await prefStore.save({ themeId: "obsidian", hasSavedTheme: false, desktopNotifications: false });
+      const afterNotifyOnly = await prefStore.load();
+      expect(afterNotifyOnly.hasSavedTheme).toBe(false);
+      expect(afterNotifyOnly.desktopNotifications).toBe(false);
+      await prefStore.save({ themeId: "cobalt", hasSavedTheme: true, desktopNotifications: false });
+      const afterTheme = await prefStore.load();
+      expect(afterTheme.themeId).toBe("cobalt");
+      expect(afterTheme.hasSavedTheme).toBe(true);
+      expect(afterTheme.desktopNotifications).toBe(false);
 
       const historyStore = createFileHistoryStore(tmpDir);
       expect(await historyStore.load()).toEqual([]);
@@ -725,9 +784,10 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     expect(overview?.terminals.map((t) => t.address)).toEqual(["t5v"]);
   });
 
-  test("mind.sync_progress 原地更新进度行、不阻断主会话且覆盖 manual / sealed_auto / failed", () => {
-    expect(buildMindSyncProgressBar(2, 4)).toBe("██░░");
-    expect(buildMindSyncProgressBar(4, 4)).toBe("████");
+  test("mind.sync_progress 原地更新超细线进度条、不阻断主会话且覆盖 manual / sealed_auto / failed", () => {
+    expect(buildMindSyncProgressBar(0, 1)).toBe("────────────────");
+    expect(buildMindSyncProgressBar(1, 4)).toBe("━━━━────────────");
+    expect(buildMindSyncProgressBar(4, 4)).toBe("━━━━━━━━━━━━━━━━");
 
     let state = createInitialTuiState({ hostState: makeHostState() });
     state = reduceHostEvent(
@@ -756,7 +816,12 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     const msg1 = state.messages[0];
     expect(msg1?.kind).toBe("mind_sync");
     if (msg1?.kind === "mind_sync") {
-      expect(formatMindSyncMessageText(msg1)).toBe("记忆整理中 · [██░░] 第 2/4 批");
+      const formatted = formatMindSyncMessageText(msg1, 9000);
+      expect(formatted).toContain("记忆整理中");
+      expect(formatted).toContain("━━━━────────────");
+      expect(formatted).toContain("2/4 · 8s");
+      expect(formatted).not.toContain("[");
+      expect(formatted).not.toContain("█");
     }
 
     state = reduceHostEvent(
@@ -779,7 +844,9 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     );
     expect(state.messages).toHaveLength(1);
     if (state.messages[0]?.kind === "mind_sync") {
-      expect(formatMindSyncMessageText(state.messages[0])).toBe("正在核对外部历史…");
+      const extText = formatMindSyncMessageText(state.messages[0], 3500);
+      expect(extText).toContain("核对外部历史中");
+      expect(extText).toContain("2s");
     }
 
     state = reduceHostEvent(
@@ -873,5 +940,221 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
 
     const hydratedWithLive = hydrateHistoryIntoState(state, []);
     expect(hydratedWithLive.messages.filter((m) => m.kind === "mind_sync")).toHaveLength(3);
+  });
+
+  test("确定性粒子汇聚/闪光/字标逐字浮现/退出消散、16 列细线流光轨道、盲文旋转与中键快滑步长", () => {
+    const paper = getTuiTheme("paper");
+    const bootA = computeBootParticleCells(paper, 180, false);
+    const bootB = computeBootParticleCells(paper, 180, false);
+    expect(bootA).toEqual(bootB);
+
+    const bootFlash = computeBootParticleCells(paper, 700, false);
+    const bootFlashBlue = bootFlash.filter((c) => c.color !== null && c.color !== paper.ink);
+    expect(bootFlashBlue.length).toBeGreaterThan(0);
+
+    const wmEarly = computeWordmarkFrames(paper, "booting", 350, false);
+    expect(wmEarly[0]?.visible).toBe(true);
+    expect(wmEarly[6]?.visible).toBe(false);
+    const wmDone = computeWordmarkFrames(paper, "booting", 880, false);
+    expect(wmDone.every((f) => f.visible)).toBe(true);
+
+    const exitStart = computeExitParticleCells(paper, 20, false).filter((c) => c.color !== null);
+    const exitMid = computeExitParticleCells(paper, 220, false).filter((c) => c.color !== null);
+    const exitEnd = computeExitParticleCells(paper, 420, false).filter((c) => c.color !== null);
+    expect(exitStart.length).toBeGreaterThan(0);
+    expect(exitMid).not.toEqual(exitStart);
+    expect(exitEnd).toHaveLength(0);
+
+    expect(computeSpinnerGlyph(0, false)).toBe(BRAILLE_SPINNER_FRAMES[0] ?? "⠋");
+    expect(computeSpinnerGlyph(180, false)).toBe(BRAILLE_SPINNER_FRAMES[2] ?? "⠹");
+    expect(computeSpinnerGlyph(270, true)).toBe(BRAILLE_SPINNER_FRAMES[0] ?? "⠋");
+
+    const singleBatchTrackA = computeFineProgressTrackCells({
+      theme: paper,
+      completedUnits: 0,
+      totalUnits: 1,
+      elapsedMs: 120,
+      reducedMotion: false,
+    });
+    const singleBatchTrackB = computeFineProgressTrackCells({
+      theme: paper,
+      completedUnits: 0,
+      totalUnits: 1,
+      elapsedMs: 560,
+      reducedMotion: false,
+    });
+    expect(singleBatchTrackA).toHaveLength(16);
+    expect(singleBatchTrackA.some((c) => c.ch === "─")).toBe(true);
+    expect(singleBatchTrackA).not.toEqual(singleBatchTrackB);
+
+    const determinateTrack = computeFineProgressTrackCells({
+      theme: paper,
+      completedUnits: 2,
+      totalUnits: 4,
+      elapsedMs: 100,
+      reducedMotion: false,
+    });
+    expect(determinateTrack.filter((c) => c.ch === "━")).toHaveLength(8);
+    expect(determinateTrack.filter((c) => c.ch === "─")).toHaveLength(8);
+
+    expect(computeAutoscrollStep(10, 10)).toBe(0);
+    expect(computeAutoscrollStep(10, 11)).toBe(0);
+    expect(computeAutoscrollStep(10, 14)).toBeGreaterThan(0);
+    expect(computeAutoscrollStep(10, 4)).toBeLessThan(0);
+    expect(computeAutoscrollStep(10, 100)).toBeLessThanOrEqual(12);
+  });
+
+  test("工具调用折叠摘要、历史入参关联与 Ctrl+O / 仪式 / 快滑按键仲裁", () => {
+    const runningSummary = formatToolGroupCompactSummary([
+      { id: "t1", name: "read_file", status: "success" },
+      { id: "t2", name: "search_files", status: "running" },
+      { id: "t3", name: "read_file", status: "running" },
+    ]);
+    expect(runningSummary.state).toBe("running");
+    expect(runningSummary.headline).toBe("tool use · read_file (2/3)");
+
+    const doneSummary = formatToolGroupCompactSummary([
+      { id: "t1", name: "read_file", status: "success" },
+      { id: "t2", name: "read_file", status: "success" },
+      { id: "t3", name: "write_file", status: "error", errorLine: "denied" },
+    ]);
+    expect(doneSummary.state).toBe("error");
+    expect(doneSummary.errorCount).toBe(1);
+    expect(doneSummary.headline).toBe("3 tools · read_file ×2, write_file");
+
+    const base = createInitialTuiState({ hostState: makeHostState() });
+    const hydrated = hydrateHistoryIntoState(base, [
+      {
+        id: "e-a",
+        seq: 1,
+        parentId: null,
+        ts: "2026-11-27T00:00:00.000Z",
+        type: "assistant_message",
+        content: "",
+        toolCalls: [{ id: "c1", name: "read_file", argumentsJson: '{"filePath":"src/a.ts"}' }],
+        stopReason: "tool_use",
+      },
+      {
+        id: "e-t",
+        seq: 2,
+        parentId: "e-a",
+        ts: "2026-11-27T00:00:01.000Z",
+        type: "tool_result",
+        callId: "c1",
+        toolName: "read_file",
+        content: "LINE_1\nLINE_2",
+        isError: false,
+        durationMs: 12,
+      },
+    ]);
+    const toolMsg = hydrated.messages[0];
+    expect(toolMsg?.kind).toBe("tool");
+    if (toolMsg?.kind === "tool") {
+      expect(toolMsg.argsSummary).toBe("filePath=src/a.ts");
+      expect(toolMsg.resultSummary).toBe("LINE_1");
+    }
+
+    expect(
+      arbitrateKeyPress(
+        { name: "o", ctrl: true, meta: false, shift: false },
+        {
+          state: base,
+          composerText: "",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "toggle_tool_details" });
+
+    const bootingState = { ...base, lifecycleStage: "booting" as const, hostReady: true };
+    expect(
+      arbitrateKeyPress(
+        { name: "space", ctrl: false, meta: false, shift: false },
+        {
+          state: bootingState,
+          composerText: "",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "skip_boot_intro" });
+
+    const exitingState = { ...base, lifecycleStage: "exiting" as const };
+    expect(
+      arbitrateKeyPress(
+        { name: "c", ctrl: true, meta: false, shift: false },
+        {
+          state: exitingState,
+          composerText: "",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "skip_exit_animation" });
+
+    const autoscrollState = {
+      ...base,
+      autoscroll: { target: "main" as const, anchorY: 10, currentY: 14 },
+    };
+    expect(
+      arbitrateKeyPress(
+        { name: "escape", ctrl: false, meta: false, shift: false },
+        {
+          state: autoscrollState,
+          composerText: "",
+          cursorAtStart: true,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "cancel_autoscroll" });
+
+    const loadingReducedState = { ...base, lifecycleStage: "ready" as const, hostReady: false };
+    expect(
+      arbitrateKeyPress(
+        { name: "return", ctrl: false, meta: false, shift: false },
+        {
+          state: loadingReducedState,
+          composerText: "hi",
+          cursorAtStart: false,
+          cursorAtFirstLine: true,
+          cursorAtLastLine: true,
+          nowMs: 1000,
+        },
+      ),
+    ).toEqual({ kind: "noop" });
+
+    const dedupedBlocked = hydrateHistoryIntoState(base, [
+      {
+        id: "hb-1",
+        seq: 1,
+        parentId: null,
+        ts: "2026-11-27T00:00:00.000Z",
+        type: "hook_blocked",
+        hookName: "path_guard",
+        toolName: "write_file",
+        reason: "denied",
+      },
+      {
+        id: "tr-1",
+        seq: 2,
+        parentId: "hb-1",
+        ts: "2026-11-27T00:00:00.000Z",
+        type: "tool_result",
+        callId: "call-1",
+        toolName: "write_file",
+        content: "denied",
+        isError: true,
+        durationMs: 2,
+      },
+    ]);
+    expect(dedupedBlocked.messages.filter((m) => m.kind === "tool")).toHaveLength(1);
   });
 });

@@ -1,3 +1,4 @@
+import type { CliRenderer } from "@opentui/core";
 import type { ImageInput } from "../../core/types.ts";
 import type { TuiThemeId } from "../design/tokens.ts";
 
@@ -211,16 +212,22 @@ export interface TuiPlatform {
   writeClipboardText(text: string): Promise<boolean>;
   syncTerminalThemeColors?(fgHex: string, bgHex: string): void;
   resetTerminalThemeColors?(): void;
+  detectTerminalColorScheme?(renderer: CliRenderer): Promise<"dark" | "light" | null>;
+  notifyTerminalAttention?(params: { readonly title: string; readonly body?: string }): void;
 }
 
 export interface TuiPreferences {
   readonly themeId: TuiThemeId;
+  readonly hasSavedTheme?: boolean;
+  readonly desktopNotifications?: boolean;
   readonly lastModelProfileId?: string;
   readonly lastReasoningEffort?: string;
 }
 
 export interface TuiPreferencesPatch {
   readonly themeId?: TuiThemeId;
+  readonly hasSavedTheme?: boolean;
+  readonly desktopNotifications?: boolean;
   readonly lastModelProfileId?: string | null;
   readonly lastReasoningEffort?: string | null;
 }

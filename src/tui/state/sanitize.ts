@@ -328,3 +328,64 @@ export function truncateToDisplayColumns(text: string, maxCols: number): string 
   }
   return `${out}…`;
 }
+
+const TOOL_ARG_PRIORITY_KEYS: readonly string[] = [
+  "filePath",
+  "path",
+  "target",
+  "pattern",
+  "query",
+  "command",
+  "url",
+  "name",
+  "id",
+  "ruleId",
+  "serverId",
+];
+
+export function summarizeToolArgs(argumentsJson: string, maxChars = 72): string {
+  const trimmed = argumentsJson.trim();
+  if (trimmed.length === 0 || trimmed === "{}") return "";
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      const entries = Object.entries(rec).filter(([, value]) => value !== undefined && value !== null);
+      if (entries.length === 0) return "";
+      const sorted = [...entries].sort(([keyA], [keyB]) => {
+        const rankA = TOOL_ARG_PRIORITY_KEYS.indexOf(keyA);
+        const rankB = TOOL_ARG_PRIORITY_KEYS.indexOf(keyB);
+        if (rankA !== -1 && rankB !== -1) return rankA - rankB;
+        if (rankA !== -1) return -1;
+        if (rankB !== -1) return 1;
+        return 0;
+      });
+      const parts: string[] = [];
+      for (const [key, value] of sorted.slice(0, 3)) {
+        let rendered: string;
+        if (typeof value === "string") {
+          rendered = value;
+        } else if (typeof value === "number" || typeof value === "boolean") {
+          rendered = String(value);
+        } else {
+          rendered = JSON.stringify(value);
+        }
+        parts.push(`${key}=${rendered}`);
+      }
+      return sanitizeSingleLine(parts.join(", "), maxChars);
+    }
+  } catch {
+    void 0;
+  }
+  return sanitizeSingleLine(trimmed, maxChars);
+}
+
+export function summarizeToolOutput(rawOutput: string, maxChars = 96): string {
+  const clean = sanitizeUntrustedText(rawOutput);
+  const firstNonEmpty =
+    clean
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? "";
+  return sanitizeSingleLine(firstNonEmpty, maxChars);
+}

@@ -7,7 +7,7 @@ import type {
   SessionHost,
   UserAttachment,
 } from "../../host/types.ts";
-import { isTuiThemeId, TUI_LAYOUT, TUI_MOTION, TUI_THEME_IDS } from "../design/tokens.ts";
+import { getTuiTheme, isTuiThemeId, TUI_LAYOUT, TUI_MOTION, TUI_THEME_IDS } from "../design/tokens.ts";
 import type { TuiThemeId } from "../design/tokens.ts";
 import type {
   McpAuthPromptView,
@@ -64,6 +64,7 @@ export interface TuiControllerConfig {
   readonly approverId?: string;
   readonly useNativeAnimationTick?: boolean;
   readonly onBeforeStartHost?: () => Promise<void> | void;
+  readonly onPrepareExit?: () => Promise<void> | void;
   readonly onExit?: () => Promise<void> | void;
 }
 
@@ -94,6 +95,12 @@ const TUI_SLASH_COMMANDS: readonly TuiSlashCommandSpec[] = [
     name: "mode",
     usage: "[default|full_access]",
     description: "切换权限模式（无参轮换）",
+    group: "core",
+  },
+  {
+    name: "notify",
+    usage: "[on|off]",
+    description: "开关定时与审批终端桌面通知（无参轮换）",
     group: "core",
   },
   { name: "compact", description: "手动压缩当前上下文", group: "core" },
@@ -133,6 +140,13 @@ const STATIC_SLASH_SUBCOMMANDS = new Map<string, readonly SlashArgOption[]>([
     [
       { value: "default", detail: "确认模式 (ask)" },
       { value: "full_access", detail: "全自动模式 (full access)" },
+    ],
+  ],
+  [
+    "notify",
+    [
+      { value: "on", detail: "开启终端响铃与桌面通知" },
+      { value: "off", detail: "关闭终端响铃与桌面通知" },
     ],
   ],
   [
@@ -249,7 +263,9 @@ export class TuiController {
   private readonly historyStore: TuiHistoryStore;
   private readonly approverId: string;
   private readonly useNativeAnimationTick: boolean;
+  private readonly explicitInitialThemeId: boolean;
   private readonly onBeforeStartHost?: () => Promise<void> | void;
+  private readonly onPrepareExit?: () => Promise<void> | void;
   private readonly onExit?: () => Promise<void> | void;
 
   private state: TuiState;
@@ -263,6 +279,12 @@ export class TuiController {
   private renderScheduled = false;
   private stopRenderTimer: (() => void) | null = null;
   private stopAnimTimer: (() => void) | null = null;
+  private stopBootTimer: (() => void) | null = null;
+  private stopExitAnimTimer: (() => void) | null = null;
+  private resolveExitAnim: (() => void) | null = null;
+  private exitInProgress = false;
+  private lastAttentionKey = "";
+  private lastAttentionAtMs = -10_000;
   private drainingQueue = false;
   private mindSyncEventCount = 0;
   private readonly keyHandler: (key: KeyEvent) => void;
@@ -279,8 +301,12 @@ export class TuiController {
     this.historyStore = config.historyStore;
     this.approverId = config.approverId ?? "tui";
     this.useNativeAnimationTick = config.useNativeAnimationTick === true;
+    this.explicitInitialThemeId = config.initialThemeId !== undefined;
     if (config.onBeforeStartHost) {
       this.onBeforeStartHost = config.onBeforeStartHost;
+    }
+    if (config.onPrepareExit) {
+      this.onPrepareExit = config.onPrepareExit;
     }
     if (config.onExit) {
       this.onExit = config.onExit;
@@ -346,6 +372,25 @@ export class TuiController {
       onHerdrRequestFocusWindow: () => {
         void this.herdrController.focusCurrentWindow();
       },
+      onAutoscrollStart: (target, anchorY) => {
+        this.dispatchLocal({
+          type: "set_autoscroll",
+          autoscroll: { target, anchorY, currentY: anchorY },
+        });
+      },
+      onAutoscrollMove: (currentY) => {
+        if (this.state.autoscroll && this.state.autoscroll.currentY !== currentY) {
+          this.state = reduceLocalAction(this.state, {
+            type: "set_autoscroll",
+            autoscroll: { ...this.state.autoscroll, currentY },
+          });
+        }
+      },
+      onAutoscrollStop: () => {
+        if (this.state.autoscroll !== null) {
+          this.dispatchLocal({ type: "set_autoscroll", autoscroll: null });
+        }
+      },
       onSyncTerminalThemeColors: (fgHex, bgHex) => {
         this.platform.syncTerminalThemeColors?.(fgHex, bgHex);
       },
@@ -401,54 +446,159 @@ export class TuiController {
       this.preferencesStore.load(),
       this.historyStore.load(),
     ]);
-    this.state = reduceLocalAction(this.state, { type: "set_theme", themeId: prefs.themeId });
+    if (this.disposed) return;
+
+    let resolvedThemeId = prefs.themeId;
+    if (!this.explicitInitialThemeId && prefs.hasSavedTheme === false) {
+      const detectedScheme = await this.platform
+        .detectTerminalColorScheme?.(this.renderer)
+        .catch(() => null);
+      if (this.disposed) return;
+      if (detectedScheme === "dark") {
+        resolvedThemeId = "obsidian";
+      } else if (detectedScheme === "light") {
+        resolvedThemeId = "paper";
+      }
+    }
+
+    this.state = reduceLocalAction(this.state, {
+      type: "set_theme",
+      themeId: resolvedThemeId,
+      persisted: prefs.hasSavedTheme === true,
+    });
+    this.state = reduceLocalAction(this.state, {
+      type: "set_desktop_notifications",
+      enabled: prefs.desktopNotifications ?? true,
+    });
     this.state = reduceLocalAction(this.state, { type: "set_history", entries: history });
 
-    this.subscription = this.host.subscribe(
-      (event) => {
-        this.handleHostEvent(event);
-      },
-      { canApprove: true, approverId: this.approverId },
-    );
+    const resolvedTheme = getTuiTheme(resolvedThemeId);
+    this.platform.syncTerminalThemeColors?.(resolvedTheme.ink, resolvedTheme.canvas);
 
-    if (this.onBeforeStartHost) {
-      await this.onBeforeStartHost();
-    }
-
-    const hostStatus = this.host.getState().status;
-    if (hostStatus === "created") {
-      await this.host.start();
-    }
-
-    const currentHostState = this.host.getState();
-    const events = await this.host.getHistory();
-    this.state = hydrateHistoryIntoState(
-      {
-        ...this.state,
-        modelId: currentHostState.modelId,
-        activeModel: currentHostState.activeModel ?? this.state.activeModel,
-        hostStatus: currentHostState.status,
-        hostQueuedTurns: currentHostState.queuedTurns,
-        permissionMode: currentHostState.permissionMode,
-        pendingApprovals: currentHostState.pendingApprovals,
-        commands: currentHostState.commands,
-        plugins: currentHostState.plugins,
-      },
-      events,
-    );
-
-    this.refreshBackgroundAlerts();
-    this.startEpochMs = this.clock.now();
     this.renderer.keyInput.on("keypress", this.keyHandler);
     this.renderer.on("selection", this.selectionHandler);
     this.renderer.on("resize", this.resizeHandler);
+
+    const bootStartedAtMs = this.clock.now();
+    this.startEpochMs = bootStartedAtMs;
+    if (!this.state.reducedMotion) {
+      this.state = reduceLocalAction(this.state, { type: "set_host_ready", ready: false });
+      this.state = reduceLocalAction(this.state, {
+        type: "set_lifecycle_stage",
+        stage: "booting",
+        startedAtMs: bootStartedAtMs,
+      });
+      this.restartAnimationLoop();
+      this.renderNow();
+    } else {
+      this.state = reduceLocalAction(this.state, { type: "set_host_ready", ready: false });
+      this.state = reduceLocalAction(this.state, {
+        type: "set_lifecycle_stage",
+        stage: "ready",
+        startedAtMs: bootStartedAtMs,
+      });
+    }
+
+    try {
+      this.subscription = this.host.subscribe(
+        (event) => {
+          this.handleHostEvent(event);
+        },
+        { canApprove: true, approverId: this.approverId },
+      );
+
+      if (this.onBeforeStartHost) {
+        await this.onBeforeStartHost();
+        if (this.disposed) return;
+      }
+
+      const hostStatus = this.host.getState().status;
+      if (hostStatus === "created") {
+        await this.host.start();
+        if (this.disposed) return;
+      }
+
+      const events = await this.host.getHistory();
+      if (this.disposed) return;
+
+      const currentHostState = this.host.getState();
+      this.state = hydrateHistoryIntoState(
+        {
+          ...this.state,
+          modelId: currentHostState.modelId,
+          activeModel: currentHostState.activeModel ?? this.state.activeModel,
+          hostStatus: currentHostState.status,
+          hostQueuedTurns: currentHostState.queuedTurns,
+          permissionMode: currentHostState.permissionMode,
+          pendingApprovals: currentHostState.pendingApprovals,
+          commands: currentHostState.commands,
+          plugins: currentHostState.plugins,
+        },
+        events,
+      );
+      this.state = reduceLocalAction(this.state, { type: "set_host_ready", ready: true });
+      this.refreshBackgroundAlerts();
+
+      if (this.state.lifecycleStage === "booting") {
+        const elapsed = this.clock.now() - this.state.stageStartedAtMs;
+        if (elapsed >= TUI_MOTION.bootTotalMs) {
+          this.finishBootIntro();
+        } else {
+          this.stopBootTimer?.();
+          this.stopBootTimer = this.clock.setTimeout(() => {
+            this.stopBootTimer = null;
+            this.finishBootIntro();
+          }, TUI_MOTION.bootTotalMs - elapsed);
+          this.renderNow();
+        }
+      } else {
+        this.startEpochMs = this.clock.now();
+        this.restartAnimationLoop();
+        this.renderNow();
+      }
+    } catch (error) {
+      this.stopBootTimer?.();
+      this.stopBootTimer = null;
+      this.stopAnimTimer?.();
+      this.stopAnimTimer = null;
+      this.renderer.keyInput.off("keypress", this.keyHandler);
+      this.renderer.off("selection", this.selectionHandler);
+      this.renderer.off("resize", this.resizeHandler);
+      this.subscription?.unsubscribe();
+      this.subscription = null;
+      throw error;
+    }
+  }
+
+  private finishBootIntro(): void {
+    if (this.disposed || this.state.lifecycleStage !== "booting") return;
+    this.stopBootTimer?.();
+    this.stopBootTimer = null;
+    const now = this.clock.now();
+    this.startEpochMs = now;
+    this.state = reduceLocalAction(this.state, {
+      type: "set_lifecycle_stage",
+      stage: "ready",
+      startedAtMs: now,
+    });
     this.restartAnimationLoop();
     this.renderNow();
+  }
+
+  skipExitAnimation(): void {
+    this.stopExitAnimTimer?.();
+    this.stopExitAnimTimer = null;
+    const done = this.resolveExitAnim;
+    this.resolveExitAnim = null;
+    done?.();
   }
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.skipExitAnimation();
+    this.stopBootTimer?.();
+    this.stopBootTimer = null;
     this.renderer.keyInput.off("keypress", this.keyHandler);
     this.renderer.off("selection", this.selectionHandler);
     this.renderer.off("resize", this.resizeHandler);
@@ -482,7 +632,8 @@ export class TuiController {
     const now = this.clock.now();
     this.view.renderState(this.state, now, now - this.startEpochMs);
     this.view.focusEditor(
-      this.state.overlay === null &&
+      this.state.lifecycleStage === "ready" &&
+        this.state.overlay === null &&
         (this.state.focusLayer === "composer" || this.state.focusLayer === "suggest"),
     );
     this.renderer.requestRender();
@@ -498,7 +649,13 @@ export class TuiController {
     }, delay);
   }
 
-  private getAnimationMode(state: TuiState): "none" | "splash" | "footer" {
+  private getAnimationMode(state: TuiState): "none" | "particle" | "splash" | "active" | "footer" {
+    if (state.lifecycleStage === "booting" || state.lifecycleStage === "exiting") {
+      return state.reducedMotion ? "none" : "particle";
+    }
+    if (state.autoscroll !== null) {
+      return "active";
+    }
     if (state.reducedMotion) return "none";
     const showSplash =
       state.herdrSession === null &&
@@ -506,19 +663,16 @@ export class TuiController {
       state.messages.length === 0 &&
       state.pendingApprovals.length === 0;
     if (showSplash) return "splash";
-    const hasAuthTimer = Boolean(
-      state.overlay && state.overlay.kind === "mcp" && state.overlay.mcpAuthPrompt,
-    );
     const hasRunningTool = state.messages.some(
       (item) => item.kind === "tool" && item.status === "running",
     );
-    if (
-      isHostBusy(state) ||
-      hasRunningTool ||
-      hasRunningMindSync(state) ||
-      isHerdrSessionWorking(state.herdrSession) ||
-      hasAuthTimer
-    ) {
+    if (hasRunningTool || hasRunningMindSync(state)) {
+      return "active";
+    }
+    const hasAuthTimer = Boolean(
+      state.overlay && state.overlay.kind === "mcp" && state.overlay.mcpAuthPrompt,
+    );
+    if (isHostBusy(state) || isHerdrSessionWorking(state.herdrSession) || hasAuthTimer) {
       return "footer";
     }
     return "none";
@@ -534,7 +688,14 @@ export class TuiController {
       return;
     }
 
-    const fps = mode === "splash" ? TUI_MOTION.splashMaxFps : TUI_MOTION.footerMaxFps;
+    const fps =
+      mode === "particle"
+        ? TUI_MOTION.particleMaxFps
+        : mode === "splash"
+          ? TUI_MOTION.splashMaxFps
+          : mode === "active"
+            ? TUI_MOTION.activeMaxFps
+            : TUI_MOTION.footerMaxFps;
     if (this.useNativeAnimationTick) {
       this.stopAnimTimer = this.renderer.onAnimationTick(fps, () => {
         if (this.disposed) return;
@@ -544,7 +705,7 @@ export class TuiController {
       return;
     }
 
-    const intervalMs = Math.max(50, Math.floor(1000 / fps));
+    const intervalMs = Math.max(40, Math.floor(1000 / fps));
     this.stopAnimTimer = this.clock.setInterval(() => {
       if (this.disposed) return;
       const now = this.clock.now();
@@ -571,6 +732,42 @@ export class TuiController {
       if (shouldAutoAllowApproval(this.state, event.request)) {
         this.subscription?.resolveApproval?.(event.approvalId, { decision: "allow" });
         return;
+      }
+      const toolLabel = event.request.targetToolName ?? event.request.toolName;
+      this.triggerTerminalAttention(
+        `approval:${event.approvalId}`,
+        "Amadeus 需要确认",
+        `工具 ${toolLabel} 等待审批`,
+      );
+    }
+
+    if (event.type === "turn_started" && event.origin === "system_trigger") {
+      this.triggerTerminalAttention(
+        `trigger:${event.turnId}`,
+        "Amadeus 定时唤醒",
+        "定时任务已触发，正在执行",
+      );
+    }
+
+    if (event.type === "notification") {
+      const note = event.notification;
+      if (
+        note.source.trim().toLowerCase() === "scheduler" ||
+        note.level === "action_required" ||
+        note.level === "warning"
+      ) {
+        const deliveryId =
+          note.metadata && typeof note.metadata["deliveryId"] === "string"
+            ? note.metadata["deliveryId"]
+            : null;
+        const dedupeKey = deliveryId
+          ? `note:${note.source}:${deliveryId}`
+          : `note:${note.source}:${note.title}:${note.body.slice(0, 48)}`;
+        this.triggerTerminalAttention(
+          dedupeKey,
+          note.title || "Amadeus 提醒",
+          note.body,
+        );
       }
     }
 
@@ -622,7 +819,7 @@ export class TuiController {
         void this.refreshOverlayData("mcp");
       }
     } else if (topic.startsWith("herdr.") || source === "herdr") {
-      this.refreshHerdrAlerts();
+      this.refreshHerdrAlerts(true);
       this.herdrController.handlePluginSignal();
     } else if (topic === "mind.sync_progress" || topic === "mind.daydream_completed") {
       if (this.state.overlay?.kind === "mind") {
@@ -653,8 +850,23 @@ export class TuiController {
     this.state = reduceLocalAction(this.state, { type: "set_alerts", mcpAlertCount: alertCount });
   }
 
-  private refreshHerdrAlerts(): void {
+  private triggerTerminalAttention(dedupeKey: string, title: string, body?: string): void {
+    if (this.disposed || !this.state.desktopNotificationsEnabled) return;
+    const now = this.clock.now();
+    if (dedupeKey === this.lastAttentionKey && now - this.lastAttentionAtMs < 2_000) {
+      return;
+    }
+    this.lastAttentionKey = dedupeKey;
+    this.lastAttentionAtMs = now;
+    this.platform.notifyTerminalAttention?.({
+      title,
+      ...(body ? { body } : {}),
+    });
+  }
+
+  private refreshHerdrAlerts(notifyOnIncrease = false): void {
     const herdr = this.ports.getHerdr();
+    const prevBlocked = this.state.herdrBlockedCount;
     if (!herdr) {
       this.state = reduceLocalAction(this.state, { type: "set_alerts", herdrBlockedCount: 0 });
       return;
@@ -665,6 +877,13 @@ export class TuiController {
       type: "set_alerts",
       herdrBlockedCount: blocked,
     });
+    if (notifyOnIncrease && blocked > prevBlocked) {
+      this.triggerTerminalAttention(
+        `herdr-blocked:${blocked}`,
+        "外部编程助手等待确认",
+        `${blocked} 个终端处于阻塞状态`,
+      );
+    }
   }
 
   private async refreshSchedulerAlerts(): Promise<void> {
@@ -838,6 +1057,29 @@ export class TuiController {
       case "exit":
         void this.requestExit();
         return;
+
+      case "skip_boot_intro":
+        this.finishBootIntro();
+        return;
+
+      case "skip_exit_animation":
+        this.skipExitAnimation();
+        return;
+
+      case "cancel_autoscroll":
+        this.dispatchLocal({ type: "set_autoscroll", autoscroll: null });
+        return;
+
+      case "toggle_tool_details": {
+        this.dispatchLocal({ type: "toggle_tool_details" });
+        this.setTransientNote(
+          this.state.toolDetailsExpanded
+            ? "已展开工具明细（Ctrl+O 收起）"
+            : "已收起工具明细（Ctrl+O 展开）",
+          1800,
+        );
+        return;
+      }
 
       case "insert_newline":
         editor.newLine();
@@ -1457,6 +1699,7 @@ export class TuiController {
         "",
         "常用快捷键：",
         "  Enter 发送/排队 · Ctrl+Enter / Ctrl+G 插话打断 · Ctrl+J / Shift+Enter / Alt+Enter 换行",
+        "  Ctrl+O 展开/收起工具调用明细 · 鼠标中键点击消息流开启快滑（移动调速，点击或 Esc 退出）",
         "  拖选松手自动复制 · 有选区时 Ctrl+C 复制并清除选区 · Esc 清除选区/关浮层/中止 · PageUp/PageDown 翻页",
         "  Ctrl+C（无选区）清空输入 / 中止 / 空闲两段退出 · 点击底注提醒或展开折叠卡片",
       );
@@ -1519,6 +1762,31 @@ export class TuiController {
           nowMs: this.clock.now(),
         });
       }
+      return;
+    }
+
+    if (rawName === "notify") {
+      const target = rawArgs.toLowerCase();
+      if (target.length > 0 && target !== "on" && target !== "off") {
+        this.dispatchLocal({
+          type: "append_error",
+          summary: `未知通知选项 "${rawArgs}"，用法：/notify [on|off]`,
+          nowMs: this.clock.now(),
+        });
+        return;
+      }
+      const nextEnabled =
+        target === "on"
+          ? true
+          : target === "off"
+            ? false
+            : !this.state.desktopNotificationsEnabled;
+      this.dispatchLocal({ type: "set_desktop_notifications", enabled: nextEnabled });
+      await this.persistPreferences({
+        hasSavedTheme: this.state.hasSavedTheme,
+        desktopNotifications: nextEnabled,
+      });
+      this.setTransientNote(nextEnabled ? "已开启终端桌面通知与响铃" : "已关闭终端桌面通知与响铃", 2200);
       return;
     }
 
@@ -1633,6 +1901,8 @@ export class TuiController {
 
   private async persistPreferences(patch: {
     readonly themeId?: TuiThemeId;
+    readonly hasSavedTheme?: boolean;
+    readonly desktopNotifications?: boolean;
     readonly lastModelProfileId?: string | null;
     readonly lastReasoningEffort?: string | null;
   }): Promise<void> {
@@ -1643,6 +1913,13 @@ export class TuiController {
       }
       const prev = await this.preferencesStore.load();
       const nextTheme = patch.themeId ?? prev.themeId;
+      const nextHasSavedTheme =
+        patch.hasSavedTheme !== undefined
+          ? patch.hasSavedTheme
+          : patch.themeId !== undefined
+            ? true
+            : prev.hasSavedTheme;
+      const nextDesktopNotifications = patch.desktopNotifications ?? prev.desktopNotifications;
       const nextProfile =
         patch.lastModelProfileId === null
           ? undefined
@@ -1653,6 +1930,10 @@ export class TuiController {
           : (patch.lastReasoningEffort ?? prev.lastReasoningEffort);
       await this.preferencesStore.save({
         themeId: nextTheme,
+        ...(nextHasSavedTheme !== undefined ? { hasSavedTheme: nextHasSavedTheme } : {}),
+        ...(nextDesktopNotifications !== undefined
+          ? { desktopNotifications: nextDesktopNotifications }
+          : {}),
         ...(nextProfile !== undefined ? { lastModelProfileId: nextProfile } : {}),
         ...(nextEffort !== undefined ? { lastReasoningEffort: nextEffort } : {}),
       });
@@ -1662,8 +1943,12 @@ export class TuiController {
   }
 
   private async switchTheme(themeId: TuiThemeId): Promise<void> {
-    this.dispatchLocal({ type: "set_theme", themeId });
-    await this.persistPreferences({ themeId });
+    this.dispatchLocal({ type: "set_theme", themeId, persisted: true });
+    await this.persistPreferences({
+      themeId,
+      hasSavedTheme: true,
+      desktopNotifications: this.state.desktopNotificationsEnabled,
+    });
     this.setTransientNote(`已切换主题：${themeId}`, 2000);
   }
 
@@ -2504,7 +2789,45 @@ export class TuiController {
     }, durationMs + 20);
   }
 
-  private async requestExit(): Promise<void> {
+  private async requestExit(immediate = false): Promise<void> {
+    if (this.exitInProgress) {
+      if (immediate) {
+        this.skipExitAnimation();
+      }
+      return;
+    }
+    this.exitInProgress = true;
+    const preparePromise = Promise.resolve()
+      .then(() => this.onPrepareExit?.())
+      .catch(() => undefined);
+
+    if (!immediate && !this.state.reducedMotion && this.state.lifecycleStage !== "booting") {
+      const now = this.clock.now();
+      this.state = reduceLocalAction(this.state, {
+        type: "set_lifecycle_stage",
+        stage: "exiting",
+        startedAtMs: now,
+      });
+      this.restartAnimationLoop();
+      this.renderNow();
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = (): void => {
+          if (settled) return;
+          settled = true;
+          this.stopExitAnimTimer?.();
+          this.stopExitAnimTimer = null;
+          if (this.resolveExitAnim === done) {
+            this.resolveExitAnim = null;
+          }
+          resolve();
+        };
+        this.resolveExitAnim = done;
+        this.stopExitAnimTimer = this.clock.setTimeout(done, TUI_MOTION.exitDissolveMs);
+      });
+    }
+
+    await preparePromise;
     await this.dispose();
     if (this.onExit) {
       await this.onExit();

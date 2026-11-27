@@ -9,6 +9,8 @@ import {
   extractApprovalMemoryDirectory,
   sanitizeSingleLine,
   sanitizeUntrustedText,
+  summarizeToolArgs,
+  summarizeToolOutput,
 } from "./sanitize.ts";
 import type {
   TuiFocusLayer,
@@ -106,6 +108,13 @@ export function createInitialTuiState(params: {
     transientFooterUntilMs: null,
     splashDismissed: false,
     splashDismissedAtMs: null,
+    lifecycleStage: "ready",
+    hostReady: true,
+    stageStartedAtMs: 0,
+    toolDetailsExpanded: false,
+    hasSavedTheme: false,
+    desktopNotificationsEnabled: true,
+    autoscroll: null,
   };
 }
 
@@ -114,6 +123,13 @@ export function hydrateHistoryIntoState(
   events: readonly SessionEvent[],
 ): TuiState {
   const messages: TuiMessageItem[] = [];
+  const toolArgsByCallId = new Map<string, string>();
+  const pendingHookBlocked: Array<{
+    readonly id: string;
+    readonly toolName: string;
+    readonly reason: string;
+    matched: boolean;
+  }> = [];
 
   for (const event of events) {
     if (event.type === "usage_recorded") {
@@ -121,13 +137,31 @@ export function hydrateHistoryIntoState(
     }
     if (event.type === "user_message") {
       if (event.origin === "system_trigger") {
-        const count = event.attachedTriggers?.length ?? 1;
+        const triggers = event.attachedTriggers ?? [];
+        const count = triggers.length > 0 ? triggers.length : 1;
+        const triggerDetail =
+          triggers.length > 0
+            ? triggers
+                .map((tr) => {
+                  const title = sanitizeSingleLine(tr.ruleName, 64);
+                  const body = sanitizeUntrustedText(tr.prompt).trim();
+                  return body.length > 0 ? `${title}：${body}` : title;
+                })
+                .join("\n")
+            : sanitizeUntrustedText(event.content).trim();
+        const boundedDetail =
+          triggerDetail.length > 1_000 ? `${triggerDetail.slice(0, 999)}…` : triggerDetail;
         messages.push({
           id: `hist-${event.id}`,
           kind: "trigger",
-          summary: count > 1 ? `定时唤醒 · ${count} 条信号` : "定时唤醒",
-          detail: sanitizeSingleLine(event.content, 200),
-          expanded: false,
+          summary:
+            count > 1
+              ? `定时唤醒 · ${count} 条信号`
+              : triggers[0]?.ruleName
+                ? `定时唤醒 · ${sanitizeSingleLine(triggers[0].ruleName, 48)}`
+                : "定时唤醒",
+          ...(boundedDetail.length > 0 ? { detail: boundedDetail } : {}),
+          expanded: true,
         });
         continue;
       }
@@ -152,6 +186,14 @@ export function hydrateHistoryIntoState(
       continue;
     }
     if (event.type === "assistant_message") {
+      if (event.toolCalls) {
+        for (const call of event.toolCalls) {
+          const argsSummary = summarizeToolArgs(call.argumentsJson);
+          if (argsSummary.length > 0) {
+            toolArgsByCallId.set(call.id, argsSummary);
+          }
+        }
+      }
       const clean = sanitizeUntrustedText(event.content);
       if (clean.trim().length > 0) {
         messages.push({
@@ -164,30 +206,55 @@ export function hydrateHistoryIntoState(
       continue;
     }
     if (event.type === "tool_result") {
+      const cleanName = sanitizeSingleLine(event.toolName, 48);
+      if (event.isError) {
+        const matchedBlock = pendingHookBlocked.find(
+          (entry) => !entry.matched && entry.toolName === cleanName,
+        );
+        if (matchedBlock) {
+          matchedBlock.matched = true;
+        }
+      }
+      const argsSummary = toolArgsByCallId.get(event.callId);
+      const resultSummary = !event.isError ? summarizeToolOutput(event.content) : "";
       messages.push({
         id: `hist-${event.id}`,
         kind: "tool",
         callId: event.callId,
-        name: sanitizeSingleLine(event.toolName, 48),
+        name: cleanName,
         status: event.isError ? "error" : "success",
+        ...(argsSummary ? { argsSummary } : {}),
+        ...(resultSummary.length > 0 ? { resultSummary } : {}),
         ...(event.isError ? { errorLine: sanitizeSingleLine(event.content, 110) } : {}),
       });
       continue;
     }
     if (event.type === "hook_blocked") {
-      messages.push({
-        id: `hist-${event.id}`,
-        kind: "tool",
-        callId: `blocked-${event.id}`,
-        name: sanitizeSingleLine(event.toolName, 48),
-        status: "error",
-        errorLine: sanitizeSingleLine(event.reason, 110),
+      pendingHookBlocked.push({
+        id: event.id,
+        toolName: sanitizeSingleLine(event.toolName, 48),
+        reason: sanitizeSingleLine(event.reason, 110),
+        matched: false,
       });
     }
   }
 
-  const liveMindSync = state.messages.filter((item) => item.kind === "mind_sync");
-  const combinedMessages = liveMindSync.length > 0 ? [...messages, ...liveMindSync] : messages;
+  for (const unmatched of pendingHookBlocked) {
+    if (unmatched.matched) continue;
+    messages.push({
+      id: `hist-${unmatched.id}`,
+      kind: "tool",
+      callId: `blocked-${unmatched.id}`,
+      name: unmatched.toolName,
+      status: "error",
+      errorLine: unmatched.reason,
+    });
+  }
+
+  const liveTransient = state.messages.filter(
+    (item) => item.kind === "mind_sync" || item.kind === "notice",
+  );
+  const combinedMessages = liveTransient.length > 0 ? [...messages, ...liveTransient] : messages;
 
   return {
     ...state,
@@ -251,7 +318,7 @@ function parseNonNegativeIntField(value: unknown): number | undefined {
 
 function parseMindSyncProgressPayload(
   payload: Readonly<Record<string, unknown>> | undefined,
-): Omit<MindSyncMessageItem, "id" | "kind"> | null {
+): Omit<MindSyncMessageItem, "id" | "kind" | "startedAtMs"> | null {
   if (!payload) return null;
   const rawSyncId = payload["syncId"];
   const rawMode = payload["mode"];
@@ -298,33 +365,51 @@ function parseMindSyncProgressPayload(
 }
 
 export function buildMindSyncProgressBar(
-  batchIndex: number,
+  completedUnits: number,
   totalBatches: number,
-  width = 4,
+  width = 16,
 ): string {
-  const safeWidth = Math.max(1, width);
-  if (totalBatches <= 0) return "░".repeat(safeWidth);
-  const clamped = Math.max(0, Math.min(totalBatches, batchIndex));
-  const filled = Math.max(0, Math.min(safeWidth, Math.round((clamped / totalBatches) * safeWidth)));
-  return `${"█".repeat(filled)}${"░".repeat(safeWidth - filled)}`;
+  const safeWidth = Math.max(4, width);
+  if (totalBatches <= 1 || completedUnits <= 0) {
+    return "─".repeat(safeWidth);
+  }
+  const clamped = Math.max(0, Math.min(totalBatches, completedUnits));
+  const filled =
+    clamped >= totalBatches
+      ? safeWidth
+      : Math.max(1, Math.min(safeWidth - 1, Math.round((clamped / totalBatches) * safeWidth)));
+  return `${"━".repeat(filled)}${"─".repeat(safeWidth - filled)}`;
 }
 
-export function formatMindSyncMessageText(item: MindSyncMessageItem): string {
+export function formatMindSyncMessageText(item: MindSyncMessageItem, nowMs?: number): string {
   const prefix = item.mode === "sealed_auto" ? "后台记忆整理" : "记忆整理";
+  const elapsedSec =
+    nowMs !== undefined ? Math.max(0, Math.floor((nowMs - item.startedAtMs) / 1000)) : null;
   if (item.phase === "daydream") {
-    if (
+    const completed = Math.max(
+      0,
+      item.processedBatches,
+      item.batchIndex !== undefined ? item.batchIndex - 1 : 0,
+    );
+    const bar = buildMindSyncProgressBar(completed, item.totalBatches ?? 0, 16);
+    const countPart =
       item.totalBatches !== undefined &&
       item.totalBatches > 0 &&
       item.batchIndex !== undefined &&
       item.batchIndex > 0
-    ) {
-      const bar = buildMindSyncProgressBar(item.batchIndex, item.totalBatches);
-      return `${prefix}中 · [${bar}] 第 ${item.batchIndex}/${item.totalBatches} 批`;
-    }
-    return `${prefix}中…`;
+        ? `${item.batchIndex}/${item.totalBatches}`
+        : "";
+    const metaParts = [countPart, elapsedSec !== null ? `${elapsedSec}s` : ""].filter(
+      (part) => part.length > 0,
+    );
+    const suffix = metaParts.length > 0 ? `   ${metaParts.join(" · ")}` : "";
+    return `${prefix}中   ${bar}${suffix}`;
   }
   if (item.phase === "external_sync") {
-    return item.mode === "sealed_auto" ? "后台正在核对外部历史…" : "正在核对外部历史…";
+    const label = item.mode === "sealed_auto" ? "后台核对外部历史中" : "核对外部历史中";
+    const bar = buildMindSyncProgressBar(0, 0, 16);
+    const suffix = elapsedSec !== null ? `   ${elapsedSec}s` : "";
+    return `${label}   ${bar}${suffix}`;
   }
   if (item.phase === "completed") {
     const cursorPart = item.cursor ? `，游标 ${item.cursor}` : "";
@@ -390,7 +475,7 @@ export function reduceHostEvent(
                 event.deliveryIds && event.deliveryIds.length > 1
                   ? `定时唤醒 · ${event.deliveryIds.length} 条信号`
                   : "定时唤醒",
-              expanded: false,
+              expanded: true,
             },
           ]
         : base.messages;
@@ -484,12 +569,14 @@ export function reduceHostEvent(
 
         case "tool_exec_start": {
           const finalized = finalizeStreamingMessages(base.messages);
+          const argsSummary = summarizeToolArgs(ev.call.argumentsJson);
           const item: TuiMessageItem = {
             id: makeId("tool"),
             kind: "tool",
             callId: ev.call.id,
             name: sanitizeSingleLine(ev.call.name, 48),
             status: "running",
+            ...(argsSummary.length > 0 ? { argsSummary } : {}),
           };
           return {
             ...base,
@@ -502,12 +589,14 @@ export function reduceHostEvent(
 
         case "tool_exec_end": {
           let found = false;
+          const resultSummary = !ev.isError ? summarizeToolOutput(ev.output) : "";
           const nextMessages = base.messages.map((item) => {
             if (item.kind === "tool" && item.callId === ev.callId) {
               found = true;
               return {
                 ...item,
                 status: ev.isError ? ("error" as const) : ("success" as const),
+                ...(resultSummary.length > 0 ? { resultSummary } : {}),
                 ...(ev.isError ? { errorLine: sanitizeSingleLine(ev.output, 110) } : {}),
               };
             }
@@ -520,6 +609,7 @@ export function reduceHostEvent(
               callId: ev.callId,
               name: sanitizeSingleLine(ev.name, 48),
               status: ev.isError ? "error" : "success",
+              ...(resultSummary.length > 0 ? { resultSummary } : {}),
               ...(ev.isError ? { errorLine: sanitizeSingleLine(ev.output, 110) } : {}),
             });
           }
@@ -644,15 +734,22 @@ export function reduceHostEvent(
         note.metadata && typeof note.metadata["url"] === "string"
           ? note.metadata["url"]
           : undefined;
+      const isScheduler = note.source.trim().toLowerCase() === "scheduler";
+      const body = isScheduler
+        ? (() => {
+            const clean = sanitizeUntrustedText(note.body).trim();
+            return clean.length > 1_000 ? `${clean.slice(0, 999)}…` : clean;
+          })()
+        : sanitizeSingleLine(note.body, 220);
       const item: TuiMessageItem = {
         id: makeId("notice"),
         kind: "notice",
         source: sanitizeSingleLine(note.source, 32),
         level: note.level,
         title: sanitizeSingleLine(note.title, 96),
-        body: sanitizeSingleLine(note.body, 220),
+        body,
         ...(url ? { url } : {}),
-        expanded: note.level === "action_required",
+        expanded: note.level === "action_required" || isScheduler,
       };
       return {
         ...base,
@@ -690,7 +787,7 @@ export function reduceHostEvent(
       const nextMessages: TuiMessageItem[] = base.messages.map((item) => {
         if (item.kind === "mind_sync" && item.syncId === parsed.syncId) {
           updated = true;
-          return { id: item.id, kind: "mind_sync", ...parsed };
+          return { id: item.id, kind: "mind_sync", startedAtMs: item.startedAtMs, ...parsed };
         }
         return item;
       });
@@ -698,6 +795,7 @@ export function reduceHostEvent(
         nextMessages.push({
           id: makeId("mind-sync"),
           kind: "mind_sync",
+          startedAtMs: nowMs,
           ...parsed,
         });
       }
@@ -772,7 +870,11 @@ export function reduceHostEvent(
 export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiState {
   switch (action.type) {
     case "set_theme":
-      return { ...state, themeId: action.themeId };
+      return {
+        ...state,
+        themeId: action.themeId,
+        ...(action.persisted !== undefined ? { hasSavedTheme: action.persisted } : {}),
+      };
 
     case "set_focus":
       return { ...state, focusLayer: action.layer };
@@ -975,6 +1077,7 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
         overlay: createOverlayState(action.kind, state),
         suggestMode: null,
         suggestItems: [],
+        autoscroll: null,
         focusLayer: "overlay",
       };
 
@@ -1139,6 +1242,9 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
         inputHistoryCursor: nextHistoryCursor,
         inputHistoryStash: nextHistoryStash,
         focusLayer: nextFocus,
+        ...(action.action.type === "enter_session" || action.action.type === "exit_session"
+          ? { autoscroll: null }
+          : {}),
       };
     }
 
@@ -1154,6 +1260,26 @@ export function reduceLocalAction(state: TuiState, action: TuiLocalAction): TuiS
       });
       return changed ? { ...state, messages: nextMessages } : state;
     }
+
+    case "toggle_tool_details":
+      return { ...state, toolDetailsExpanded: !state.toolDetailsExpanded };
+
+    case "set_lifecycle_stage":
+      return {
+        ...state,
+        lifecycleStage: action.stage,
+        stageStartedAtMs: action.startedAtMs,
+        ...(action.stage !== "ready" ? { autoscroll: null } : {}),
+      };
+
+    case "set_host_ready":
+      return { ...state, hostReady: action.ready };
+
+    case "set_desktop_notifications":
+      return { ...state, desktopNotificationsEnabled: action.enabled };
+
+    case "set_autoscroll":
+      return { ...state, autoscroll: action.autoscroll };
   }
 }
 
@@ -1194,7 +1320,9 @@ export function selectFooterViewModel(state: TuiState, nowMs: number): TuiFooter
   }
 
   let transientText: string | null = null;
-  if (state.exitArmedUntilMs !== null && nowMs < state.exitArmedUntilMs) {
+  if (state.autoscroll !== null) {
+    transientText = "↕ 中键快滑 · 移动调速 · 点击或 Esc 退出";
+  } else if (state.exitArmedUntilMs !== null && nowMs < state.exitArmedUntilMs) {
     transientText = "再按一次退出";
   } else if (state.pendingLinkConfirm !== null && nowMs < state.pendingLinkConfirm.expiresAtMs) {
     transientText = `真实目标 ${state.pendingLinkConfirm.targetUrl}（3 秒内再次 Ctrl+点击打开）`;

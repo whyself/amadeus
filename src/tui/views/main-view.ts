@@ -1,4 +1,5 @@
 import {
+  bold,
   BoxRenderable,
   fg,
   MarkdownRenderable,
@@ -17,10 +18,16 @@ import type {
   TextChunk,
 } from "@opentui/core";
 import {
-  computeFooterGlyphFrame,
-  computeRunningToolGlyphColor,
-  renderSweepLogoStyledText,
-} from "../brand/logo.ts";
+  computeAutoscrollStep,
+  computeSpinnerGlyph,
+  PARTICLE_CANVAS_COLS,
+  PARTICLE_CANVAS_ROWS,
+  renderBootLogoStyledText,
+  renderExitLogoStyledText,
+  renderFineProgressTrackChunks,
+  renderSteadyLogoCanvasStyledText,
+  renderWordmarkStyledText,
+} from "../design/animation.ts";
 import {
   createTuiMarkdownSyntaxStyle,
   getTuiTheme,
@@ -30,17 +37,18 @@ import {
 import type { TuiThemeId, TuiThemeTokens } from "../design/tokens.ts";
 import { formatMindSyncMessageText, selectFooterViewModel } from "../state/reducer.ts";
 import { estimateDisplayWidth, truncateToDisplayColumns } from "../state/sanitize.ts";
-import type { TuiMessageItem, TuiState } from "../state/types.ts";
+import type { TuiAutoscrollState, TuiMessageItem, TuiState } from "../state/types.ts";
 import {
   createApprovalCardBlock,
   createClickableLinkText,
   createHumanMessageBlock,
   createThinkingLineNode,
-  createToolLineBlock,
+  createToolGroupBlock,
   plainChunk,
   styledLine,
-  updateToolLineBlock,
+  updateToolGroupBlock,
 } from "../ui/primitives.ts";
+import type { ToolGroupItemView } from "../ui/primitives.ts";
 import { HerdrSessionView } from "./herdr-session-view.ts";
 import { buildOverlayRenderable } from "./overlay-view.ts";
 
@@ -58,8 +66,79 @@ export interface MainViewCallbacks {
   readonly onHerdrScrollPinnedChange: (pinned: boolean) => void;
   readonly onHerdrRequestLoadOlder: () => void;
   readonly onHerdrRequestFocusWindow: () => void;
+  readonly onAutoscrollStart?: (target: "main" | "herdr", anchorY: number) => void;
+  readonly onAutoscrollMove?: (currentY: number) => void;
+  readonly onAutoscrollStop?: () => void;
   readonly onSyncTerminalThemeColors?: (fgHex: string, bgHex: string) => void;
   readonly onResetTerminalThemeColors?: () => void;
+}
+
+type RenderableMessageBlock =
+  | Exclude<TuiMessageItem, { readonly kind: "tool" }>
+  | {
+      readonly id: string;
+      readonly kind: "tool_group";
+      readonly items: readonly ToolGroupItemView[];
+    };
+
+function buildRenderableBlocks(messages: readonly TuiMessageItem[]): readonly RenderableMessageBlock[] {
+  const blocks: RenderableMessageBlock[] = [];
+  let pendingTools: ToolGroupItemView[] = [];
+
+  const flushTools = (): void => {
+    if (pendingTools.length === 0) return;
+    const first = pendingTools[0];
+    if (first) {
+      blocks.push({
+        id: `tool-group-${first.id}`,
+        kind: "tool_group",
+        items: pendingTools,
+      });
+    }
+    pendingTools = [];
+  };
+
+  for (const item of messages) {
+    if (item.kind === "tool") {
+      pendingTools.push({
+        id: item.id,
+        name: item.name,
+        status: item.status,
+        ...(item.argsSummary ? { argsSummary: item.argsSummary } : {}),
+        ...(item.resultSummary ? { resultSummary: item.resultSummary } : {}),
+        ...(item.errorLine ? { errorLine: item.errorLine } : {}),
+      });
+    } else {
+      flushTools();
+      blocks.push(item);
+    }
+  }
+  flushTools();
+  return blocks;
+}
+
+function buildToolGroupStructureSignature(
+  items: readonly ToolGroupItemView[],
+  expanded: boolean,
+  maxWidth: number,
+): string {
+  const itemSig = items
+    .map(
+      (item) =>
+        `${item.id}:${item.name}:${item.status}:${item.argsSummary ?? ""}:${item.resultSummary ?? ""}:${item.errorLine ?? ""}`,
+    )
+    .join("|");
+  return `${expanded ? "1" : "0"}|${maxWidth}|${itemSig}`;
+}
+
+function buildToolGroupSignature(
+  items: readonly ToolGroupItemView[],
+  expanded: boolean,
+  spinnerGlyph: string,
+  maxWidth: number,
+): string {
+  const hasRunning = items.some((item) => item.status === "running");
+  return `${buildToolGroupStructureSignature(items, expanded, maxWidth)}|${hasRunning ? spinnerGlyph : ""}`;
 }
 
 function asRenderCtx(renderer: CliRenderer): RenderContext {
@@ -90,13 +169,16 @@ export class TuiMainView {
   private syntaxStyle: SyntaxStyle;
   private activeThemeId: TuiThemeId;
   private lastProseWidth = 0;
+  private suggestScrollOffset = 0;
+  private autoscrollActive = false;
   private overlayNode: BoxRenderable | null = null;
   private readonly messageNodeMap = new Map<
     string,
     {
-      readonly kind: TuiMessageItem["kind"];
+      readonly kind: RenderableMessageBlock["kind"];
       readonly node: BoxRenderable | MarkdownRenderable;
       toolSignature?: string;
+      toolStructureSignature?: string;
       mindSyncSignature?: string;
       expandSignature?: string;
     }
@@ -119,7 +201,6 @@ export class TuiMainView {
     const theme = getTuiTheme(initialThemeId);
     this.renderer.setBackgroundColor(theme.canvas);
     this.renderer.setSelectionColors(theme.selectionBg, theme.selectionFg);
-    this.callbacks.onSyncTerminalThemeColors?.(theme.ink, theme.canvas);
     this.syntaxStyle = createTuiMarkdownSyntaxStyle(theme, renderer.nativeScene);
 
     this.rootContainer = new BoxRenderable(this.ctx, {
@@ -134,8 +215,36 @@ export class TuiMainView {
       paddingTop: 1,
       paddingBottom: 0,
       onMouseDown: (event: MouseEvent) => {
+        if (this.autoscrollActive) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (this.renderer.hasSelection) {
+            this.renderer.clearSelection();
+          }
+          this.callbacks.onAutoscrollStop?.();
+          return;
+        }
+        if (event.button === 1 && !this.overlayNode) {
+          const activeTarget = this.resolveAutoscrollTargetAt(event.y);
+          if (activeTarget) {
+            event.preventDefault();
+            event.stopPropagation();
+            this.callbacks.onAutoscrollStart?.(activeTarget, event.y);
+            return;
+          }
+        }
         if (event.button === 0 && event.target !== this.editor && this.editor.hasSelection()) {
           this.editor.clearSelection();
+        }
+      },
+      onMouseMove: (event: MouseEvent) => {
+        if (this.autoscrollActive) {
+          this.callbacks.onAutoscrollMove?.(event.y);
+        }
+      },
+      onMouseScroll: () => {
+        if (this.autoscrollActive) {
+          this.callbacks.onAutoscrollStop?.();
         }
       },
     });
@@ -166,6 +275,9 @@ export class TuiMainView {
         },
       },
       onMouseScroll: () => {
+        if (this.autoscrollActive) {
+          this.callbacks.onAutoscrollStop?.();
+        }
         this.syncPinnedState();
       },
     });
@@ -191,17 +303,17 @@ export class TuiMainView {
 
     this.splashLogoText = new TextRenderable(this.ctx, {
       id: "tui-splash-logo",
-      width: 24,
-      height: 10,
+      width: PARTICLE_CANVAS_COLS,
+      height: PARTICLE_CANVAS_ROWS,
       flexShrink: 0,
-      content: renderSweepLogoStyledText(theme, 0, false),
+      content: renderSteadyLogoCanvasStyledText(theme, 0, false),
     });
 
     this.splashWordmarkText = new TextRenderable(this.ctx, {
       id: "tui-splash-wordmark",
       height: 1,
       flexShrink: 0,
-      content: styledLine([fg(theme.inkSecondary)("A M A D E U S")]),
+      content: renderWordmarkStyledText(theme, "ready", 0, false),
     });
 
     this.splashContainer.add(this.splashLogoText);
@@ -213,6 +325,7 @@ export class TuiMainView {
       flexShrink: 0,
       content: styledLine([fg(theme.inkMuted)(`${TUI_GLYPHS.scrollDown} 新消息`)]),
       onMouseDown: (event: MouseEvent) => {
+        if (this.autoscrollActive) return;
         if (event.button === 0) {
           event.preventDefault();
           event.stopPropagation();
@@ -228,6 +341,7 @@ export class TuiMainView {
       content: "",
       wrapMode: "word",
       onMouseDown: (event: MouseEvent) => {
+        if (this.autoscrollActive) return;
         if (event.button === 0) {
           event.preventDefault();
           this.callbacks.onClickQueued();
@@ -338,6 +452,7 @@ export class TuiMainView {
       content: "",
       wrapMode: "none",
       onMouseDown: (event: MouseEvent) => {
+        if (this.autoscrollActive) return;
         if (event.button === 0) {
           event.preventDefault();
           this.callbacks.onClickFooterAlert();
@@ -374,6 +489,40 @@ export class TuiMainView {
     const maxScroll = Math.max(0, this.scrollBox.scrollHeight - this.scrollBox.height);
     const pinned = this.scrollBox.scrollTop >= maxScroll - 1;
     this.callbacks.onScrollPinnedChange(pinned);
+  }
+
+  private resolveAutoscrollTargetAt(y: number): "main" | "herdr" | null {
+    if (this.scrollBox.visible) {
+      const top = this.scrollBox.y;
+      const bottom = top + this.scrollBox.height;
+      if (y >= top && y < bottom) return "main";
+    }
+    if (this.herdrView.scrollBox.visible) {
+      const top = this.herdrView.scrollBox.y;
+      const bottom = top + this.herdrView.scrollBox.height;
+      if (y >= top && y < bottom) return "herdr";
+    }
+    return null;
+  }
+
+  stepAutoscroll(autoscroll: TuiAutoscrollState): boolean {
+    const step = computeAutoscrollStep(autoscroll.anchorY, autoscroll.currentY);
+    if (step === 0) return false;
+    if (autoscroll.target === "herdr" && this.herdrView.scrollBox.visible) {
+      this.herdrView.scrollBox.scrollBy(step);
+      const maxScroll = Math.max(
+        0,
+        this.herdrView.scrollBox.scrollHeight - this.herdrView.scrollBox.height,
+      );
+      this.callbacks.onHerdrScrollPinnedChange(this.herdrView.scrollBox.scrollTop >= maxScroll - 1);
+      return true;
+    }
+    if (autoscroll.target === "main" && this.scrollBox.visible) {
+      this.scrollBox.scrollBy(step);
+      this.syncPinnedState();
+      return true;
+    }
+    return false;
   }
 
   scrollByPage(direction: "up" | "down"): void {
@@ -520,6 +669,10 @@ export class TuiMainView {
       ...(canExpand
         ? {
             onMouseDown: (event: MouseEvent) => {
+              if (this.autoscrollActive) {
+                downPos = null;
+                return;
+              }
               if (event.button === 0 && !event.modifiers.ctrl) {
                 downPos = { x: event.x, y: event.y };
               } else {
@@ -527,6 +680,10 @@ export class TuiMainView {
               }
             },
             onMouseUp: (event: MouseEvent) => {
+              if (this.autoscrollActive) {
+                downPos = null;
+                return;
+              }
               if (!downPos || event.button !== 0 || event.modifiers.ctrl) {
                 downPos = null;
                 return;
@@ -556,24 +713,88 @@ export class TuiMainView {
     }
 
     if (item.kind === "trigger") {
+      box.backgroundColor = theme.warningSoft;
+      box.paddingLeft = 1;
+      box.paddingRight = 1;
+      const bar = fg(theme.warning)(TUI_GLYPHS.approvalBar);
       const hasDetail = Boolean(item.detail && item.detail.trim().length > 0);
       box.add(
         new TextRenderable(this.ctx, {
           id: `${item.id}-t`,
           content: styledLine([
-            fg(theme.inkSecondary)(`${TUI_GLYPHS.trigger} ${item.summary}`),
+            bar,
+            plainChunk(" "),
+            bold(fg(theme.warning)(`${TUI_GLYPHS.trigger} ${item.summary}`)),
             ...(hasDetail && !item.expanded ? [plainChunk(" "), fg(theme.inkMuted)("▸")] : []),
-            ...(item.expanded && item.detail
-              ? [plainChunk(" · "), fg(theme.inkMuted)(item.detail)]
-              : []),
           ]),
           wrapMode: "word",
         }),
       );
+      if (item.expanded && item.detail) {
+        const detailLines = item.detail.split("\n");
+        for (let li = 0; li < detailLines.length; li++) {
+          const lineText = detailLines[li] ?? "";
+          box.add(
+            new TextRenderable(this.ctx, {
+              id: `${item.id}-td-${li}`,
+              content: styledLine([bar, plainChunk(" "), fg(theme.ink)(lineText)]),
+              wrapMode: "word",
+            }),
+          );
+        }
+      }
       return;
     }
 
     if (item.kind === "notice") {
+      const isScheduler = item.source.toLowerCase() === "scheduler";
+      if (isScheduler) {
+        box.backgroundColor = theme.warningSoft;
+        box.paddingLeft = 1;
+        box.paddingRight = 1;
+        const bar = fg(theme.warning)(TUI_GLYPHS.approvalBar);
+        const hasBody = Boolean(item.body && item.body.length > 0);
+        const hasDetail = hasBody || Boolean(item.url);
+        box.add(
+          new TextRenderable(this.ctx, {
+            id: `${item.id}-n`,
+            content: styledLine([
+              bar,
+              plainChunk(" "),
+              bold(fg(theme.warning)(`${TUI_GLYPHS.trigger} ${item.title}`)),
+              ...(hasDetail && !item.expanded ? [plainChunk(" "), fg(theme.inkMuted)("▸")] : []),
+            ]),
+            wrapMode: "word",
+          }),
+        );
+        if (item.expanded && item.body) {
+          const bodyLines = item.body.split("\n");
+          for (let li = 0; li < bodyLines.length; li++) {
+            const lineText = bodyLines[li] ?? "";
+            box.add(
+              new TextRenderable(this.ctx, {
+                id: `${item.id}-b-${li}`,
+                content: styledLine([bar, plainChunk(" "), fg(theme.ink)(lineText)]),
+                wrapMode: "word",
+              }),
+            );
+          }
+        }
+        if (item.expanded && item.url) {
+          box.add(
+            createClickableLinkText({
+              ctx: this.ctx,
+              id: `${item.id}-url`,
+              theme,
+              label: item.url,
+              url: item.url,
+              onCtrlClick: this.callbacks.onCtrlClickLink,
+            }),
+          );
+        }
+        return;
+      }
+
       const color =
         item.level === "action_required"
           ? theme.warning
@@ -655,10 +876,12 @@ export class TuiMainView {
   }
 
   private createMessageNode(
-    item: TuiMessageItem,
+    item: RenderableMessageBlock,
     theme: TuiThemeTokens,
+    nowMs: number,
     elapsedMs: number,
     reducedMotion: boolean,
+    toolDetailsExpanded: boolean,
     maxWidth: number,
   ): BoxRenderable | MarkdownRenderable {
     switch (item.kind) {
@@ -691,15 +914,15 @@ export class TuiMainView {
           maxWidth,
         );
 
-      case "tool":
-        return createToolLineBlock({
+      case "tool_group":
+        return createToolGroupBlock({
           ctx: this.ctx,
           id: item.id,
           theme,
-          name: item.name,
-          status: item.status,
-          runningColor: computeRunningToolGlyphColor(theme, elapsedMs, reducedMotion),
-          ...(item.errorLine ? { errorLine: item.errorLine } : {}),
+          items: item.items,
+          expanded: toolDetailsExpanded,
+          spinnerGlyph: computeSpinnerGlyph(elapsedMs, reducedMotion),
+          maxWidth,
         });
 
       case "notice": {
@@ -738,7 +961,7 @@ export class TuiMainView {
         box.add(
           new TextRenderable(this.ctx, {
             id: `${item.id}-ms`,
-            content: this.buildMindSyncStyledLine(item, theme, elapsedMs, reducedMotion),
+            content: this.buildMindSyncStyledLine(item, theme, nowMs, elapsedMs, reducedMotion),
             wrapMode: "word",
           }),
         );
@@ -760,6 +983,40 @@ export class TuiMainView {
   renderState(state: TuiState, nowMs: number, elapsedMs: number): void {
     const theme = this.applyThemeIfNeeded(state.themeId);
     const maxWidth = this.getProseWidth();
+    this.autoscrollActive = state.autoscroll !== null;
+
+    if (state.lifecycleStage === "booting" || state.lifecycleStage === "exiting") {
+      const stageElapsedMs = Math.max(0, nowMs - state.stageStartedAtMs);
+      this.splashContainer.visible = true;
+      this.scrollBox.visible = false;
+      this.herdrView.scrollBox.visible = false;
+      this.unreadHintText.visible = false;
+      this.queuePreviewText.visible = false;
+      this.attachmentsRow.visible = false;
+      this.suggestBox.visible = false;
+      this.composerRow.visible = false;
+      this.footerRow.visible = false;
+      if (this.overlayNode) {
+        this.renderer.root.remove(this.overlayNode);
+        this.overlayNode.destroy();
+        this.overlayNode = null;
+      }
+      this.splashLogoText.content =
+        state.lifecycleStage === "booting"
+          ? renderBootLogoStyledText(theme, stageElapsedMs, state.reducedMotion)
+          : renderExitLogoStyledText(theme, stageElapsedMs, state.reducedMotion);
+      this.splashWordmarkText.content = renderWordmarkStyledText(
+        theme,
+        state.lifecycleStage,
+        stageElapsedMs,
+        state.reducedMotion,
+      );
+      return;
+    }
+
+    this.composerRow.visible = true;
+    this.footerRow.visible = true;
+
     const inHerdr = state.herdrSession !== null;
     if (maxWidth !== this.lastProseWidth) {
       this.lastProseWidth = maxWidth;
@@ -800,15 +1057,21 @@ export class TuiMainView {
         this.editor.placeholder = "输入消息…";
       }
       if (showSplash) {
-        this.splashLogoText.content = renderSweepLogoStyledText(
+        this.splashLogoText.content = renderSteadyLogoCanvasStyledText(
           theme,
+          elapsedMs,
+          state.reducedMotion,
+        );
+        this.splashWordmarkText.content = renderWordmarkStyledText(
+          theme,
+          "ready",
           elapsedMs,
           state.reducedMotion,
         );
       } else {
         const prevCount = this.renderedOrder.length;
-        this.syncMessages(state, theme, elapsedMs, maxWidth);
-        if (state.scrollPinnedBottom && (wasMainHidden || state.messages.length !== prevCount)) {
+        this.syncMessages(state, theme, nowMs, elapsedMs, maxWidth);
+        if (state.scrollPinnedBottom && (wasMainHidden || this.renderedOrder.length !== prevCount)) {
           this.scrollBox.scrollTo(Number.POSITIVE_INFINITY);
         }
       }
@@ -844,82 +1107,165 @@ export class TuiMainView {
       this.syncAttachments(state, theme);
     }
     this.syncSuggest(state, theme);
-    this.syncFooter(state, theme, nowMs, elapsedMs);
+    this.syncFooter(state, theme, nowMs);
     this.syncOverlay(state, theme, nowMs);
   }
 
   private buildMindSyncStyledLine(
     item: Extract<TuiMessageItem, { readonly kind: "mind_sync" }>,
     theme: TuiThemeTokens,
+    nowMs: number,
     elapsedMs: number,
     reducedMotion: boolean,
   ): ReturnType<typeof styledLine> {
     const running = item.phase === "daydream" || item.phase === "external_sync";
-    const glyph = running
-      ? TUI_GLYPHS.running
-      : item.phase === "completed"
-        ? TUI_GLYPHS.success
-        : TUI_GLYPHS.failure;
-    const glyphColor = running
-      ? computeRunningToolGlyphColor(theme, elapsedMs, reducedMotion)
-      : item.phase === "completed"
-        ? theme.success
-        : theme.danger;
-    const textColor =
-      item.phase === "failed"
-        ? theme.danger
+    if (!running) {
+      const glyph = item.phase === "completed" ? TUI_GLYPHS.success : TUI_GLYPHS.failure;
+      const glyphColor = item.phase === "completed" ? theme.success : theme.danger;
+      const textColor =
+        item.phase === "failed"
+          ? theme.danger
+          : item.mode === "sealed_auto"
+            ? theme.inkMuted
+            : theme.inkSecondary;
+      return styledLine([
+        fg(glyphColor)(glyph),
+        plainChunk(" "),
+        fg(textColor)(formatMindSyncMessageText(item, nowMs)),
+      ]);
+    }
+
+    const spinner = computeSpinnerGlyph(elapsedMs, reducedMotion);
+    const label =
+      item.phase === "external_sync"
+        ? item.mode === "sealed_auto"
+          ? "后台核对外部历史中"
+          : "核对外部历史中"
         : item.mode === "sealed_auto"
-          ? theme.inkMuted
-          : theme.inkSecondary;
+          ? "后台记忆整理中"
+          : "记忆整理中";
+    const totalUnits = item.phase === "daydream" ? (item.totalBatches ?? 0) : 0;
+    const completedUnits =
+      item.phase === "daydream"
+        ? Math.max(
+            0,
+            item.processedBatches,
+            item.batchIndex !== undefined ? item.batchIndex - 1 : 0,
+          )
+        : 0;
+    const trackChunks = renderFineProgressTrackChunks({
+      theme,
+      width: 16,
+      completedUnits,
+      totalUnits,
+      elapsedMs,
+      reducedMotion,
+    });
+    const elapsedSec = Math.max(0, Math.floor((nowMs - item.startedAtMs) / 1000));
+    const countText =
+      item.phase === "daydream" &&
+      item.totalBatches !== undefined &&
+      item.totalBatches > 0 &&
+      item.batchIndex !== undefined &&
+      item.batchIndex > 0
+        ? `${item.batchIndex}/${item.totalBatches}`
+        : "";
+    const metaText = countText.length > 0 ? `${countText} · ${elapsedSec}s` : `${elapsedSec}s`;
+    const labelColor = item.mode === "sealed_auto" ? theme.inkMuted : theme.inkSecondary;
+
     return styledLine([
-      fg(glyphColor)(glyph),
+      fg(theme.accent)(spinner),
       plainChunk(" "),
-      fg(textColor)(formatMindSyncMessageText(item)),
+      fg(labelColor)(label),
+      plainChunk("   "),
+      ...trackChunks,
+      plainChunk("   "),
+      fg(theme.inkMuted)(metaText),
     ]);
   }
 
   private getMindSyncSignature(
     item: Extract<TuiMessageItem, { readonly kind: "mind_sync" }>,
-    theme: TuiThemeTokens,
+    nowMs: number,
     elapsedMs: number,
     reducedMotion: boolean,
   ): string {
     const running = item.phase === "daydream" || item.phase === "external_sync";
-    const runningColor = running ? computeRunningToolGlyphColor(theme, elapsedMs, reducedMotion) : "";
-    return `${item.mode}|${item.phase}|${formatMindSyncMessageText(item)}|${runningColor}`;
+    if (!running) {
+      return `${item.mode}|${item.phase}|${formatMindSyncMessageText(item, nowMs)}`;
+    }
+    const spinner = computeSpinnerGlyph(elapsedMs, reducedMotion);
+    const trackStep = reducedMotion ? 0 : Math.floor(Math.max(0, elapsedMs) / 80);
+    const elapsedSec = Math.max(0, Math.floor((nowMs - item.startedAtMs) / 1000));
+    return `${item.mode}|${item.phase}|${item.batchIndex ?? ""}|${item.totalBatches ?? ""}|${item.processedBatches}|${spinner}|${trackStep}|${elapsedSec}`;
   }
 
   renderAnimationTick(state: TuiState, nowMs: number, elapsedMs: number): void {
     const theme = getTuiTheme(state.themeId);
+
+    if (state.lifecycleStage === "booting" || state.lifecycleStage === "exiting") {
+      const stageElapsedMs = Math.max(0, nowMs - state.stageStartedAtMs);
+      this.splashLogoText.content =
+        state.lifecycleStage === "booting"
+          ? renderBootLogoStyledText(theme, stageElapsedMs, state.reducedMotion)
+          : renderExitLogoStyledText(theme, stageElapsedMs, state.reducedMotion);
+      this.splashWordmarkText.content = renderWordmarkStyledText(
+        theme,
+        state.lifecycleStage,
+        stageElapsedMs,
+        state.reducedMotion,
+      );
+      return;
+    }
+
+    if (state.autoscroll !== null) {
+      this.stepAutoscroll(state.autoscroll);
+    }
+
     const showSplash =
       state.herdrSession === null &&
       !state.splashDismissed &&
       state.messages.length === 0 &&
       state.pendingApprovals.length === 0;
     if (showSplash) {
-      this.splashLogoText.content = renderSweepLogoStyledText(
+      this.splashLogoText.content = renderSteadyLogoCanvasStyledText(
         theme,
         elapsedMs,
         state.reducedMotion,
       );
     } else {
-      const runningColor = computeRunningToolGlyphColor(theme, elapsedMs, state.reducedMotion);
-      for (const item of state.messages) {
-        if (item.kind !== "tool" || item.status !== "running") continue;
-        const existing = this.messageNodeMap.get(item.id);
-        if (!existing || existing.kind !== "tool") continue;
-        const signature = `${item.status}|${item.name}|${item.errorLine ?? ""}|${runningColor}`;
+      const blocks = buildRenderableBlocks(state.messages);
+      const spinnerGlyph = computeSpinnerGlyph(elapsedMs, state.reducedMotion);
+      const maxWidth = this.getProseWidth();
+      for (const block of blocks) {
+        if (block.kind !== "tool_group") continue;
+        if (!block.items.some((item) => item.status === "running")) continue;
+        const existing = this.messageNodeMap.get(block.id);
+        if (!existing || existing.kind !== "tool_group") continue;
+        const structureSig = buildToolGroupStructureSignature(
+          block.items,
+          state.toolDetailsExpanded,
+          maxWidth,
+        );
+        const signature = buildToolGroupSignature(
+          block.items,
+          state.toolDetailsExpanded,
+          spinnerGlyph,
+          maxWidth,
+        );
         if (existing.toolSignature !== signature) {
-          updateToolLineBlock(existing.node as BoxRenderable, {
+          updateToolGroupBlock(existing.node as BoxRenderable, {
             ctx: this.ctx,
-            id: item.id,
+            id: block.id,
             theme,
-            name: item.name,
-            status: item.status,
-            runningColor,
-            ...(item.errorLine ? { errorLine: item.errorLine } : {}),
+            items: block.items,
+            expanded: state.toolDetailsExpanded,
+            spinnerGlyph,
+            maxWidth,
+            spinnerOnly: existing.toolStructureSignature === structureSig,
           });
           existing.toolSignature = signature;
+          existing.toolStructureSignature = structureSig;
         }
       }
     }
@@ -928,7 +1274,7 @@ export class TuiMainView {
       if (item.phase !== "daydream" && item.phase !== "external_sync") continue;
       const existing = this.messageNodeMap.get(item.id);
       if (!existing || existing.kind !== "mind_sync") continue;
-      const signature = this.getMindSyncSignature(item, theme, elapsedMs, state.reducedMotion);
+      const signature = this.getMindSyncSignature(item, nowMs, elapsedMs, state.reducedMotion);
       if (existing.mindSyncSignature !== signature) {
         const textNode = (existing.node as BoxRenderable)
           .getChildren()
@@ -937,6 +1283,7 @@ export class TuiMainView {
           textNode.content = this.buildMindSyncStyledLine(
             item,
             theme,
+            nowMs,
             elapsedMs,
             state.reducedMotion,
           );
@@ -944,7 +1291,7 @@ export class TuiMainView {
         existing.mindSyncSignature = signature;
       }
     }
-    this.syncFooter(state, theme, nowMs, elapsedMs);
+    this.syncFooter(state, theme, nowMs);
     if (state.overlay && state.overlay.kind === "mcp" && state.overlay.mcpAuthPrompt) {
       this.syncOverlay(state, theme, nowMs);
     }
@@ -953,6 +1300,7 @@ export class TuiMainView {
   private syncMessages(
     state: TuiState,
     theme: TuiThemeTokens,
+    nowMs: number,
     elapsedMs: number,
     maxWidth: number,
   ): void {
@@ -967,7 +1315,8 @@ export class TuiMainView {
       this.approvalNode = null;
     }
 
-    const nextIds = new Set(state.messages.map((m) => m.id));
+    const blocks = buildRenderableBlocks(state.messages);
+    const nextIds = new Set(blocks.map((b) => b.id));
     const survivingRenderedOrder: string[] = [];
     for (const id of this.renderedOrder) {
       if (!nextIds.has(id)) {
@@ -982,10 +1331,10 @@ export class TuiMainView {
       }
     }
 
-    let orderAligned = survivingRenderedOrder.length <= state.messages.length;
+    let orderAligned = survivingRenderedOrder.length <= blocks.length;
     if (orderAligned) {
       for (let i = 0; i < survivingRenderedOrder.length; i++) {
-        if (state.messages[i]?.id !== survivingRenderedOrder[i]) {
+        if (blocks[i]?.id !== survivingRenderedOrder[i]) {
           orderAligned = false;
           break;
         }
@@ -995,58 +1344,71 @@ export class TuiMainView {
       this.clearMessageNodes();
     }
 
-    for (let i = 0; i < state.messages.length; i++) {
-      const item = state.messages[i];
-      if (!item) continue;
-      const prevItem = i > 0 ? state.messages[i - 1] : undefined;
-      const topGap = i === 0 || (prevItem?.kind === "tool" && item.kind === "tool") ? 0 : 1;
-      const existing = this.messageNodeMap.get(item.id);
-      if (existing && existing.kind === "assistant" && item.kind === "assistant") {
+    const spinnerGlyph = computeSpinnerGlyph(elapsedMs, state.reducedMotion);
+
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i];
+      if (!block) continue;
+      const topGap = i === 0 ? 0 : 1;
+      const existing = this.messageNodeMap.get(block.id);
+      if (existing && existing.kind === "assistant" && block.kind === "assistant") {
         const md = existing.node as MarkdownRenderable;
         if (md.marginTop !== topGap) {
           md.marginTop = topGap;
         }
-        if (md.content !== item.content) {
-          md.content = item.content;
+        if (md.content !== block.content) {
+          md.content = block.content;
         }
-        if (md.streaming !== item.streaming) {
-          md.streaming = item.streaming;
+        if (md.streaming !== block.streaming) {
+          md.streaming = block.streaming;
         }
         continue;
       }
-      if (existing && existing.kind === "tool" && item.kind === "tool") {
+      if (existing && existing.kind === "tool_group" && block.kind === "tool_group") {
         if (existing.node.marginTop !== topGap) {
           existing.node.marginTop = topGap;
         }
-        const runningColor = computeRunningToolGlyphColor(theme, elapsedMs, state.reducedMotion);
-        const signature = `${item.status}|${item.name}|${item.errorLine ?? ""}|${item.status === "running" ? runningColor : ""}`;
+        const structureSig = buildToolGroupStructureSignature(
+          block.items,
+          state.toolDetailsExpanded,
+          maxWidth,
+        );
+        const signature = buildToolGroupSignature(
+          block.items,
+          state.toolDetailsExpanded,
+          spinnerGlyph,
+          maxWidth,
+        );
         if (existing.toolSignature !== signature) {
-          updateToolLineBlock(existing.node as BoxRenderable, {
+          updateToolGroupBlock(existing.node as BoxRenderable, {
             ctx: this.ctx,
-            id: item.id,
+            id: block.id,
             theme,
-            name: item.name,
-            status: item.status,
-            runningColor,
-            ...(item.errorLine ? { errorLine: item.errorLine } : {}),
+            items: block.items,
+            expanded: state.toolDetailsExpanded,
+            spinnerGlyph,
+            maxWidth,
+            spinnerOnly: existing.toolStructureSignature === structureSig,
           });
           existing.toolSignature = signature;
+          existing.toolStructureSignature = structureSig;
         }
         continue;
       }
-      if (existing && existing.kind === "mind_sync" && item.kind === "mind_sync") {
+      if (existing && existing.kind === "mind_sync" && block.kind === "mind_sync") {
         if (existing.node.marginTop !== topGap) {
           existing.node.marginTop = topGap;
         }
-        const signature = this.getMindSyncSignature(item, theme, elapsedMs, state.reducedMotion);
+        const signature = this.getMindSyncSignature(block, nowMs, elapsedMs, state.reducedMotion);
         if (existing.mindSyncSignature !== signature) {
           const textNode = (existing.node as BoxRenderable)
             .getChildren()
-            .find((child) => child.id === `${item.id}-ms`);
+            .find((child) => child.id === `${block.id}-ms`);
           if (textNode instanceof TextRenderable) {
             textNode.content = this.buildMindSyncStyledLine(
-              item,
+              block,
               theme,
+              nowMs,
               elapsedMs,
               state.reducedMotion,
             );
@@ -1060,43 +1422,61 @@ export class TuiMainView {
           existing.node.marginTop = topGap;
         }
         if (
-          (item.kind === "trigger" || item.kind === "notice" || item.kind === "error") &&
-          existing.kind === item.kind
+          (block.kind === "trigger" || block.kind === "notice" || block.kind === "error") &&
+          existing.kind === block.kind
         ) {
-          const nextSig = `${item.expanded}`;
+          const nextSig = `${block.expanded}`;
           if (existing.expandSignature !== nextSig) {
-            this.populateExpandableMessageBox(existing.node as BoxRenderable, item, theme);
+            this.populateExpandableMessageBox(existing.node as BoxRenderable, block, theme);
             existing.expandSignature = nextSig;
           }
         }
         continue;
       }
-      const node = this.createMessageNode(item, theme, elapsedMs, state.reducedMotion, maxWidth);
+      const node = this.createMessageNode(
+        block,
+        theme,
+        nowMs,
+        elapsedMs,
+        state.reducedMotion,
+        state.toolDetailsExpanded,
+        maxWidth,
+      );
       node.marginTop = topGap;
       const entry: {
-        readonly kind: TuiMessageItem["kind"];
+        readonly kind: RenderableMessageBlock["kind"];
         readonly node: BoxRenderable | MarkdownRenderable;
         toolSignature?: string;
+        toolStructureSignature?: string;
         mindSyncSignature?: string;
         expandSignature?: string;
-      } = { kind: item.kind, node };
-      if (item.kind === "tool") {
-        const runningColor = computeRunningToolGlyphColor(theme, elapsedMs, state.reducedMotion);
-        entry.toolSignature = `${item.status}|${item.name}|${item.errorLine ?? ""}|${item.status === "running" ? runningColor : ""}`;
-      } else if (item.kind === "mind_sync") {
+      } = { kind: block.kind, node };
+      if (block.kind === "tool_group") {
+        entry.toolSignature = buildToolGroupSignature(
+          block.items,
+          state.toolDetailsExpanded,
+          spinnerGlyph,
+          maxWidth,
+        );
+        entry.toolStructureSignature = buildToolGroupStructureSignature(
+          block.items,
+          state.toolDetailsExpanded,
+          maxWidth,
+        );
+      } else if (block.kind === "mind_sync") {
         entry.mindSyncSignature = this.getMindSyncSignature(
-          item,
-          theme,
+          block,
+          nowMs,
           elapsedMs,
           state.reducedMotion,
         );
-      } else if (item.kind === "trigger" || item.kind === "notice" || item.kind === "error") {
-        entry.expandSignature = `${item.expanded}`;
+      } else if (block.kind === "trigger" || block.kind === "notice" || block.kind === "error") {
+        entry.expandSignature = `${block.expanded}`;
       }
-      this.messageNodeMap.set(item.id, entry);
+      this.messageNodeMap.set(block.id, entry);
       this.scrollBox.add(node);
     }
-    this.renderedOrder = state.messages.map((m) => m.id);
+    this.renderedOrder = blocks.map((b) => b.id);
 
     if (state.thinkingLine) {
       this.thinkingNode = createThinkingLineNode(
@@ -1171,29 +1551,26 @@ export class TuiMainView {
     }
     if (!state.suggestMode || state.suggestItems.length === 0) {
       this.suggestBox.visible = false;
+      this.suggestScrollOffset = 0;
       return;
     }
     this.suggestBox.visible = true;
     const maxVisible = 8;
     const total = state.suggestItems.length;
     const clampedIdx = Math.max(0, Math.min(state.suggestSelectedIndex, total - 1));
-    const startIdx = Math.max(
-      0,
-      Math.min(clampedIdx - Math.floor(maxVisible / 2), Math.max(0, total - maxVisible)),
-    );
-    const endIdx = Math.min(total, startIdx + maxVisible);
-    const hiddenAbove = startIdx;
-    const hiddenBelow = total - endIdx;
-
-    if (hiddenAbove > 0) {
-      this.suggestBox.add(
-        new TextRenderable(this.ctx, {
-          id: "sug-more-above",
-          content: styledLine([fg(theme.inkMuted)(`  ↑ 上方还有 ${hiddenAbove} 项`)]),
-          wrapMode: "none",
-        }),
-      );
+    if (total <= maxVisible) {
+      this.suggestScrollOffset = 0;
+    } else {
+      const maxOffset = total - maxVisible;
+      if (clampedIdx < this.suggestScrollOffset) {
+        this.suggestScrollOffset = clampedIdx;
+      } else if (clampedIdx >= this.suggestScrollOffset + maxVisible) {
+        this.suggestScrollOffset = clampedIdx - maxVisible + 1;
+      }
+      this.suggestScrollOffset = Math.max(0, Math.min(this.suggestScrollOffset, maxOffset));
     }
+    const startIdx = this.suggestScrollOffset;
+    const endIdx = Math.min(total, startIdx + maxVisible);
 
     for (let i = startIdx; i < endIdx; i++) {
       const item = state.suggestItems[i];
@@ -1211,8 +1588,7 @@ export class TuiMainView {
         new TextRenderable(this.ctx, {
           id: `sug-${i}-l`,
           content: styledLine([
-            fg(selected ? theme.accent : theme.inkMuted)(selected ? "▸ " : "  "),
-            fg(theme.ink)(item.label),
+            selected ? bold(fg(theme.ink)(item.label)) : fg(theme.ink)(item.label),
           ]),
           wrapMode: "none",
         }),
@@ -1228,31 +1604,14 @@ export class TuiMainView {
       }
       this.suggestBox.add(row);
     }
-
-    if (hiddenBelow > 0) {
-      this.suggestBox.add(
-        new TextRenderable(this.ctx, {
-          id: "sug-more-below",
-          content: styledLine([fg(theme.inkMuted)(`  ↓ 下方还有 ${hiddenBelow} 项`)]),
-          wrapMode: "none",
-        }),
-      );
-    }
   }
 
   private syncFooter(
     state: TuiState,
     theme: TuiThemeTokens,
     nowMs: number,
-    elapsedMs: number,
   ): void {
     const vm = selectFooterViewModel(state, nowMs);
-    const glyphFrame = computeFooterGlyphFrame(
-      theme,
-      vm.brandTone,
-      elapsedMs,
-      state.reducedMotion,
-    );
 
     const footerInnerWidth = Math.max(20, this.renderer.terminalWidth - TUI_LAYOUT.leftGutter * 2);
     const permissionWidth = estimateDisplayWidth(vm.permissionLabel);
@@ -1312,11 +1671,8 @@ export class TuiMainView {
     const statusSuffix = vm.herdrSessionLabel ? null : vm.statusSuffix;
     const suffixText = statusSuffix ? ` · ${statusSuffix}` : "";
 
-    const leftChunks: TextChunk[] = [
-      fg(glyphFrame.color)(glyphFrame.glyph),
-      plainChunk(" "),
-    ];
-    let remaining = Math.max(0, leftBudget - 2);
+    const leftChunks: TextChunk[] = [];
+    let remaining = leftBudget;
 
     if (vm.transientText && remaining > 0) {
       const baseWithSuffixWidth = estimateDisplayWidth(`${baseLeftLabel}${suffixText}`);

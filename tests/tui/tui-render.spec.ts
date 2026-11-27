@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createTestRenderer } from "@opentui/core/testing";
+import { createTestRenderer, MouseButtons } from "@opentui/core/testing";
 import type { PressureReliefResult } from "../../src/context/compaction.ts";
 import { emptyUsage } from "../../src/core/types.ts";
 import type {
@@ -338,15 +338,18 @@ function createMockPlatform(): {
   readonly openedUrls: string[];
   readonly copiedTexts: string[];
   readonly syncedThemes: Array<{ readonly fg: string; readonly bg: string }>;
+  readonly attentionAlerts: Array<{ readonly title: string; readonly body?: string }>;
   resetCount: number;
 } {
   const openedUrls: string[] = [];
   const copiedTexts: string[] = [];
   const syncedThemes: Array<{ readonly fg: string; readonly bg: string }> = [];
+  const attentionAlerts: Array<{ readonly title: string; readonly body?: string }> = [];
   const state = {
     openedUrls,
     copiedTexts,
     syncedThemes,
+    attentionAlerts,
     resetCount: 0,
     platform: {
       openUrl: async (url: string) => {
@@ -366,6 +369,9 @@ function createMockPlatform(): {
       },
       resetTerminalThemeColors: () => {
         state.resetCount += 1;
+      },
+      notifyTerminalAttention: (params) => {
+        attentionAlerts.push(params);
       },
     } satisfies TuiPlatform,
   };
@@ -398,11 +404,17 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
 
       try {
         await app.start();
-        clock.advance(800);
+        await testSetup.renderOnce();
+        const bootingFrame = testSetup.captureCharFrame();
+        expect(bootingFrame).not.toContain("输入消息…");
+        expect(bootingFrame).not.toContain("claude-sonnet-4");
+
+        clock.advance(950);
         await testSetup.renderOnce();
         const frame = testSetup.captureCharFrame();
         expect(frame).toContain("A M A D E U S");
-        expect(frame).toContain("claude-sonnet-4");
+        expect(frame).toContain("amadeus · claude-sonnet-4");
+        expect(frame).not.toContain("▲");
         expect(frame).not.toContain("联网");
         expect(frame).toContain("ask");
         expect(frame).not.toContain("确认模式");
@@ -454,6 +466,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
 
     try {
       await app.start();
+      clock.advance(950);
       await testSetup.renderOnce();
       const cellsAt0 = collectBlueCells();
       expect(cellsAt0.length).toBe(0);
@@ -554,9 +567,21 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       await testSetup.renderOnce();
       const s2Frame = testSetup.captureCharFrame();
       expect(s2Frame).not.toContain("思考中");
-      expect(s2Frame).toContain("read_file");
-      expect(s2Frame).toContain("write_file");
-      expect(s2Frame).toContain("permission denied");
+      expect(s2Frame).toContain("2 tools · read_file, write_file");
+      expect(s2Frame).toContain("1 失败");
+      expect(s2Frame).not.toContain("permission denied");
+
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      const s2Expanded = testSetup.captureCharFrame();
+      expect(s2Expanded).toContain("path=a.md");
+      expect(s2Expanded).toContain("permission denied");
+
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).not.toContain("permission denied");
 
       const req1: ApprovalRequestView = {
         callId: "c-ap-1",
@@ -1104,7 +1129,10 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
 
       await testSetup.renderOnce();
       const runningFrame = testSetup.captureCharFrame();
-      expect(runningFrame).toContain("记忆整理中 · [██░░] 第 2/4 批");
+      expect(runningFrame).toContain("记忆整理中");
+      expect(runningFrame).toContain("━━━━────────────");
+      expect(runningFrame).toContain("2/4 · 0s");
+      expect(runningFrame).not.toContain("[██░░]");
 
       await testSetup.mockInput.typeText("后台整理期间继续发消息");
       testSetup.mockInput.pressEnter();
@@ -1128,8 +1156,8 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       });
       await testSetup.renderOnce();
       const extFrame = testSetup.captureCharFrame();
-      expect(extFrame).toContain("正在核对外部历史…");
-      expect(extFrame).not.toContain("第 2/4 批");
+      expect(extFrame).toContain("核对外部历史中");
+      expect(extFrame).not.toContain("2/4");
 
       syncResolvers[0]?.();
       await flushMicrotasks();
@@ -1357,6 +1385,8 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
 
     try {
       await app.start();
+      clock.advance(950);
+      await testSetup.renderOnce();
       const longBody = Array.from({ length: 15 }, (_, i) => `LONG_LINE_${i + 1}_$$&`).join("\n");
 
       await testSetup.mockInput.pasteBracketedText(longBody);
@@ -1386,24 +1416,18 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       });
       await testSetup.renderOnce();
 
-      const findToolGlyphColor = (): string | null => {
-        const spans = testSetup.captureSpans();
-        for (const line of spans.lines) {
-          for (const span of line.spans) {
-            if (span.text.includes("◌")) {
-              return `${span.fg.r.toFixed(2)},${span.fg.g.toFixed(2)},${span.fg.b.toFixed(2)}`;
-            }
-          }
-        }
-        return null;
+      const findToolSpinner = (): string | null => {
+        const frame = testSetup.captureCharFrame();
+        const match = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] tool use · read_file/.exec(frame);
+        return match ? match[0] : null;
       };
-      const colorA = findToolGlyphColor();
-      clock.advance(450);
+      const spinA = findToolSpinner();
+      clock.advance(180);
       await testSetup.renderOnce();
-      const colorB = findToolGlyphColor();
-      expect(colorA).not.toBeNull();
-      expect(colorB).not.toBeNull();
-      expect(colorB).not.toBe(colorA);
+      const spinB = findToolSpinner();
+      expect(spinA).not.toBeNull();
+      expect(spinB).not.toBeNull();
+      expect(spinB).not.toBe(spinA);
 
       await testSetup.mockInput.pasteBracketedText(longBody);
       await flushMicrotasks(30);
@@ -1538,6 +1562,291 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       await flushMicrotasks(30);
       await testSetup.renderOnce();
       expect(testSetup.captureCharFrame()).toContain("AC:\\missing\\demo.txtB");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("有历史会话同样走统一启动粒子仪式（隐藏底注与输入区、逐字显现、任意键跳过）及退出粒子消散并发停机", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 30, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    host.history = [
+      {
+        id: "h1",
+        seq: 1,
+        parentId: null,
+        ts: "2026-11-27T00:00:00.000Z",
+        type: "user_message",
+        content: "HISTORICAL_USER_PROMPT",
+        channel: "cli",
+      },
+      {
+        id: "h2",
+        seq: 2,
+        parentId: "h1",
+        ts: "2026-11-27T00:00:01.000Z",
+        type: "assistant_message",
+        content: "HISTORICAL_ASSISTANT_REPLY",
+        stopReason: "stop",
+      },
+    ];
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+    let preparedExitCount = 0;
+    let exitedCount = 0;
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: false,
+      onPrepareExit: () => {
+        preparedExitCount += 1;
+      },
+      onExit: () => {
+        exitedCount += 1;
+      },
+    });
+
+    try {
+      await app.start();
+      expect(app.getState().lifecycleStage).toBe("booting");
+      expect(app.getState().hostReady).toBe(true);
+      await testSetup.renderOnce();
+      const earlyBootFrame = testSetup.captureCharFrame();
+      expect(earlyBootFrame).not.toContain("输入消息…");
+      expect(earlyBootFrame).not.toContain("amadeus · claude-sonnet-4");
+      expect(earlyBootFrame).not.toContain("HISTORICAL_ASSISTANT_REPLY");
+      expect(earlyBootFrame).not.toContain("A M A D E U S");
+
+      clock.advance(420);
+      await testSetup.renderOnce();
+      const midBootFrame = testSetup.captureCharFrame();
+      expect(midBootFrame).not.toContain("输入消息…");
+      expect(midBootFrame).not.toContain("HISTORICAL_ASSISTANT_REPLY");
+
+      testSetup.mockInput.pressKey("a");
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(app.getState().lifecycleStage).toBe("ready");
+      const readyFrame = testSetup.captureCharFrame();
+      expect(readyFrame).toContain("HISTORICAL_ASSISTANT_REPLY");
+      expect(readyFrame).toContain("amadeus · claude-sonnet-4");
+
+      await testSetup.mockInput.typeText("/exit");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(app.getState().lifecycleStage).toBe("exiting");
+      expect(preparedExitCount).toBe(1);
+      const exitFrame = testSetup.captureCharFrame();
+      expect(exitFrame).not.toContain("输入消息…");
+      expect(exitFrame).not.toContain("amadeus · claude-sonnet-4");
+
+      testSetup.mockInput.pressKey("c", { ctrl: true });
+      await flushMicrotasks(30);
+      expect(exitedCount).toBe(1);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("未保存主题偏好时先完成深浅探测再发 OSC 10/11，深色终端默认 obsidian", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    const mockPlat = createMockPlatform();
+    let syncedBeforeDetect = -1;
+    const platform: TuiPlatform = {
+      ...mockPlat.platform,
+      detectTerminalColorScheme: async () => {
+        syncedBeforeDetect = mockPlat.syncedThemes.length;
+        return "dark";
+      },
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore: {
+        load: async () => ({ themeId: "paper", hasSavedTheme: false }),
+        save: async () => undefined,
+      },
+      historyStore: {
+        load: async () => [],
+        save: async () => undefined,
+      },
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      expect(syncedBeforeDetect).toBe(0);
+      expect(app.getState().themeId).toBe("obsidian");
+      expect(mockPlat.syncedThemes.length).toBeGreaterThanOrEqual(1);
+      expect(mockPlat.syncedThemes[0]?.bg).toBe("#1A1917");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("定时提醒默认展开高对比卡片、关键事件触发终端桌面通知且支持 /notify off 关闭", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 26, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      host.emit({
+        type: "notification",
+        notification: {
+          source: "scheduler",
+          level: "info",
+          title: "晨间站会提醒",
+          body: "10 分钟后开始站会\n准备昨日进展",
+          metadata: { deliveryId: "del-1" },
+        },
+      });
+      host.emit({
+        type: "notification",
+        notification: {
+          source: "scheduler",
+          level: "info",
+          title: "晨间站会提醒",
+          body: "第二条同名投递",
+          metadata: { deliveryId: "del-2" },
+        },
+      });
+      await testSetup.renderOnce();
+      const frame = testSetup.captureCharFrame();
+      expect(frame).toContain("晨间站会提醒");
+      expect(frame).toContain("10 分钟后开始站会");
+      expect(frame).toContain("准备昨日进展");
+      expect(mockPlat.attentionAlerts).toHaveLength(2);
+      expect(mockPlat.attentionAlerts[0]?.title).toBe("晨间站会提醒");
+
+      await testSetup.mockInput.typeText("/notify off");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(20);
+      expect(app.getState().desktopNotificationsEnabled).toBe(false);
+
+      host.emit({
+        type: "notification",
+        notification: {
+          source: "scheduler",
+          level: "info",
+          title: "静默测试提醒",
+          body: "不应响铃",
+          metadata: { deliveryId: "del-3" },
+        },
+      });
+      expect(mockPlat.attentionAlerts).toHaveLength(2);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("鼠标中键快滑消息流平滑滚屏且 Esc 退出；联想弹层去噪无上下统计行和行首箭头且高度恒定", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 26, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    for (let i = 0; i < 40; i++) {
+      host.history.push({
+        id: `m-${i}`,
+        seq: i + 1,
+        parentId: i === 0 ? null : `m-${i - 1}`,
+        ts: "2026-11-27T00:00:00.000Z",
+        type: "assistant_message",
+        content: `MESSAGE_LINE_INDEX_${i}`,
+        stopReason: "stop",
+      });
+    }
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+      const beforeScrollFrame = testSetup.captureCharFrame();
+      expect(beforeScrollFrame).toContain("MESSAGE_LINE_INDEX_39");
+
+      await testSetup.mockMouse.click(20, 12, MouseButtons.MIDDLE);
+      await flushMicrotasks(20);
+      expect(app.getState().autoscroll).not.toBeNull();
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("中键快滑");
+
+      await testSetup.mockMouse.moveTo(20, 4);
+      clock.advance(240);
+      clock.advance(240);
+      await testSetup.renderOnce();
+      const afterScrollFrame = testSetup.captureCharFrame();
+      expect(afterScrollFrame).not.toBe(beforeScrollFrame);
+
+      testSetup.mockInput.pressEscape();
+      await flushMicrotasks(20);
+      expect(app.getState().autoscroll).toBeNull();
+
+      await testSetup.mockInput.typeText("/");
+      await flushMicrotasks(30);
+      await testSetup.renderOnce();
+      const sugFrameA = testSetup.captureCharFrame();
+      expect(sugFrameA).not.toContain("上方还有");
+      expect(sugFrameA).not.toContain("下方还有");
+      expect(sugFrameA).not.toContain("▸ /");
+
+      const borderLinesA = sugFrameA.split("\n").filter((l) => l.includes("│")).length;
+      for (let i = 0; i < 9; i++) {
+        testSetup.mockInput.pressArrow("down");
+      }
+      await flushMicrotasks(30);
+      await testSetup.renderOnce();
+      const sugFrameB = testSetup.captureCharFrame();
+      expect(sugFrameB).not.toContain("上方还有");
+      expect(sugFrameB).not.toContain("下方还有");
+      expect(sugFrameB).not.toContain("▸ /");
+      const borderLinesB = sugFrameB.split("\n").filter((l) => l.includes("│")).length;
+      expect(borderLinesB).toBe(borderLinesA);
     } finally {
       await app.dispose();
       testSetup.renderer.destroy();

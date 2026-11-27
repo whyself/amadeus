@@ -27,6 +27,14 @@ import type {
 
 export type TuiOverlayKind = "models" | "plugins" | "mind" | "mcp" | "herdr" | "scheduler";
 
+export type TuiLifecycleStage = "booting" | "ready" | "exiting";
+
+export interface TuiAutoscrollState {
+  readonly target: "main" | "herdr";
+  readonly anchorY: number;
+  readonly currentY: number;
+}
+
 export type TuiFocusLayer =
   | "composer"
   | "suggest"
@@ -96,6 +104,8 @@ export type TuiMessageItem =
       readonly callId: string;
       readonly name: string;
       readonly status: "running" | "success" | "error";
+      readonly argsSummary?: string;
+      readonly resultSummary?: string;
       readonly errorLine?: string;
     }
   | {
@@ -119,6 +129,7 @@ export type TuiMessageItem =
       readonly syncId: string;
       readonly mode: "manual" | "sealed_auto";
       readonly phase: "daydream" | "external_sync" | "completed" | "failed";
+      readonly startedAtMs: number;
       readonly batchIndex?: number;
       readonly totalBatches?: number;
       readonly processedBatches: number;
@@ -205,6 +216,13 @@ export interface TuiState {
   readonly transientFooterUntilMs: number | null;
   readonly splashDismissed: boolean;
   readonly splashDismissedAtMs: number | null;
+  readonly lifecycleStage: TuiLifecycleStage;
+  readonly hostReady: boolean;
+  readonly stageStartedAtMs: number;
+  readonly toolDetailsExpanded: boolean;
+  readonly hasSavedTheme: boolean;
+  readonly desktopNotificationsEnabled: boolean;
+  readonly autoscroll: TuiAutoscrollState | null;
 }
 
 export interface TuiFooterViewModel {
@@ -220,7 +238,7 @@ export interface TuiFooterViewModel {
 }
 
 export type TuiLocalAction =
-  | { readonly type: "set_theme"; readonly themeId: TuiThemeId }
+  | { readonly type: "set_theme"; readonly themeId: TuiThemeId; readonly persisted?: boolean }
   | { readonly type: "set_focus"; readonly layer: TuiFocusLayer }
   | { readonly type: "add_attachment"; readonly item: TuiPendingAttachment }
   | { readonly type: "remove_last_attachment" }
@@ -256,4 +274,9 @@ export type TuiLocalAction =
   | { readonly type: "set_link_confirm"; readonly confirm: TuiPendingLinkConfirm | null }
   | { readonly type: "set_transient_note"; readonly text: string | null; readonly untilMs: number | null }
   | { readonly type: "herdr_session"; readonly action: HerdrSessionAction; readonly composerEmpty?: boolean }
-  | { readonly type: "toggle_message_expand"; readonly id: string };
+  | { readonly type: "toggle_message_expand"; readonly id: string }
+  | { readonly type: "toggle_tool_details" }
+  | { readonly type: "set_lifecycle_stage"; readonly stage: TuiLifecycleStage; readonly startedAtMs: number }
+  | { readonly type: "set_host_ready"; readonly ready: boolean }
+  | { readonly type: "set_desktop_notifications"; readonly enabled: boolean }
+  | { readonly type: "set_autoscroll"; readonly autoscroll: TuiAutoscrollState | null };

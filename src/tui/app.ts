@@ -287,6 +287,7 @@ export interface CreateTuiAppOptions {
   readonly preferencesStore?: TuiPreferencesStore;
   readonly historyStore?: TuiHistoryStore;
   readonly onBeforeStartHost?: () => Promise<void> | void;
+  readonly onPrepareExit?: () => Promise<void> | void;
   readonly onExit?: () => Promise<void> | void;
 }
 
@@ -319,6 +320,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiController {
     ...(options.reducedMotion !== undefined ? { reducedMotion: options.reducedMotion } : {}),
     ...(options.initialThemeId ? { initialThemeId: options.initialThemeId } : {}),
     ...(options.onBeforeStartHost ? { onBeforeStartHost: options.onBeforeStartHost } : {}),
+    ...(options.onPrepareExit ? { onPrepareExit: options.onPrepareExit } : {}),
     ...(options.onExit ? { onExit: options.onExit } : {}),
   });
 }
