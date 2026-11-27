@@ -114,7 +114,7 @@ flowchart TB
    - 清洗器按原始 `(segment, seq)` 去重并利用 `carriedFrom` 拼接跨物理切段的完整逻辑回合，仅保留 `trustedChannels` 的已闭合回合（暂缓尚未闭合的活跃尾轮），整块剥离 `reasoning`、`toolCalls` 与 `tool_result`，日常对话原文不裁（仅对超 `12,000` 字符异常单条与超 `16,000` 字符单回合做头尾防爆裁剪）。
    - 后台 Daydream 不设 Idle 轮询定时器，仅由阶段 B 压缩 `context_relieved(action === "compacted")`、启动 `ready` / 热启用后的已封存旧段补账、以及手动 `/mind sync` / `syncNow()` 触发并进入单飞队列，不阻塞主会话对话。游标续读使用 `afterSegment: segment - 1` 再按 `seq > lastSeq` 过滤。
    - **静默进度事件 `mind.sync_progress`**：插件激活时经 `registerPluginEventSchema` 以 `subscribable: false` 声明 `mind.sync_progress`（完整载荷定义见 [types.ts](../../src/plugins/mind/types.ts) 的 `MindSyncProgressEvent`），用于向界面通道实时汇报手动整理与后台自动整理的批次进度、外部历史核对及完成/失败摘要（失败原因经确定性凭据脱敏后输出）；`manual` 模式启动即发射初始进度，`sealed_auto` 模式仅在存在待处理批次或发生异常时上报，避免空闲会话刷屏。每次激活分配独立实例标识拼入同步 ID，防止热启停复用旧进度行。
-   - 每次 `setup()` 创建独立 `AbortController` 与 SQLite 句柄并先行注册 `onDispose`；`state_changed("stopping")` 立即中止后台队列，`/mind sync` 同时监听命令 `ctx.signal` 避免卸载互等死锁，卸载等待在途提交收尾后关闭 SQLite。由应用入口显式注入 Daydream `modelProvider`。
+   - 每次 `setup()` 创建独立 `AbortController` 与 SQLite 句柄并先行注册 `onDispose`；`state_changed("stopping")` 立即中止后台队列，`/mind sync` 同时监听命令 `ctx.signal` 避免卸载互等死锁，卸载等待在途提交收尾后关闭 SQLite。由应用入口显式注入 Daydream `modelProvider`（默认经外层轻量委派代理跟随当前活跃主模型的无原生联网变体，并支持通过 `AMADEUS_MIND_MODEL_PROFILE` 显式指定固定后台档案覆写，详见 [Session Host](../architecture/session-host.md)）。
 
 5. **FTS5 历史会话索引与白名单插件事件扩展**
    - `history.sqlite` 与 `cursor.json` 解耦，在启动/热启用及每次 `compacted` 时独立扫描未入库的已封存分段并事务 upsert（键 `session:seg<N>`），删除库后重启可完整重建。

@@ -37,6 +37,13 @@ export interface ToolResultRecord extends ToolExecutionOutcome {
   readonly durationMs: number;
 }
 
+export interface ProviderReasoningState {
+  readonly protocol: string;
+  readonly modelId: string;
+  readonly endpointDigest: string;
+  readonly blocks: readonly Readonly<Record<string, unknown>>[];
+}
+
 export type LlmMessage =
   | {
       readonly role: "user";
@@ -47,6 +54,7 @@ export type LlmMessage =
       readonly role: "assistant";
       readonly content: string;
       readonly reasoning?: string;
+      readonly providerReasoning?: ProviderReasoningState;
       readonly toolCalls?: readonly ToolCallIntent[];
     }
   | {
@@ -96,6 +104,7 @@ export function totalTurnTokens(usage: LlmUsage): number {
 export type LlmStreamChunk =
   | { readonly type: "text_delta"; readonly text: string }
   | { readonly type: "reasoning_delta"; readonly text: string }
+  | { readonly type: "reasoning_opaque"; readonly block: Readonly<Record<string, unknown>> }
   | {
       readonly type: "tool_call_delta";
       readonly index: number;
@@ -115,6 +124,8 @@ export interface ModelStreamParams {
 
 export interface ModelProvider {
   readonly modelId: string;
+  readonly protocol?: string | undefined;
+  readonly endpointDigest?: string | undefined;
   stream(params: ModelStreamParams): AsyncIterable<LlmStreamChunk>;
 }
 
@@ -160,6 +171,7 @@ export type AgentLoopEvent =
 export interface TurnRecord {
   readonly assistantText: string;
   readonly reasoningText: string;
+  readonly providerReasoning?: ProviderReasoningState;
   readonly toolCalls: readonly ToolCallIntent[];
   readonly results: readonly ToolResultRecord[];
   readonly usage: LlmUsage;

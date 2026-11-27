@@ -61,6 +61,8 @@ export function withPreFirstChunkRetry(
 
   return {
     modelId: inner.modelId,
+    ...(inner.protocol !== undefined ? { protocol: inner.protocol } : {}),
+    ...(inner.endpointDigest !== undefined ? { endpointDigest: inner.endpointDigest } : {}),
     async *stream(params: ModelStreamParams): AsyncIterable<LlmStreamChunk> {
       let attempt = 0;
 

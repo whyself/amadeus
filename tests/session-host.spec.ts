@@ -1293,6 +1293,7 @@ describe("SessionHost 插件事务生命周期与默认装配闭环", () => {
           getMetrics: () => host.getMetrics(),
           listCommands: () => host.listCommands(),
           listPlugins: () => host.listPlugins(),
+          listModels: () => host.listModels(),
         },
       );
       expect(res.text).toBe("hello `/help` and /help");

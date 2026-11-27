@@ -1,5 +1,5 @@
 ---
-date: 2026-11-24
+date: 2026-11-27
 code:
   - src/runtime/types.ts
   - src/runtime/tool-registry.ts
@@ -52,7 +52,7 @@ Amadeus 的能力扩展与安全裁决底座，由四个正交且零重框架依
      - `mode: "full_access"`：自动跳过普通 `ask` 审批直接放行；静态 `deny`、`pre_tool_use` 动态 `deny` 仍具绝对否决权，且单回合强制审批 `turnPolicy.ask`（`forced: true`，见 [Session Host](./session-host.md)）仍必须走审批。
      - 审批记忆（如按工具名或按目录在单次会话内免再问）全部归属外层会话或通道组装层，不进入 `PermissionGate` 内核；凡强制审批、参数级 `argPattern` 规则或 hook 触发的 `ask`，`sessionMemoryAllowed` 为 `false`。
    - **逐工具内置 `pre_tool_use` 审查与文件域路径策略**：每个默认内置工具在插件内部绑定专属的 `pre_tool_use` 审查函数（支持外部按工具名替换自定义 Hook 或显式关闭，也可在外部继续叠加全局 `pre_tool_use` 钩子）；文件工具默认复用 `path-policy.ts` 的无强制工作区三层路径授权（Windows 下结合真实路径解析与大小写不敏感比对防 `..` 与符号链接穿越）：
-     - 敏感凭证路径（`.env`、`.ssh`、私钥、`mcp-auth.json*`、Amadeus 私密凭据目录与浏览器凭证目录）、系统目录（如 `C:\Windows`、`C:\Program Files`）与受保护只读路径（如核心记忆文件与运行期会话日志目录）永远硬 `deny`，写/移/删操作同时拦截包含受保护路径的祖先目录，在 `full_access` 模式下同样不可绕过；
+     - 敏感凭证路径（`.env`、`.ssh`、私钥、`mcp-auth.json*`、`models.yaml*` 基名硬拒及由启动入口将实际模型配置文件绝对路径注入 `extraDenyPaths`（模型配置仅由用户外部维护、运行时只读）、Amadeus 私密凭据目录与浏览器凭证目录）、系统目录（如 `C:\Windows`、`C:\Program Files`）与受保护只读路径（如核心记忆文件与运行期会话日志目录）永远硬 `deny`，写/移/删操作同时拦截包含受保护路径的祖先目录，在 `full_access` 模式下同样不可绕过；
      - 用户可选配置的常用目录白名单（`allowedRoots`）内的只读操作直接 `allow`；
      - 白名单之外的普通目录在 `default` 模式下自动升级为 `ask`，在 `full_access` 模式下放行。
      - 内置文本文件工具仅面向 UTF-8 纯文本文件，检测到二进制内容（如 NUL 字节）或超体积阈值时拒绝读写，避免损坏 `.docx` / `.pdf` / 图片等非文本文件。

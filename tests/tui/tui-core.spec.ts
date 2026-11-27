@@ -55,6 +55,7 @@ import {
 } from "../../src/tui/state/sanitize.ts";
 
 function makeHostState(overrides?: Partial<HostState>): HostState {
+  const modelId = overrides?.modelId ?? "test-model";
   return {
     sessionId: "main",
     activeSegment: 1,
@@ -64,7 +65,16 @@ function makeHostState(overrides?: Partial<HostState>): HostState {
     permissionMode: "default",
     prefixHash: null,
     pendingPrefixRefresh: null,
-    modelId: "test-model",
+    modelId,
+    activeModel: {
+      profileId: "default",
+      label: modelId,
+      modelId,
+      supportedEfforts: [],
+      contextWindow: 128_000,
+      maxOutputTokens: 4_096,
+      nativeWebSearch: false,
+    },
     pendingApprovals: [],
     tools: [],
     commands: [],

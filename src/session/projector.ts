@@ -53,7 +53,18 @@ export function requestHeaderEquals(
   a: RequestHeaderSnapshot,
   b: RequestHeaderSnapshot,
 ): boolean {
-  if (a.model !== b.model || a.prefixHash !== b.prefixHash) return false;
+  if (
+    a.model !== b.model ||
+    a.profileId !== b.profileId ||
+    a.protocol !== b.protocol ||
+    a.reasoningEffort !== b.reasoningEffort ||
+    a.endpointDigest !== b.endpointDigest ||
+    a.contextWindow !== b.contextWindow ||
+    a.maxOutputTokens !== b.maxOutputTokens ||
+    a.prefixHash !== b.prefixHash
+  ) {
+    return false;
+  }
   return JSON.stringify(a.system) === JSON.stringify(b.system) &&
     JSON.stringify(a.tools) === JSON.stringify(b.tools);
 }
@@ -294,6 +305,9 @@ function projectTaggedMessages(
             role: "assistant",
             content: ev.content,
             ...(ev.reasoning !== undefined ? { reasoning: ev.reasoning } : {}),
+            ...(ev.providerReasoning !== undefined
+              ? { providerReasoning: ev.providerReasoning }
+              : {}),
             ...(ev.toolCalls !== undefined && ev.toolCalls.length > 0
               ? { toolCalls: ev.toolCalls }
               : {}),
@@ -426,6 +440,18 @@ export function reconstructRequestAt(
     targetSeq: targetAssistantSeq,
     headerSeq: headerEvent.seq,
     model: headerEvent.header.model,
+    ...(headerEvent.header.profileId !== undefined
+      ? { profileId: headerEvent.header.profileId }
+      : {}),
+    ...(headerEvent.header.protocol !== undefined
+      ? { protocol: headerEvent.header.protocol }
+      : {}),
+    ...(headerEvent.header.reasoningEffort !== undefined
+      ? { reasoningEffort: headerEvent.header.reasoningEffort }
+      : {}),
+    ...(headerEvent.header.endpointDigest !== undefined
+      ? { endpointDigest: headerEvent.header.endpointDigest }
+      : {}),
     prefixHash: headerEvent.header.prefixHash,
     system: headerEvent.header.system,
     tools: headerEvent.header.tools,
@@ -445,6 +471,18 @@ export async function reconstructRequestAtWithImages(
     targetSeq: targetAssistantSeq,
     headerSeq: headerEvent.seq,
     model: headerEvent.header.model,
+    ...(headerEvent.header.profileId !== undefined
+      ? { profileId: headerEvent.header.profileId }
+      : {}),
+    ...(headerEvent.header.protocol !== undefined
+      ? { protocol: headerEvent.header.protocol }
+      : {}),
+    ...(headerEvent.header.reasoningEffort !== undefined
+      ? { reasoningEffort: headerEvent.header.reasoningEffort }
+      : {}),
+    ...(headerEvent.header.endpointDigest !== undefined
+      ? { endpointDigest: headerEvent.header.endpointDigest }
+      : {}),
     prefixHash: headerEvent.header.prefixHash,
     system: headerEvent.header.system,
     tools: headerEvent.header.tools,

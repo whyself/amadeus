@@ -138,6 +138,11 @@ export function arbitrateKeyPress(key: ArbiterKeyInput, ctx: ArbiterContext): Tu
     if (name === "escape") return { kind: "overlay_close" };
     if (name === "up" || name === "k") return { kind: "overlay_move", delta: -1 };
     if (name === "down" || name === "j") return { kind: "overlay_move", delta: 1 };
+    if (name === "left" || name === "h") return { kind: "overlay_action", action: "left" };
+    if (name === "right" || name === "l") {
+      if (ov.kind === "models") return { kind: "overlay_action", action: "right" };
+      if (name === "right") return { kind: "overlay_action", action: "right" };
+    }
     if (name === "tab") return { kind: "overlay_action", action: "tab" };
     if (name === "return" || name === "enter") return { kind: "overlay_action", action: "enter" };
     if (name === "space") return { kind: "overlay_action", action: "space" };

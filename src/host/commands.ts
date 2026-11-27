@@ -478,5 +478,112 @@ export function createBuiltinHostCommands(): readonly SlashCommandDefinition[] {
         };
       },
     },
+    {
+      name: "model",
+      description: "查看已配置模型档案，或热切换当前模型与思考档位。",
+      usage: "[list | reload | <profile> [effort]]",
+      mode: "control",
+      execute: async (args, ctx) => {
+        const trimmed = args.trim();
+        const active = ctx.getState().activeModel;
+        if (trimmed.length === 0 || trimmed === "list") {
+          const profiles = ctx.listModels();
+          const activeEffort = active.reasoningEffort ? ` · ${active.reasoningEffort}` : "";
+          const header = `Active model: ${active.label} (${active.profileId} / ${active.modelId}${activeEffort})`;
+          if (profiles.length === 0) {
+            return { kind: "reply", ok: true, output: header };
+          }
+          const lines = [header];
+          for (const p of profiles) {
+            const mark = p.id === active.profileId ? "*" : " ";
+            const efforts =
+              p.supportedEfforts.length > 0 ? ` efforts=[${p.supportedEfforts.join(",")}]` : "";
+            const keyFlag = p.apiKeyConfigured ? "" : " [missing-key]";
+            lines.push(
+              `${mark} ${p.id} (${p.label}) ${p.protocol} ${p.modelId} ctx=${p.contextWindow}${efforts}${keyFlag}`,
+            );
+          }
+          return { kind: "reply", ok: true, output: lines.join("\n") };
+        }
+
+        if (!ctx.trustedChannel) {
+          return {
+            kind: "reply",
+            ok: false,
+            output: 'Command "/model" mutation requires a trusted channel.',
+          };
+        }
+
+        if (trimmed === "reload") {
+          const reloaded = await ctx.reloadModels();
+          return {
+            kind: "reply",
+            ok: true,
+            output: `Reloaded ${reloaded.length} model profile(s).`,
+          };
+        }
+
+        const tokens = trimmed.split(/\s+/).filter((t) => t.length > 0);
+        if (tokens.length > 2) {
+          return {
+            kind: "reply",
+            ok: false,
+            output: "Usage: /model [list | reload | <profile> [effort]]",
+          };
+        }
+        const profileId = tokens[0]!;
+        const effort = tokens[1];
+        const result = await ctx.switchModel(profileId, effort);
+        const effortSuffix = result.next.reasoningEffort
+          ? ` (effort=${result.next.reasoningEffort})`
+          : "";
+        return {
+          kind: "reply",
+          ok: true,
+          output: `Switched model to ${result.next.label} [${result.next.profileId}]${effortSuffix}.`,
+        };
+      },
+    },
+    {
+      name: "effort",
+      description: "查看或热切换当前模型档案的思考档位。",
+      usage: "[<level>]",
+      mode: "control",
+      execute: async (args, ctx) => {
+        const trimmed = args.trim();
+        const active = ctx.getState().activeModel;
+        if (trimmed.length === 0) {
+          const supported =
+            active.supportedEfforts.length > 0
+              ? active.supportedEfforts.join(", ")
+              : "(not configurable)";
+          return {
+            kind: "reply",
+            ok: true,
+            output: `Active effort for ${active.label}: ${active.reasoningEffort ?? "default"} | supported: ${supported}`,
+          };
+        }
+        if (!ctx.trustedChannel) {
+          return {
+            kind: "reply",
+            ok: false,
+            output: 'Command "/effort" mutation requires a trusted channel.',
+          };
+        }
+        if (/\s/.test(trimmed)) {
+          return {
+            kind: "reply",
+            ok: false,
+            output: "Usage: /effort [<level>]",
+          };
+        }
+        const result = await ctx.setReasoningEffort(trimmed);
+        return {
+          kind: "reply",
+          ok: true,
+          output: `Switched reasoning effort for ${result.next.label} to ${result.next.reasoningEffort ?? "default"}.`,
+        };
+      },
+    },
   ];
 }

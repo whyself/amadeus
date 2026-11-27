@@ -8,6 +8,7 @@ code:
   - src/host/types.ts
   - src/runtime/types.ts
   - src/index.ts
+  - scripts/model-assembly.ts
   - scripts/tui.ts
   - scripts/chat.ts
 ---
@@ -70,7 +71,7 @@ flowchart TB
    - 装配层在构造插件时显式传入当前主力模型已启用的原生联网能力 `{ webSearch, webFetch }` 与冲突策略 `conflictPolicy`（默认 `"yield_to_native"`）：
      - **`yield_to_native`（默认）**：按能力项精确避让——主模型已开启原生搜索则不注册 `ds_web_search`，主模型已开启原生读网页则不注册 `ds_web_fetch`。若模型仅开启云端搜索但未开启云端读网页，插件仅补齐 `ds_web_fetch`；若模型两者均已开启，插件保持零工具静默，避免工具重复与二次计费。
      - **`force_plugin`（显式覆写）**：由插件接管搜索与抓取服务；装配层在该模式下不向模型重复声明对应原生云端工具，确保全链路搜索与抓取过程均以本地工具形式执行并记录。
-   - 激活完成后工具注册表在本次会话运行期内保持字典序稳定，保护 KV-Cache 前缀命中率。
+   - 激活完成后工具注册表在本次会话运行期内保持字典序稳定，保护 KV-Cache 前缀命中率；当主会话运行期热切换模型导致原生联网能力变化时，由外层装配层经 [Session Host](../architecture/session-host.md) 同边界协同回调在单一调度槽内完成本插件重绑并同步标记前缀刷新。
 
 ### 工具契约（抽屉 2 静态直挂）
 

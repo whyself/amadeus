@@ -6,13 +6,10 @@ import process from "node:process";
 import {
   createBrowserPluginWithHandle,
   createDefaultSessionHost,
-  createDsWebToolsPluginWithHandle,
   createHerdrPluginWithHandle,
   createMcpPluginWithHandle,
   createMindPluginWithHandle,
-  createModelProvider,
   createSchedulerPluginWithHandle,
-  DS_WEB_SEARCH_TOOL_NAME,
   FileMcpTokenStore,
   getMemoryPath,
   getRuntimeDir,
@@ -25,16 +22,12 @@ import {
 } from "../src/index.ts";
 import type {
   DsWebToolsConflictPolicy,
-  DsWebToolsPluginHandle,
   HerdrPluginHandle,
   HostPlugin,
   McpPluginHandle,
   MindPluginHandle,
-  ModelProvider,
-  ModelProviderConfig,
   PathPolicyConfig,
   PermissionMode,
-  ProviderProtocol,
   SchedulerHandle,
 } from "../src/index.ts";
 import {
@@ -46,7 +39,9 @@ import {
   createTuiPortRegistry,
 } from "../src/tui/app.ts";
 import type { TuiController } from "../src/tui/control/controller.ts";
+import { createFilePreferencesStore } from "../src/tui/platform/storage.ts";
 import { openSafeExternalUrl } from "../src/tui/platform/windows.ts";
+import { assembleModelRuntime } from "./model-assembly.ts";
 
 const CORE_SYSTEM_PROMPT = [
   "你是 Amadeus，一个 Windows 原生个人助手。",
@@ -70,18 +65,6 @@ function parseBool(key: string, fallback: boolean): boolean {
   if (raw === "1" || raw === "true" || raw === "yes") return true;
   if (raw === "0" || raw === "false" || raw === "no") return false;
   throw new Error(`Invalid boolean for ${key}: "${raw}".`);
-}
-
-function parseProtocol(raw: string | undefined): ProviderProtocol {
-  const val = raw?.trim() || "openai-completions";
-  if (
-    val === "anthropic-messages" ||
-    val === "openai-completions" ||
-    val === "openai-responses"
-  ) {
-    return val;
-  }
-  throw new Error(`Invalid AMADEUS_PROTOCOL "${val}".`);
 }
 
 function parsePermissionMode(raw: string | undefined): PermissionMode {
@@ -165,95 +148,6 @@ async function persistMcpServerEnabledToFile(
     await unlink(tmpPath).catch(() => undefined);
     throw error;
   }
-}
-
-function buildProviderConfig(): {
-  readonly baseConfig: ModelProviderConfig;
-  readonly nativeConfig: ModelProviderConfig | null;
-  readonly requestedNativeWebSearch: boolean;
-  readonly contextWindow: number;
-} {
-  const protocol = parseProtocol(process.env["AMADEUS_PROTOCOL"]);
-  const baseUrl = process.env["AMADEUS_BASE_URL"]?.trim() ?? "";
-  const apiKey = process.env["AMADEUS_API_KEY"]?.trim() ?? "";
-  const modelId = process.env["AMADEUS_MODEL"]?.trim() ?? "";
-  if (!baseUrl || !apiKey || !modelId) {
-    throw new Error(
-      "Missing required environment variables: AMADEUS_BASE_URL, AMADEUS_API_KEY, AMADEUS_MODEL.",
-    );
-  }
-  const maxOutputTokens = parsePositiveInt("AMADEUS_MAX_OUTPUT_TOKENS", 4_096);
-  const contextWindow = parsePositiveInt("AMADEUS_CONTEXT_WINDOW", 128_000);
-  const requestedNativeWebSearch = parseBool("AMADEUS_NATIVE_WEB_SEARCH", false);
-
-  if (protocol === "anthropic-messages") {
-    const baseConfig: ModelProviderConfig = {
-      protocol,
-      baseUrl,
-      apiKey,
-      modelId,
-      maxOutputTokens,
-    };
-    const nativeConfig: ModelProviderConfig | null = requestedNativeWebSearch
-      ? { ...baseConfig, nativeWebSearch: true }
-      : null;
-    return {
-      baseConfig,
-      nativeConfig,
-      requestedNativeWebSearch,
-      contextWindow,
-    };
-  }
-  if (protocol === "openai-responses") {
-    const baseConfig: ModelProviderConfig = {
-      protocol,
-      baseUrl,
-      apiKey,
-      modelId,
-      maxOutputTokens,
-    };
-    const nativeConfig: ModelProviderConfig | null = requestedNativeWebSearch
-      ? { ...baseConfig, nativeWebSearch: true }
-      : null;
-    return {
-      baseConfig,
-      nativeConfig,
-      requestedNativeWebSearch,
-      contextWindow,
-    };
-  }
-  if (requestedNativeWebSearch) {
-    throw new Error(
-      'AMADEUS_NATIVE_WEB_SEARCH=true requires AMADEUS_PROTOCOL="anthropic-messages" or "openai-responses".',
-    );
-  }
-  return {
-    baseConfig: {
-      protocol,
-      baseUrl,
-      apiKey,
-      modelId,
-      maxOutputTokens,
-      sendReasoningContent: parseBool("AMADEUS_SEND_REASONING", false),
-    },
-    nativeConfig: null,
-    requestedNativeWebSearch: false,
-    contextWindow,
-  };
-}
-
-function createSwitchableNativeSearchProvider(
-  withoutNative: ModelProvider,
-  withNative: ModelProvider | null,
-  shouldUseNative: () => boolean,
-): ModelProvider {
-  return {
-    modelId: withoutNative.modelId,
-    stream(params) {
-      const target = withNative && shouldUseNative() ? withNative : withoutNative;
-      return target.stream(params);
-    },
-  };
 }
 
 function parseDataDirArg(argv: readonly string[] = process.argv.slice(2)): string | undefined {
@@ -349,12 +243,14 @@ export function resolveTuiDataPaths(options: {
 export function buildTuiPathPolicy(
   workspaceDir: string,
   paths: ResolvedTuiDataPaths,
+  modelsConfigPath?: string,
 ): PathPolicyConfig {
   const tokenDir = path.dirname(paths.mcpTokenPath);
   const isDedicatedSecretsDir = path.basename(tokenDir).toLowerCase() === "secrets";
   const extraDenyPaths = new Set<string>([
     path.join(paths.dataDir, "sessions"),
     paths.tuiDataDir,
+    ...(modelsConfigPath ? [modelsConfigPath] : []),
     paths.mcpConfigPath,
     path.join(paths.dataDir, "mcp.json"),
     paths.pluginsConfigPath,
@@ -391,6 +287,18 @@ function withBoundedTimeout(task: Promise<unknown>, timeoutMs: number): Promise<
 
 const EXIT_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"];
 
+function parseModelsConfigArg(argv: readonly string[] = process.argv.slice(2)): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--models-config" && argv[i + 1]) {
+      return argv[i + 1];
+    }
+    if (arg?.startsWith("--models-config=")) {
+      return arg.slice("--models-config=".length);
+    }
+  }
+  return undefined;
+}
 async function main(): Promise<void> {
   const dsWebEnabled = parseBool("AMADEUS_DS_WEB_TOOLS_ENABLED", true);
   const dsWebApiKey = process.env["AMADEUS_DS_WEB_TOOLS_API_KEY"]?.trim() ?? "";
@@ -404,30 +312,6 @@ async function main(): Promise<void> {
   const dsWebTimeoutMs = process.env["AMADEUS_DS_WEB_TOOLS_TIMEOUT_MS"]?.trim()
     ? parsePositiveInt("AMADEUS_DS_WEB_TOOLS_TIMEOUT_MS", 20_000)
     : undefined;
-
-  const {
-    baseConfig: providerConfig,
-    nativeConfig,
-    requestedNativeWebSearch,
-    contextWindow,
-  } = buildProviderConfig();
-  let dsWebHandleRef: DsWebToolsPluginHandle | null = null;
-  const isNativeWebSearchEffective = (): boolean => {
-    if (!requestedNativeWebSearch || !nativeConfig) return false;
-    const status = dsWebHandleRef?.getStatus();
-    if (status?.active && status.registeredTools.includes(DS_WEB_SEARCH_TOOL_NAME)) {
-      return false;
-    }
-    return true;
-  };
-  const providerWithoutNative = createModelProvider(providerConfig);
-  const providerWithNative = nativeConfig ? createModelProvider(nativeConfig) : null;
-  const provider = createSwitchableNativeSearchProvider(
-    providerWithoutNative,
-    providerWithNative,
-    isNativeWebSearchEffective,
-  );
-
   const workspaceDir = process.cwd();
   const dataPaths = resolveTuiDataPaths({});
   const {
@@ -444,7 +328,32 @@ async function main(): Promise<void> {
   await mkdir(sessionDir, { recursive: true });
   await mkdir(tuiDataDir, { recursive: true });
 
-  const pathPolicy = buildTuiPathPolicy(workspaceDir, dataPaths);
+  const preferencesStore = createFilePreferencesStore(tuiDataDir);
+  const savedPrefs = await preferencesStore.load();
+
+  const modelsConfigArg = parseModelsConfigArg()?.trim() || undefined;
+  const mindFixedProfileId = process.env["AMADEUS_MIND_MODEL_PROFILE"]?.trim() || undefined;
+  const modelRuntime = await assembleModelRuntime({
+    env: process.env,
+    ...(modelsConfigArg ? { configPath: path.resolve(modelsConfigArg) } : {}),
+    ...(savedPrefs.lastModelProfileId ? { preferredProfileId: savedPrefs.lastModelProfileId } : {}),
+    ...(savedPrefs.lastReasoningEffort
+      ? { preferredEffort: savedPrefs.lastReasoningEffort }
+      : {}),
+    ...(mindFixedProfileId ? { mindFixedProfileId } : {}),
+    dsWeb: {
+      enabled: dsWebEnabled,
+      apiKey: dsWebApiKey,
+      ...(dsWebBaseUrl ? { baseUrl: dsWebBaseUrl } : {}),
+      ...(dsWebTimeoutMs !== undefined ? { timeoutMs: dsWebTimeoutMs } : {}),
+      ...(dsWebLocalization ? { localization: dsWebLocalization } : {}),
+      conflictPolicy: dsWebConflictPolicy,
+      ...(dsWebAllowedDomains ? { allowedDomains: dsWebAllowedDomains } : {}),
+      ...(dsWebDenyDomains ? { denyDomains: dsWebDenyDomains } : {}),
+    },
+  });
+
+  const pathPolicy = buildTuiPathPolicy(workspaceDir, dataPaths, modelRuntime.configPath);
 
   let controllerRef: TuiController | null = null;
   const plugins: HostPlugin[] = [];
@@ -458,7 +367,7 @@ async function main(): Promise<void> {
 
   mindHandle = createMindPluginWithHandle({
     dataDir: mindDataDir,
-    modelProvider: provider,
+    modelProvider: modelRuntime.mindModelProvider,
     initialToggles: {
       injectSoul: parseBool("AMADEUS_MIND_INJECT_SOUL", true),
       injectMemory: parseBool("AMADEUS_MIND_INJECT_MEMORY", true),
@@ -540,27 +449,7 @@ async function main(): Promise<void> {
     disabledPlugins.push("scheduler");
   }
 
-  const dsWebBundle = createDsWebToolsPluginWithHandle({
-    ...(dsWebApiKey.length > 0 ? { apiKey: dsWebApiKey } : {}),
-    ...(dsWebBaseUrl ? { baseUrl: dsWebBaseUrl } : {}),
-    ...(dsWebTimeoutMs !== undefined ? { timeoutMs: dsWebTimeoutMs } : {}),
-    ...(dsWebLocalization ? { localization: dsWebLocalization } : {}),
-    conflictPolicy: dsWebConflictPolicy,
-    nativeCapabilities: {
-      webSearch: requestedNativeWebSearch,
-      webFetch: false,
-    },
-    ...(dsWebAllowedDomains || dsWebDenyDomains
-      ? {
-          policy: {
-            ...(dsWebAllowedDomains ? { allowedDomains: dsWebAllowedDomains } : {}),
-            ...(dsWebDenyDomains ? { denyDomains: dsWebDenyDomains } : {}),
-          },
-        }
-      : {}),
-  });
-  dsWebHandleRef = dsWebBundle;
-  plugins.push(dsWebBundle.plugin);
+  plugins.push(modelRuntime.dsWebBundle.plugin);
   if (!dsWebEnabled) {
     disabledPlugins.push("ds-web-tools");
   }
@@ -571,16 +460,19 @@ async function main(): Promise<void> {
     sessionId,
     sessionDir,
     workspaceDir,
-    provider,
+    provider: modelRuntime.initialProvider,
+    initialModel: modelRuntime.initialModel,
+    modelResolver: modelRuntime.modelResolver,
+    onReconcileModelSwitch: modelRuntime.onReconcileModelSwitch,
     prefixProvider: () => [{ text: CORE_SYSTEM_PROMPT }],
     permissionPolicy: { mode: permissionMode, deny: [], ask: [], allow: [] },
     pathPolicy,
     contextPressure: {
-      contextWindow,
-      maxOutputTokens: providerConfig.maxOutputTokens ?? 4_096,
+      contextWindow: modelRuntime.initialContextWindow,
+      maxOutputTokens: modelRuntime.initialMaxOutputTokens,
     },
     loopGuard: {
-      maxTotalTokens: contextWindow * 4,
+      maxTotalTokens: modelRuntime.initialContextWindow * 4,
       maxConsecutiveDuplicates: 3,
     },
     plugins,
@@ -697,6 +589,7 @@ async function main(): Promise<void> {
       host,
       ports,
       tuiDataDir,
+      preferencesStore,
       terminalStdout: process.stdout,
       reducedMotion,
       onBeforeStartHost: () => {

@@ -11,6 +11,11 @@ import type {
 } from "../core/types.ts";
 import { parseSseStream } from "./sse.ts";
 import {
+  assertNoReservedHeaderConflict,
+  assertValidReasoningEffort,
+  collectProviderSecretValues,
+  computeEndpointDigest,
+  fetchWithRedirectGuard,
   isJsonRecord,
   isRetryableHttpStatus,
   parseRetryAfterMs,
@@ -20,8 +25,11 @@ import {
   readRecord,
   readResponseErrorText,
   readString,
+  redactProviderSecrets,
   resolveApiKey,
   resolveProviderEndpoint,
+  sanitizeCredentialError,
+  sanitizeProviderThrownError,
 } from "./types.ts";
 import type { OpenAiCompletionsProviderConfig } from "./types.ts";
 
@@ -45,6 +53,8 @@ function encodeMessages(
   system: readonly SystemBlock[],
   messages: readonly LlmMessage[],
   sendReasoningContent: boolean,
+  modelId: string,
+  endpointDigest: string,
 ): readonly Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
   const systemText = encodeSystemText(system);
@@ -86,7 +96,25 @@ function encodeMessages(
           content: msg.content.length > 0 ? msg.content : null,
         };
         if (sendReasoningContent) {
-          record["reasoning_content"] = msg.reasoning ?? "";
+          let reasoningOut = "";
+          if (
+            msg.providerReasoning &&
+            msg.providerReasoning.protocol === "openai-completions" &&
+            msg.providerReasoning.modelId === modelId &&
+            msg.providerReasoning.endpointDigest === endpointDigest
+          ) {
+            const parts: string[] = [];
+            for (const block of msg.providerReasoning.blocks) {
+              if (
+                block["type"] === "completions_reasoning" &&
+                typeof block["text"] === "string"
+              ) {
+                parts.push(block["text"]);
+              }
+            }
+            reasoningOut = parts.length > 0 ? parts.join("") : (msg.reasoning ?? "");
+          }
+          record["reasoning_content"] = reasoningOut;
         }
         if (msg.toolCalls && msg.toolCalls.length > 0) {
           record["tool_calls"] = msg.toolCalls.map((call) => ({
@@ -171,57 +199,155 @@ function normalizeCompletionsUsage(usage: Record<string, unknown>): LlmUsage | n
   };
 }
 
+function resolveCompletionsReasoningConfig(config: OpenAiCompletionsProviderConfig): {
+  readonly thinkingPayload?: Readonly<Record<string, unknown>>;
+  readonly reasoningEffortPayload?: string;
+  readonly sendReasoningContent: boolean;
+} {
+  const dialect = config.reasoningDialect ?? "openai";
+  const effort =
+    config.reasoningEffort !== undefined
+      ? assertValidReasoningEffort(config.reasoningEffort)
+      : undefined;
+
+  if (dialect === "deepseek") {
+    const implicitThinkingModel =
+      effort === undefined && config.modelId.toLowerCase().includes("reasoner");
+    if (effort === "off") {
+      return {
+        thinkingPayload: { type: "disabled" },
+        sendReasoningContent: config.sendReasoningContent ?? false,
+      };
+    }
+    if (effort === undefined) {
+      if (implicitThinkingModel) {
+        if (config.temperature !== undefined) {
+          throw new Error(
+            `Invalid DeepSeek config for "${config.modelId}": temperature is not supported when thinking mode is active.`,
+          );
+        }
+        if (config.sendReasoningContent === false) {
+          throw new Error(
+            `Invalid DeepSeek config for "${config.modelId}": sendReasoningContent cannot be false when thinking mode is active.`,
+          );
+        }
+      }
+      return {
+        sendReasoningContent: config.sendReasoningContent ?? implicitThinkingModel,
+      };
+    }
+    if (config.temperature !== undefined) {
+      throw new Error(
+        `Invalid DeepSeek config for "${config.modelId}": temperature is not supported when thinking mode is enabled (effort="${effort}").`,
+      );
+    }
+    if (config.sendReasoningContent === false) {
+      throw new Error(
+        `Invalid DeepSeek config for "${config.modelId}": sendReasoningContent cannot be false when thinking mode is enabled (effort="${effort}").`,
+      );
+    }
+    return {
+      thinkingPayload: { type: "enabled" },
+      ...(effort !== "on" ? { reasoningEffortPayload: effort } : {}),
+      sendReasoningContent: config.sendReasoningContent ?? true,
+    };
+  }
+
+  if (effort === undefined) {
+    return {
+      sendReasoningContent: config.sendReasoningContent ?? false,
+    };
+  }
+  const wireEffort = effort === "off" ? "none" : effort;
+  if (wireEffort !== "none" && config.temperature !== undefined && config.temperature !== 1) {
+    throw new Error(
+      `Invalid OpenAI Completions config for "${config.modelId}": temperature (${config.temperature}) is incompatible with reasoning_effort="${wireEffort}".`,
+    );
+  }
+  return {
+    reasoningEffortPayload: wireEffort,
+    sendReasoningContent: config.sendReasoningContent ?? false,
+  };
+}
+
 export function createOpenAiCompletionsProvider(
   config: OpenAiCompletionsProviderConfig,
 ): ModelProvider {
+  assertNoReservedHeaderConflict(config.headers);
   const fetchFn = config.fetch ?? fetch;
-  const endpoint = resolveProviderEndpoint(config.baseUrl, "openai-completions");
+  const urlOpts = { allowInsecureHttp: config.allowInsecureHttp === true };
+  const endpoint = resolveProviderEndpoint(config.baseUrl, "openai-completions", urlOpts);
+  const endpointDigest = computeEndpointDigest(config.baseUrl, "openai-completions", urlOpts);
   const includeUsage = config.includeUsage ?? true;
-  const sendReasoningContent = config.sendReasoningContent ?? false;
+  const maxTokensField = config.maxTokensField ?? "max_tokens";
+  const { thinkingPayload, reasoningEffortPayload, sendReasoningContent } =
+    resolveCompletionsReasoningConfig(config);
 
   return {
     modelId: config.modelId,
+    protocol: "openai-completions",
+    endpointDigest,
     async *stream(params: ModelStreamParams): AsyncIterable<LlmStreamChunk> {
       const tools = encodeTools(params.tools);
       const body: Record<string, unknown> = {
         model: config.modelId,
         stream: true,
-        messages: encodeMessages(params.system, params.messages, sendReasoningContent),
+        messages: encodeMessages(
+          params.system,
+          params.messages,
+          sendReasoningContent,
+          config.modelId,
+          endpointDigest,
+        ),
       };
       if (includeUsage) body["stream_options"] = { include_usage: true };
       if (tools.length > 0) body["tools"] = tools;
-      if (config.maxOutputTokens !== undefined) body["max_tokens"] = config.maxOutputTokens;
+      if (config.maxOutputTokens !== undefined) body[maxTokensField] = config.maxOutputTokens;
       if (config.temperature !== undefined) body["temperature"] = config.temperature;
+      if (thinkingPayload) body["thinking"] = thinkingPayload;
+      if (reasoningEffortPayload !== undefined) body["reasoning_effort"] = reasoningEffortPayload;
 
-      const apiKey = await resolveApiKey(config.apiKey, params.signal);
+      let secrets = collectProviderSecretValues("", config.headers);
+      let apiKey: string;
+      try {
+        apiKey = await resolveApiKey(config.apiKey, params.signal);
+      } catch (error) {
+        if (params.signal.aborted) throw error;
+        throw sanitizeCredentialError(error, secrets);
+      }
+      secrets = collectProviderSecretValues(apiKey, config.headers);
 
       let response: Response;
       try {
-        response = await fetchFn(endpoint, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${apiKey}`,
-            ...config.headers,
+        response = await fetchWithRedirectGuard(
+          fetchFn,
+          endpoint,
+          {
+            method: "POST",
+            headers: {
+              ...config.headers,
+              "content-type": "application/json",
+              authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify(body),
+            signal: params.signal,
           },
-          body: JSON.stringify(body),
-          signal: params.signal,
-        });
+          "openai-completions",
+        );
       } catch (error) {
         if (params.signal.aborted) throw error;
-        throw new ProviderError(
-          `OpenAI Completions request failed: ${error instanceof Error ? error.message : String(error)}`,
-          {
-            code: "network_error",
-            protocol: "openai-completions",
-            retryable: true,
-            cause: error,
-          },
+        throw sanitizeProviderThrownError(
+          error,
+          "openai-completions",
+          secrets,
+          "OpenAI Completions request failed",
+          "network_error",
+          true,
         );
       }
 
       if (!response.ok) {
-        const detail = await readResponseErrorText(response);
+        const detail = await readResponseErrorText(response, secrets);
         const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
         throw new ProviderError(
           `OpenAI Completions HTTP ${response.status}${detail ? `: ${detail}` : ""}`,
@@ -246,83 +372,97 @@ export function createOpenAiCompletionsProvider(
       let latestUsage: LlmUsage | null = null;
       let stopReason: LlmStopReason | null = null;
       let sawAnyEvent = false;
+      let accumulatedReasoning = "";
 
-      for await (const sse of parseSseStream(response.body, params.signal)) {
-        const trimmed = sse.data.trim();
-        if (trimmed.length === 0) continue;
-        if (trimmed === "[DONE]") break;
-        sawAnyEvent = true;
+      try {
+        for await (const sse of parseSseStream(response.body, params.signal)) {
+          const trimmed = sse.data.trim();
+          if (trimmed.length === 0) continue;
+          if (trimmed === "[DONE]") break;
+          sawAnyEvent = true;
 
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(trimmed);
-        } catch (error) {
-          throw new ProviderError("Invalid JSON in OpenAI Completions SSE event.", {
-            code: "invalid_response",
-            protocol: "openai-completions",
-            retryable: false,
-            cause: error,
-          });
-        }
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(trimmed);
+          } catch {
+            throw new ProviderError("Invalid JSON in OpenAI Completions SSE event.", {
+              code: "invalid_response",
+              protocol: "openai-completions",
+              retryable: false,
+            });
+          }
 
-        if (!isJsonRecord(parsed)) continue;
+          if (!isJsonRecord(parsed)) continue;
 
-        const errObj = readRecord(parsed, "error");
-        if (errObj) {
-          const message = readString(errObj, "message") ?? "unknown stream error";
-          throw new ProviderError(`OpenAI Completions stream error: ${message}`, {
-            code: "stream_error",
-            protocol: "openai-completions",
-            retryable: false,
-          });
-        }
+          const errObj = readRecord(parsed, "error");
+          if (errObj) {
+            const rawMessage = readString(errObj, "message") ?? "unknown stream error";
+            const cleanMessage = redactProviderSecrets(rawMessage, secrets);
+            throw new ProviderError(`OpenAI Completions stream error: ${cleanMessage}`, {
+              code: "stream_error",
+              protocol: "openai-completions",
+              retryable: false,
+            });
+          }
 
-        const usageRecord = readRecord(parsed, "usage");
-        if (usageRecord) {
-          const normalized = normalizeCompletionsUsage(usageRecord);
-          if (normalized) latestUsage = normalized;
-        }
+          const usageRecord = readRecord(parsed, "usage");
+          if (usageRecord) {
+            const normalized = normalizeCompletionsUsage(usageRecord);
+            if (normalized) latestUsage = normalized;
+          }
 
-        const choices = readArray(parsed, "choices");
-        const firstChoice = choices && choices[0] && isJsonRecord(choices[0]) ? choices[0] : null;
-        if (!firstChoice) continue;
+          const choices = readArray(parsed, "choices");
+          const firstChoice = choices && choices[0] && isJsonRecord(choices[0]) ? choices[0] : null;
+          if (!firstChoice) continue;
 
-        const finishReason = readString(firstChoice, "finish_reason");
-        const mappedStop = mapCompletionsFinishReason(finishReason);
-        if (mappedStop) stopReason = mappedStop;
+          const finishReason = readString(firstChoice, "finish_reason");
+          const mappedStop = mapCompletionsFinishReason(finishReason);
+          if (mappedStop) stopReason = mappedStop;
 
-        const delta = readRecord(firstChoice, "delta");
-        if (!delta) continue;
+          const delta = readRecord(firstChoice, "delta");
+          if (!delta) continue;
 
-        const reasoning = readString(delta, "reasoning_content") ?? readString(delta, "reasoning");
-        if (reasoning && reasoning.length > 0) {
-          yield { type: "reasoning_delta", text: reasoning };
-        }
+          const reasoning = readString(delta, "reasoning_content") ?? readString(delta, "reasoning");
+          if (reasoning && reasoning.length > 0) {
+            accumulatedReasoning += reasoning;
+            yield { type: "reasoning_delta", text: reasoning };
+          }
 
-        const content = readString(delta, "content");
-        if (content && content.length > 0) {
-          yield { type: "text_delta", text: content };
-        }
+          const content = readString(delta, "content");
+          if (content && content.length > 0) {
+            yield { type: "text_delta", text: content };
+          }
 
-        const toolCalls = readArray(delta, "tool_calls");
-        if (toolCalls) {
-          for (const rawItem of toolCalls) {
-            if (!isJsonRecord(rawItem)) continue;
-            const index = readNumber(rawItem, "index");
-            if (index === undefined) continue;
-            const id = readString(rawItem, "id");
-            const fn = readRecord(rawItem, "function");
-            const name = fn ? readString(fn, "name") : undefined;
-            const argsDelta = fn ? (readString(fn, "arguments") ?? "") : "";
-            yield {
-              type: "tool_call_delta",
-              index,
-              ...(id !== undefined ? { id } : {}),
-              ...(name !== undefined ? { name } : {}),
-              argumentsDelta: argsDelta,
-            };
+          const toolCalls = readArray(delta, "tool_calls");
+          if (toolCalls) {
+            for (const rawItem of toolCalls) {
+              if (!isJsonRecord(rawItem)) continue;
+              const index = readNumber(rawItem, "index");
+              if (index === undefined) continue;
+              const id = readString(rawItem, "id");
+              const fn = readRecord(rawItem, "function");
+              const name = fn ? readString(fn, "name") : undefined;
+              const argsDelta = fn ? (readString(fn, "arguments") ?? "") : "";
+              yield {
+                type: "tool_call_delta",
+                index,
+                ...(id !== undefined ? { id } : {}),
+                ...(name !== undefined ? { name } : {}),
+                argumentsDelta: argsDelta,
+              };
+            }
           }
         }
+      } catch (error) {
+        if (params.signal.aborted) throw error;
+        throw sanitizeProviderThrownError(
+          error,
+          "openai-completions",
+          secrets,
+          "OpenAI Completions stream failed",
+          "stream_error",
+          true,
+        );
       }
 
       if (!sawAnyEvent && stopReason === null) {
@@ -331,6 +471,16 @@ export function createOpenAiCompletionsProvider(
           protocol: "openai-completions",
           retryable: true,
         });
+      }
+
+      if (accumulatedReasoning.length > 0) {
+        yield {
+          type: "reasoning_opaque",
+          block: {
+            type: "completions_reasoning",
+            text: accumulatedReasoning,
+          },
+        };
       }
 
       if (latestUsage) {

@@ -3,6 +3,7 @@ import type {
   LlmMessage,
   LlmStopReason,
   LlmUsage,
+  ProviderReasoningState,
   SystemBlock,
   ToolCallIntent,
   ToolSchema,
@@ -32,6 +33,12 @@ export type RequestHeaderReason = "initial" | "resume" | "change";
 
 export interface RequestHeaderSnapshot {
   readonly model: string;
+  readonly profileId?: string;
+  readonly protocol?: string;
+  readonly reasoningEffort?: string;
+  readonly endpointDigest?: string;
+  readonly contextWindow?: number;
+  readonly maxOutputTokens?: number;
   readonly prefixHash: string;
   readonly system: readonly SystemBlock[];
   readonly tools: readonly ToolSchema[];
@@ -110,6 +117,7 @@ export type SessionEventPayload =
       readonly type: "assistant_message";
       readonly content: string;
       readonly reasoning?: string;
+      readonly providerReasoning?: ProviderReasoningState;
       readonly toolCalls?: readonly ToolCallIntent[];
       readonly stopReason: LlmStopReason;
     }
@@ -190,6 +198,10 @@ export interface ReconstructedRequest {
   readonly targetSeq: number;
   readonly headerSeq: number;
   readonly model: string;
+  readonly profileId?: string;
+  readonly protocol?: string;
+  readonly reasoningEffort?: string;
+  readonly endpointDigest?: string;
   readonly prefixHash: string;
   readonly system: readonly SystemBlock[];
   readonly tools: readonly ToolSchema[];

@@ -169,11 +169,24 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
       return;
     }
 
+    const providerReasoning =
+      turn.opaqueReasoningBlocks.length > 0 &&
+      deps.provider.protocol &&
+      deps.provider.endpointDigest
+        ? {
+            protocol: deps.provider.protocol,
+            modelId: deps.provider.modelId,
+            endpointDigest: deps.provider.endpointDigest,
+            blocks: turn.opaqueReasoningBlocks,
+          }
+        : undefined;
+
     if (turn.toolCalls.length === 0) {
       const finalStopReason = turn.stopReason === "max_tokens" ? "max_tokens" : "stop";
       await deps.appendTurn({
         assistantText: turn.assistantText,
         reasoningText: turn.reasoningText,
+        ...(providerReasoning ? { providerReasoning } : {}),
         toolCalls: [],
         results: [],
         usage: turn.usage,
@@ -221,6 +234,7 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
     await deps.appendTurn({
       assistantText: turn.assistantText,
       reasoningText: turn.reasoningText,
+      ...(providerReasoning ? { providerReasoning } : {}),
       toolCalls: turn.toolCalls,
       results,
       usage: turn.usage,

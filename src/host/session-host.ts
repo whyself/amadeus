@@ -2,15 +2,28 @@ import path from "node:path";
 import {
   CompactionWriteError,
   computePressureBudgets,
+  planToolClearing,
   relieveContextPressure,
 } from "../context/compaction.ts";
-import type { PressureReliefResult } from "../context/compaction.ts";
+import type { ContextPressureConfig, PressureReliefResult } from "../context/compaction.ts";
 import { createContextEnginePlugin } from "../context/plugin.ts";
 import { assemblePrompt, formatIsoDate, freezePrefix } from "../context/prefix.ts";
 import type { FrozenPrefix } from "../context/prefix.ts";
+import { estimateMessageTokens, estimateTokens } from "../context/tokens.ts";
 import { runAgentLoop } from "../core/agent-loop.ts";
 import { totalInputTokens } from "../core/types.ts";
-import type { AgentLoopEvent, JsonSchemaObject, SystemBlock, TurnRecord } from "../core/types.ts";
+import type {
+  AgentLoopEvent,
+  JsonSchemaObject,
+  LlmMessage,
+  LoopGuardConfig,
+  ModelProvider,
+  SystemBlock,
+  ToolSchema,
+  TurnRecord,
+} from "../core/types.ts";
+import type { ModelProfileSummary } from "../providers/models-config.ts";
+import type { ProviderProtocol, ReasoningEffort } from "../providers/types.ts";
 import { createRuntimeBridge } from "../runtime/bridge.ts";
 import { createBuiltinToolsPlugin } from "../runtime/builtin-tools.ts";
 import type { BuiltinToolsOptions } from "../runtime/builtin-tools.ts";
@@ -56,6 +69,7 @@ import {
   expandInlineCommands,
 } from "./commands.ts";
 import type {
+  ActiveModelSnapshot,
   ApprovalRequestView,
   CommandMeta,
   CommandResult,
@@ -71,6 +85,9 @@ import type {
   HostSubscription,
   JsonObject,
   JsonValue,
+  ModelSwitchOptions,
+  ModelSwitchReconcileApi,
+  ModelSwitchResult,
   PendingApprovalView,
   PluginControlOptions,
   PluginEventSchemaDefinition,
@@ -79,6 +96,7 @@ import type {
   PrefixRefreshUrgency,
   RecentFileCandidate,
   RegisteredPluginEventMeta,
+  ResolvedModelTarget,
   RunCommandOptions,
   SendMessageInput,
   SendMessageReceipt,
@@ -237,7 +255,35 @@ type QueuedPluginTask =
       settled: boolean;
     };
 
-type ScheduledTask = QueuedTurnTask | QueuedCompactTask | QueuedPluginTask;
+type QueuedModelTask =
+  | {
+      readonly kind: "model_switch";
+      readonly mode: "profile";
+      readonly profileId: string;
+      readonly effort?: ReasoningEffort;
+      readonly origin?: CommandOrigin;
+      readonly resolve: (result: ModelSwitchResult) => void;
+      readonly reject: (error: unknown) => void;
+      settled: boolean;
+    }
+  | {
+      readonly kind: "model_switch";
+      readonly mode: "effort";
+      readonly effort: ReasoningEffort;
+      readonly origin?: CommandOrigin;
+      readonly resolve: (result: ModelSwitchResult) => void;
+      readonly reject: (error: unknown) => void;
+      settled: boolean;
+    }
+  | {
+      readonly kind: "model_reload";
+      readonly origin?: CommandOrigin;
+      readonly resolve: (profiles: readonly ModelProfileSummary[]) => void;
+      readonly reject: (error: unknown) => void;
+      settled: boolean;
+    };
+
+type ScheduledTask = QueuedTurnTask | QueuedCompactTask | QueuedPluginTask | QueuedModelTask;
 
 type StagedHookEntry = {
   [K in LifecycleHookName]: {
@@ -701,19 +747,125 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
-function recoverColdInputTokens(events: readonly SessionEvent[]): number {
+function isKnownProtocol(raw: string | undefined): raw is ProviderProtocol {
+  return (
+    raw === "anthropic-messages" ||
+    raw === "openai-completions" ||
+    raw === "openai-responses"
+  );
+}
+
+function buildInitialActiveModel(config: SessionHostConfig): ActiveModelSnapshot {
+  if (config.initialModel) {
+    return deepFreeze({
+      ...config.initialModel,
+      supportedEfforts: [...config.initialModel.supportedEfforts],
+    });
+  }
+  const protocol = isKnownProtocol(config.provider.protocol) ? config.provider.protocol : undefined;
+  return deepFreeze({
+    profileId: "default",
+    label: config.provider.modelId,
+    modelId: config.provider.modelId,
+    ...(protocol ? { protocol } : {}),
+    ...(config.provider.endpointDigest ? { endpointDigest: config.provider.endpointDigest } : {}),
+    supportedEfforts: [],
+    contextWindow: config.contextPressure.contextWindow,
+    maxOutputTokens: config.contextPressure.maxOutputTokens ?? 4_096,
+    nativeWebSearch: false,
+  });
+}
+
+function activeModelEquals(a: ActiveModelSnapshot, b: ActiveModelSnapshot): boolean {
+  return (
+    a.profileId === b.profileId &&
+    a.label === b.label &&
+    a.modelId === b.modelId &&
+    a.protocol === b.protocol &&
+    a.endpointDigest === b.endpointDigest &&
+    a.reasoningEffort === b.reasoningEffort &&
+    a.contextWindow === b.contextWindow &&
+    a.maxOutputTokens === b.maxOutputTokens &&
+    a.nativeWebSearch === b.nativeWebSearch &&
+    stringArraysEqual(a.supportedEfforts, b.supportedEfforts)
+  );
+}
+
+function estimateOutboundContextTokens(ctx: {
+  readonly system: readonly SystemBlock[];
+  readonly tools: readonly ToolSchema[];
+  readonly messages: readonly LlmMessage[];
+}): number {
+  let total = 0;
+  for (const block of ctx.system) {
+    total += estimateTokens(block.text) + 4;
+  }
+  if (ctx.tools.length > 0) {
+    total += estimateTokens(JSON.stringify(ctx.tools));
+  }
+  for (const msg of ctx.messages) {
+    total += estimateMessageTokens(msg);
+  }
+  return total;
+}
+
+function recoverColdContextState(
+  events: readonly SessionEvent[],
+  activeModel: ActiveModelSnapshot,
+): { readonly lastActualInputTokens: number; readonly needsRecheck: boolean } {
+  const hasConversationEvents = events.some(
+    (ev) =>
+      ev.type === "user_message" ||
+      ev.type === "assistant_message" ||
+      ev.type === "tool_result" ||
+      ev.type === "segment_started",
+  );
+  let usageIndex = -1;
+  let recoveredTokens = 0;
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
     if (!ev) continue;
     if (ev.type === "segment_started" || ev.type === "tool_cleared_checkpoint") {
-      return 0;
+      return { lastActualInputTokens: 0, needsRecheck: hasConversationEvents };
     }
     if (ev.type === "usage_recorded") {
       if (ev.source === "compaction") continue;
-      return totalInputTokens(ev.usage);
+      usageIndex = i;
+      recoveredTokens = totalInputTokens(ev.usage);
+      break;
     }
   }
-  return 0;
+  if (usageIndex === -1) {
+    return { lastActualInputTokens: 0, needsRecheck: hasConversationEvents };
+  }
+  let matchingHeader: Extract<SessionEvent, { type: "request_header" }> | null = null;
+  for (let i = usageIndex - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev && ev.type === "request_header") {
+      matchingHeader = ev;
+      break;
+    }
+  }
+  if (!matchingHeader) {
+    return { lastActualInputTokens: recoveredTokens, needsRecheck: true };
+  }
+  const h = matchingHeader.header;
+  const sameOrigin =
+    h.model === activeModel.modelId &&
+    h.profileId !== undefined &&
+    h.profileId === activeModel.profileId &&
+    h.protocol === activeModel.protocol &&
+    h.endpointDigest === activeModel.endpointDigest;
+  const prevBudget =
+    h.contextWindow !== undefined && h.maxOutputTokens !== undefined
+      ? h.contextWindow - h.maxOutputTokens
+      : undefined;
+  const currentBudget = activeModel.contextWindow - activeModel.maxOutputTokens;
+  const budgetCompatible = prevBudget !== undefined && currentBudget >= prevBudget;
+  return {
+    lastActualInputTokens: recoveredTokens,
+    needsRecheck: !sameOrigin || !budgetCompatible,
+  };
 }
 
 function recoverLastDeliveredDate(events: readonly SessionEvent[], fallbackDate: string): string {
@@ -867,6 +1019,11 @@ export class DefaultSessionHost implements SessionHost {
   private activePluginActivationRevoker: (() => void) | null = null;
 
   private startController: AbortController | null = null;
+  private activeProvider: ModelProvider;
+  private activeModel: ActiveModelSnapshot;
+  private activeContextPressure: ContextPressureConfig;
+  private activeLoopGuard: LoopGuardConfig;
+  private needsContextBudgetRecheck = false;
   private startPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
   private stopRequested = false;
@@ -883,6 +1040,10 @@ export class DefaultSessionHost implements SessionHost {
   private eventsClosed = false;
 
   constructor(private readonly config: SessionHostConfig) {
+    this.activeProvider = config.provider;
+    this.activeContextPressure = config.contextPressure;
+    this.activeLoopGuard = config.loopGuard;
+    this.activeModel = buildInitialActiveModel(config);
     this.sessionDir = path.resolve(config.sessionDir);
     this.blobDir = path.join(this.sessionDir, "blobs");
     this.now = config.now ?? (() => new Date());
@@ -1792,14 +1953,17 @@ export class DefaultSessionHost implements SessionHost {
         if (loaded.events.length === 0 && this.store.getActiveSegment().segment === 1) {
           await this.store.append({
             type: "session_created",
-            model: this.config.provider.modelId,
+            model: this.activeProvider.modelId,
             workspace: path.resolve(this.config.workspaceDir),
           });
           this.lastActualInputTokens = 0;
+          this.needsContextBudgetRecheck = false;
           this.lastDeliveredDate = formatIsoDate(this.now());
           this.lastEmittedPluginTurnMeta = null;
         } else {
-          this.lastActualInputTokens = recoverColdInputTokens(loaded.events);
+          const cold = recoverColdContextState(loaded.events, this.activeModel);
+          this.lastActualInputTokens = cold.lastActualInputTokens;
+          this.needsContextBudgetRecheck = cold.needsRecheck;
           this.lastDeliveredDate = recoverLastDeliveredDate(
             loaded.events,
             formatIsoDate(this.now()),
@@ -2198,9 +2362,273 @@ export class DefaultSessionHost implements SessionHost {
         }
         if (next.kind === "compact") {
           await this.executeCompactTask(next);
+        } else if (next.kind === "model_switch" || next.kind === "model_reload") {
+          await this.executeModelTask(next);
         } else {
           await this.executePluginTask(next);
         }
+      }
+    }
+  }
+
+  private isHostStopping(): boolean {
+    return this.stopRequested || this.status === "stopping" || this.status === "disposed";
+  }
+
+  private async executeModelTask(task: QueuedModelTask): Promise<void> {
+    if (task.settled) return;
+    const controller = new AbortController();
+    this.activePluginController = controller;
+
+    try {
+      if (this.isHostStopping()) {
+        throw new Error("Model task cancelled because SessionHost is stopping.");
+      }
+      if (this.status === "recovery_required") {
+        throw new Error("Model task rejected because SessionHost is in recovery_required state.");
+      }
+      const resolver = this.config.modelResolver;
+      if (!resolver) {
+        throw new Error("Model hot-switching is unavailable because no modelResolver is configured.");
+      }
+
+      if (task.kind === "model_reload") {
+        const profiles = resolver.reload ? await resolver.reload() : resolver.listProfiles();
+        if (this.isHostStopping()) {
+          throw new Error("Model reload cancelled because SessionHost is stopping.");
+        }
+        const frozenProfiles = deepFreeze([...profiles]);
+        this.emitEvent({
+          type: "models_reloaded",
+          profiles: frozenProfiles,
+        });
+        if (!task.settled) {
+          task.settled = true;
+          task.resolve(frozenProfiles);
+        }
+        return;
+      }
+
+      const prevModel = this.activeModel;
+      const targetProfileId = task.mode === "effort" ? prevModel.profileId : task.profileId;
+      const requestedEffort = task.effort;
+      const target: ResolvedModelTarget = await resolver.resolve(targetProfileId, requestedEffort);
+      if (this.isHostStopping()) {
+        throw new Error("Model switch cancelled because SessionHost is stopping.");
+      }
+
+      computePressureBudgets(target.contextPressure);
+      const nextModel = deepFreeze({
+        ...target.activeModel,
+        supportedEfforts: [...target.activeModel.supportedEfforts],
+      });
+
+      const stagedReplacements: Array<{ readonly pluginName: string; readonly plugin: HostPlugin }> = [];
+      const commitHooks: Array<() => void> = [];
+      if (this.config.onReconcileModelSwitch) {
+        const reconcileApi: ModelSwitchReconcileApi = {
+          listPlugins: () => this.listPlugins(),
+          replacePlugin: (pluginName, plugin) => {
+            assertValidPluginName(pluginName);
+            if (!this.managedPlugins.has(pluginName)) {
+              throw new Error(`Cannot replace unregistered plugin "${pluginName}".`);
+            }
+            stagedReplacements.push({ pluginName, plugin });
+          },
+          onCommit: (fn) => {
+            commitHooks.push(fn);
+          },
+        };
+        await this.config.onReconcileModelSwitch(
+          { prev: prevModel, next: nextModel, target },
+          reconcileApi,
+        );
+      }
+
+      if (this.isHostStopping()) {
+        throw new Error("Model switch cancelled because SessionHost is stopping.");
+      }
+
+      const appliedReplacements: Array<{
+        readonly oldEntry: ManagedPluginEntry;
+        readonly wasActive: boolean;
+        readonly newEntry: ManagedPluginEntry;
+        impact: ActivationImpact | null;
+      }> = [];
+
+      const rollbackReplacements = async (): Promise<void> => {
+        for (let i = appliedReplacements.length - 1; i >= 0; i--) {
+          const rec = appliedReplacements[i];
+          if (!rec) continue;
+          if (rec.newEntry.active) {
+            try {
+              await this.deactivatePluginEntry(rec.newEntry);
+            } catch (err) {
+              this.reportError(`model_switch:rollback_deactivate:${rec.newEntry.name}`, err);
+            }
+          }
+          this.managedPlugins.set(rec.oldEntry.name, rec.oldEntry);
+          if (rec.wasActive && !this.stopRequested) {
+            try {
+              const restored = await this.activatePluginEntry(
+                rec.oldEntry,
+                new AbortController().signal,
+                [],
+                () => true,
+              );
+              restored.markPublished();
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              this.reportError(`model_switch:rollback_restore:${rec.oldEntry.name}`, err);
+              this.enterRecoveryRequired(
+                `Failed to restore plugin "${rec.oldEntry.name}" during model switch rollback: ${detail}`,
+              );
+            }
+          }
+        }
+      };
+
+      for (const req of stagedReplacements) {
+        for (const cmd of this.activeCommands.values()) {
+          if (!cmd.isHost && cmd.source === req.pluginName) {
+            throw new Error(
+              `Cannot switch model while plugin "${req.pluginName}" is executing an in-flight command that requires replacing it.`,
+            );
+          }
+        }
+      }
+
+      try {
+        for (const req of stagedReplacements) {
+          const oldEntry = this.managedPlugins.get(req.pluginName);
+          if (!oldEntry) {
+            throw new Error(`Plugin "${req.pluginName}" is no longer registered.`);
+          }
+          const wasActive = oldEntry.active;
+          if (wasActive) {
+            await this.deactivatePluginEntry(oldEntry);
+          }
+          const newEntry: ManagedPluginEntry = {
+            name: oldEntry.name,
+            plugin: req.plugin,
+            order: oldEntry.order,
+            enabled: oldEntry.enabled,
+            active: false,
+            activationSeq: oldEntry.activationSeq,
+            slotDisposers: [],
+            userDisposers: [],
+            revokeWrites: null,
+            closeDispose: null,
+            toolNames: [],
+            commandNames: [],
+            prefixProviderCount: 0,
+            turnMetaProviderCount: 0,
+          };
+          this.managedPlugins.set(newEntry.name, newEntry);
+          const appliedRecord: {
+            readonly oldEntry: ManagedPluginEntry;
+            readonly wasActive: boolean;
+            readonly newEntry: ManagedPluginEntry;
+            impact: ActivationImpact | null;
+          } = { oldEntry, wasActive, newEntry, impact: null };
+          appliedReplacements.push(appliedRecord);
+          if (wasActive) {
+            appliedRecord.impact = await this.activatePluginEntry(
+              newEntry,
+              controller.signal,
+              [],
+              () => true,
+            );
+          }
+        }
+
+        if (this.isHostStopping()) {
+          throw new Error("Model switch cancelled because SessionHost is stopping.");
+        }
+      } catch (reconcileError) {
+        await rollbackReplacements();
+        throw reconcileError;
+      }
+
+      const changed = !activeModelEquals(prevModel, nextModel);
+      const originChanged =
+        prevModel.modelId !== nextModel.modelId ||
+        prevModel.protocol !== nextModel.protocol ||
+        prevModel.endpointDigest !== nextModel.endpointDigest ||
+        prevModel.profileId !== nextModel.profileId;
+      const windowShrank =
+        nextModel.contextWindow - nextModel.maxOutputTokens <
+        prevModel.contextWindow - prevModel.maxOutputTokens;
+
+      this.activeProvider = target.provider;
+      this.activeModel = nextModel;
+      this.activeContextPressure = target.contextPressure;
+      if (target.loopGuard) {
+        this.activeLoopGuard = target.loopGuard;
+      }
+      if (originChanged || windowShrank) {
+        this.needsContextBudgetRecheck = true;
+      }
+
+      for (const hook of commitHooks) {
+        try {
+          hook();
+        } catch (err) {
+          this.reportError("model_switch:commit_hook", err);
+        }
+      }
+
+      const eventsToEmit: PendingEventItem[] = [];
+      for (const rec of appliedReplacements) {
+        if (rec.impact) {
+          rec.impact.markPublished();
+          if (rec.impact.touchedTools || rec.impact.touchedPrefixProviders) {
+            this.markPrefixDirty("next_turn");
+          }
+          const guard: PluginEventGuard = {
+            source: rec.newEntry.name,
+            activationSeq: rec.impact.activationSeq,
+          };
+          eventsToEmit.push({
+            event: {
+              type: "plugin_changed",
+              pluginName: rec.newEntry.name,
+              action: "loaded",
+            },
+          });
+          for (const stagedEv of rec.impact.stagedEvents) {
+            eventsToEmit.push({ event: stagedEv, pluginGuard: guard });
+          }
+        }
+      }
+      if (appliedReplacements.length > 0) {
+        this.markPrefixDirty("next_turn");
+      }
+      eventsToEmit.push({
+        event: {
+          type: "model_changed",
+          prev: prevModel,
+          next: nextModel,
+        },
+      });
+      this.emitEventsBatch(eventsToEmit);
+
+      if (!task.settled) {
+        task.settled = true;
+        task.resolve({
+          prev: prevModel,
+          next: nextModel,
+          changed,
+        });
+      }
+    } catch (error) {
+      if (!task.settled) {
+        task.settled = true;
+        task.reject(error);
+      }
+    } finally {
+      if (this.activePluginController === controller) {
+        this.activePluginController = null;
       }
     }
   }
@@ -2450,11 +2878,11 @@ export class DefaultSessionHost implements SessionHost {
       const probe = assemblePrompt(this.frozenPrefix, []);
       const result = await relieveContextPressure({
         store: this.store,
-        provider: this.config.provider,
+        provider: this.activeProvider,
         system: probe.system,
         tools: probe.tools,
         lastActualInputTokens: this.lastActualInputTokens,
-        config: this.config.contextPressure,
+        config: this.activeContextPressure,
         signal: controller.signal,
         mode: "manual",
       });
@@ -2672,6 +3100,7 @@ export class DefaultSessionHost implements SessionHost {
           getMetrics: () => this.getMetrics(),
           listCommands: () => this.listCommands(),
           listPlugins: () => this.listPlugins(),
+          listModels: () => this.listModels(),
         };
 
         const expanded = task.skipInlineExpand
@@ -2783,25 +3212,65 @@ export class DefaultSessionHost implements SessionHost {
       const attachedTriggerSignals =
         claimedTriggers.length > 0 ? claimedTriggers.map(toSystemTriggerSignal) : undefined;
 
-      try {
-        await this.store.append(
-          {
-            type: "user_message",
-            content: combinedContent,
-            channel: task.channel,
-            ...(isStandaloneTrigger ? { origin: "system_trigger" as const } : {}),
-            ...(attachedTriggerSignals !== undefined
-              ? { attachedTriggers: attachedTriggerSignals }
-              : {}),
-            ...(turnMetaLines.length > 0 ? { turnMetaLines } : {}),
-            ...(clearedPluginMeta ? { pluginTurnMetaCleared: true } : {}),
-            ...(normalizedImages.length > 0 ? { images: normalizedImages } : {}),
-            ...(normalizedAttachedPaths.length > 0
-              ? { attachedPaths: normalizedAttachedPaths }
-              : {}),
-          },
-          { ts: turnTs },
+      const pendingUserPayload = {
+        type: "user_message" as const,
+        content: combinedContent,
+        channel: task.channel,
+        ...(isStandaloneTrigger ? { origin: "system_trigger" as const } : {}),
+        ...(attachedTriggerSignals !== undefined
+          ? { attachedTriggers: attachedTriggerSignals }
+          : {}),
+        ...(turnMetaLines.length > 0 ? { turnMetaLines } : {}),
+        ...(clearedPluginMeta ? { pluginTurnMetaCleared: true } : {}),
+        ...(normalizedImages.length > 0 ? { images: normalizedImages } : {}),
+        ...(normalizedAttachedPaths.length > 0
+          ? { attachedPaths: normalizedAttachedPaths }
+          : {}),
+      };
+
+      if (this.needsContextBudgetRecheck && this.frozenPrefix) {
+        const preEvents = await this.store.loadAll();
+        const lastPreEvent = preEvents[preEvents.length - 1];
+        const syntheticUserEvent: SessionEvent = {
+          id: "precheck-user",
+          seq: (lastPreEvent?.seq ?? 0) + 1,
+          parentId: lastPreEvent?.id ?? null,
+          ts: turnTs,
+          ...pendingUserPayload,
+        };
+        const preProjected = await projectToLlmMessagesWithImages(
+          [...preEvents, syntheticUserEvent],
+          this.sessionDir,
+          this.config.maxImageBytes,
         );
+        const preAssembled = assemblePrompt(this.frozenPrefix, preProjected);
+        const preEstimate = estimateOutboundContextTokens(preAssembled);
+        const preBudget =
+          this.activeContextPressure.contextWindow -
+          (this.activeContextPressure.maxOutputTokens ?? 4_096);
+        if (preEstimate > preBudget) {
+          const clearPlan = planToolClearing(preEvents, preEstimate, this.activeContextPressure);
+          const remainingAfterClear = Math.max(0, preEstimate - clearPlan.savedTokens);
+          if (remainingAfterClear > preBudget) {
+            const detail = `Context size (~${remainingAfterClear} tokens) exceeds active model "${this.activeModel.label}" input budget (${preBudget} tokens). Switch to a larger-window model and run /compact first.`;
+            for (const entry of claimedTriggers) {
+              settleTriggerEntryOnce(entry, "failed", task.turnId, detail);
+            }
+            outcome = "failed";
+            errorMessage = detail;
+            this.emitEvent({
+              type: "error",
+              turnId: task.turnId,
+              channel: task.channel,
+              message: detail,
+            });
+            return;
+          }
+        }
+      }
+
+      try {
+        await this.store.append(pendingUserPayload, { ts: turnTs });
         triggersCommitted = true;
         for (const entry of claimedTriggers) {
           committedDeliveryIds.push(entry.deliveryId);
@@ -2865,7 +3334,7 @@ export class DefaultSessionHost implements SessionHost {
         });
       });
 
-      const getContext = this.bridge.wrapGetContext(async () => {
+      const baseGetContext = this.bridge.wrapGetContext(async () => {
         if (this.activeTurnWriteFailed || this.status === "recovery_required") {
           throw new Error(
             this.activeTurnWriteFailureMessage ?? "SessionHost is in recovery_required state.",
@@ -2876,39 +3345,92 @@ export class DefaultSessionHost implements SessionHost {
           throw new Error("SessionHost prefix is not initialized.");
         }
 
-        const triggerTokens = computePressureBudgets(this.config.contextPressure).triggerTokens;
-        if (this.lastActualInputTokens >= triggerTokens) {
+        const currentPressure = this.activeContextPressure;
+        const budgets = computePressureBudgets(currentPressure);
+        const maxInputBudget = currentPressure.contextWindow - (currentPressure.maxOutputTokens ?? 4_096);
+
+        let effectiveInputTokens = this.lastActualInputTokens;
+        let preEvents: readonly SessionEvent[] | null = null;
+        if (this.needsContextBudgetRecheck) {
+          preEvents = await this.store.loadAll();
+          const preProjected = await projectToLlmMessagesWithImages(
+            preEvents,
+            this.sessionDir,
+            this.config.maxImageBytes,
+          );
+          const preAssembled = assemblePrompt(this.frozenPrefix, preProjected);
+          const estimated = estimateOutboundContextTokens(preAssembled);
+          effectiveInputTokens = Math.max(this.lastActualInputTokens, estimated);
+        }
+
+        if (effectiveInputTokens >= budgets.triggerTokens) {
           const probe = assemblePrompt(this.frozenPrefix, []);
           this.setStatus("compacting");
           try {
-            const relief = await relieveContextPressure({
-              store: this.store,
-              provider: this.config.provider,
-              system: probe.system,
-              tools: probe.tools,
-              lastActualInputTokens: this.lastActualInputTokens,
-              config: this.config.contextPressure,
-              signal: controller.signal,
-              mode: "auto",
-            });
-            if (isEffectiveRelief(relief)) {
-              this.lastActualInputTokens = 0;
-              if (relief.action === "compacted") {
-                this.lastEmittedPluginTurnMeta = null;
-              }
-              this.emitEvent({ type: "context_relieved", result: relief });
-              if (controller.signal.aborted) {
-                wroteCheckpointOnAbort = true;
-                if (relief.action === "compacted" && this.pendingPrefixRefresh !== null) {
-                  this.boundaryPrefixRefreshPending = true;
+            if (effectiveInputTokens > maxInputBudget) {
+              const clearEvents = preEvents ?? (await this.store.loadAll());
+              const clearPlan = planToolClearing(clearEvents, effectiveInputTokens, currentPressure);
+              if (clearPlan.clearableCount > 0 && clearPlan.clearedUpToSeq > 0) {
+                if (controller.signal.aborted) {
+                  throw new DOMException("Aborted", "AbortError");
                 }
-              } else if (relief.action === "compacted" && this.pendingPrefixRefresh !== null) {
                 try {
-                  await this.refreshPrefix(controller.signal);
-                } catch (refreshError) {
-                  this.boundaryPrefixRefreshPending = true;
-                  if (!controller.signal.aborted) {
-                    this.reportError("prefix:refresh", refreshError);
+                  await this.store.append({
+                    type: "tool_cleared_checkpoint",
+                    clearedUpToSeq: clearPlan.clearedUpToSeq,
+                    minTokensToClear: budgets.minTokensToClear,
+                    protectedTools: [...budgets.protectedTools],
+                  });
+                } catch (appendErr) {
+                  const detail = appendErr instanceof Error ? appendErr.message : String(appendErr);
+                  throw new CompactionWriteError(
+                    `Failed to append tool_cleared_checkpoint: ${detail}`,
+                    appendErr,
+                  );
+                }
+                this.lastActualInputTokens = 0;
+                this.emitEvent({
+                  type: "context_relieved",
+                  result: {
+                    action: "tool_cleared",
+                    clearedUpToSeq: clearPlan.clearedUpToSeq,
+                    savedTokens: clearPlan.savedTokens,
+                  },
+                });
+                if (controller.signal.aborted) {
+                  wroteCheckpointOnAbort = true;
+                }
+              }
+            } else {
+              const relief = await relieveContextPressure({
+                store: this.store,
+                provider: this.activeProvider,
+                system: probe.system,
+                tools: probe.tools,
+                lastActualInputTokens: effectiveInputTokens,
+                config: currentPressure,
+                signal: controller.signal,
+                mode: "auto",
+              });
+              if (isEffectiveRelief(relief)) {
+                this.lastActualInputTokens = 0;
+                if (relief.action === "compacted") {
+                  this.lastEmittedPluginTurnMeta = null;
+                }
+                this.emitEvent({ type: "context_relieved", result: relief });
+                if (controller.signal.aborted) {
+                  wroteCheckpointOnAbort = true;
+                  if (relief.action === "compacted" && this.pendingPrefixRefresh !== null) {
+                    this.boundaryPrefixRefreshPending = true;
+                  }
+                } else if (relief.action === "compacted" && this.pendingPrefixRefresh !== null) {
+                  try {
+                    await this.refreshPrefix(controller.signal);
+                  } catch (refreshError) {
+                    this.boundaryPrefixRefreshPending = true;
+                    if (!controller.signal.aborted) {
+                      this.reportError("prefix:refresh", refreshError);
+                    }
                   }
                 }
               }
@@ -2933,8 +3455,34 @@ export class DefaultSessionHost implements SessionHost {
 
         await this.ensurePrefixFreshForModelCall(controller.signal, { includeNextTurn: false });
         const events = await this.store.loadAll();
+        const projected = await projectToLlmMessagesWithImages(
+          events,
+          this.sessionDir,
+          this.config.maxImageBytes,
+        );
+        const assembled = assemblePrompt(this.frozenPrefix, projected);
+
+        if (this.needsContextBudgetRecheck) {
+          const postEstimate = estimateOutboundContextTokens(assembled);
+          if (postEstimate > maxInputBudget) {
+            throw new Error(
+              `Context size (~${postEstimate} tokens) exceeds active model "${this.activeModel.label}" input budget (${maxInputBudget} tokens). Switch to a larger-window model and run /compact first.`,
+            );
+          }
+        }
+
         const nextHeader: RequestHeaderSnapshot = {
-          model: this.config.provider.modelId,
+          model: this.activeProvider.modelId,
+          ...(this.activeModel.profileId ? { profileId: this.activeModel.profileId } : {}),
+          ...(this.activeModel.protocol ? { protocol: this.activeModel.protocol } : {}),
+          ...(this.activeModel.reasoningEffort
+            ? { reasoningEffort: this.activeModel.reasoningEffort }
+            : {}),
+          ...(this.activeModel.endpointDigest
+            ? { endpointDigest: this.activeModel.endpointDigest }
+            : {}),
+          contextWindow: this.activeModel.contextWindow,
+          maxOutputTokens: this.activeModel.maxOutputTokens,
           prefixHash: this.frozenPrefix.prefixHash,
           system: this.frozenPrefix.systemBlocks,
           tools: this.frozenPrefix.stableTools,
@@ -2965,16 +3513,27 @@ export class DefaultSessionHost implements SessionHost {
           }
         }
 
-        const projected = await projectToLlmMessagesWithImages(
-          events,
-          this.sessionDir,
-          this.config.maxImageBytes,
-        );
-        return assemblePrompt(this.frozenPrefix, projected);
+        return assembled;
       });
 
+      const getContext = async () => {
+        const finalCtx = await baseGetContext();
+        if (this.needsContextBudgetRecheck) {
+          const maxInputBudget =
+            this.activeContextPressure.contextWindow -
+            (this.activeContextPressure.maxOutputTokens ?? 4_096);
+          const finalEstimate = estimateOutboundContextTokens(finalCtx);
+          if (finalEstimate > maxInputBudget) {
+            throw new Error(
+              `Context size (~${finalEstimate} tokens) exceeds active model "${this.activeModel.label}" input budget (${maxInputBudget} tokens). Switch to a larger-window model and run /compact first.`,
+            );
+          }
+        }
+        return finalCtx;
+      };
+
       await runAgentLoop({
-        provider: this.config.provider,
+        provider: this.activeProvider,
         getContext,
         executeTool: turnExecuteTool,
         isConcurrencySafe: this.bridge.isConcurrencySafe,
@@ -2988,6 +3547,7 @@ export class DefaultSessionHost implements SessionHost {
           try {
             await this.store.appendTurn(turn);
             this.lastActualInputTokens = totalInputTokens(turn.usage);
+            this.needsContextBudgetRecheck = false;
             this.lastDeliveredDate = userMessageDate;
           } catch (writeError) {
             this.activeTurnWriteFailed = true;
@@ -2997,7 +3557,7 @@ export class DefaultSessionHost implements SessionHost {
             throw writeError;
           }
         },
-        guard: this.config.loopGuard,
+        guard: this.activeLoopGuard,
         signal: controller.signal,
       });
 
@@ -3521,6 +4081,10 @@ export class DefaultSessionHost implements SessionHost {
               assertCommandActive();
               return this.listPlugins();
             },
+            listModels: () => {
+              assertCommandActive();
+              return this.listModels();
+            },
             setPermissionMode: (mode) => {
               assertCommandActive();
               this.setPermissionMode(mode, channel);
@@ -3542,6 +4106,18 @@ export class DefaultSessionHost implements SessionHost {
                 );
               }
               return this.enqueuePluginSetEnabled(pluginName, enabled, { channel }, origin);
+            },
+            switchModel: (profileId, effort) => {
+              assertCommandActive();
+              return this.enqueueModelSwitchProfile(profileId, effort, { channel }, origin);
+            },
+            setReasoningEffort: (effort) => {
+              assertCommandActive();
+              return this.enqueueModelSwitchEffort(effort, { channel }, origin);
+            },
+            reloadModels: () => {
+              assertCommandActive();
+              return this.enqueueModelReload({ channel }, origin);
             },
           };
           const outcome = await def.execute(rawArgs, ctx);
@@ -3566,6 +4142,10 @@ export class DefaultSessionHost implements SessionHost {
           listPlugins: () => {
             assertCommandActive();
             return this.listPlugins();
+          },
+          listModels: () => {
+            assertCommandActive();
+            return this.listModels();
           },
         };
         const outcome = await def.execute(rawArgs, ctx);
@@ -3747,6 +4327,135 @@ export class DefaultSessionHost implements SessionHost {
     return this.enqueuePluginSetEnabled(pluginName, enabled, options);
   }
 
+  private assertModelControlAllowed(action: string, channel: string): void {
+    if (!this.isTrustedChannel(channel)) {
+      throw new Error(`Channel "${channel}" is not allowed to call ${action}.`);
+    }
+    if (
+      this.status === "created" ||
+      this.status === "starting" ||
+      this.status === "stopping" ||
+      this.status === "recovery_required" ||
+      this.status === "disposed"
+    ) {
+      throw new Error(`Cannot ${action} while SessionHost is in status "${this.status}".`);
+    }
+    if (!this.config.modelResolver) {
+      throw new Error("Model hot-switching is unavailable because no modelResolver is configured.");
+    }
+  }
+
+  listModels(): readonly ModelProfileSummary[] {
+    if (!this.config.modelResolver) {
+      return Object.freeze([]);
+    }
+    return deepFreeze([...this.config.modelResolver.listProfiles()]);
+  }
+
+  private enqueueModelSwitchProfile(
+    profileId: string,
+    effort?: ReasoningEffort,
+    options?: ModelSwitchOptions,
+    origin?: CommandOrigin,
+  ): Promise<ModelSwitchResult> {
+    const channel = options?.channel?.trim() || "cli";
+    const trimmedId = profileId.trim();
+    const trimmedEffort = effort?.trim();
+    try {
+      this.assertModelControlAllowed("switchModel", channel);
+      if (trimmedId.length === 0) {
+        throw new Error("Model profile id must be a non-empty string.");
+      }
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return new Promise<ModelSwitchResult>((resolve, reject) => {
+      this.taskQueue.push({
+        kind: "model_switch",
+        mode: "profile",
+        profileId: trimmedId,
+        ...(trimmedEffort !== undefined && trimmedEffort.length > 0
+          ? { effort: trimmedEffort }
+          : {}),
+        ...(origin ? { origin } : {}),
+        resolve,
+        reject,
+        settled: false,
+      });
+      this.ensureDrainScheduled();
+    });
+  }
+
+  private enqueueModelSwitchEffort(
+    effort: ReasoningEffort,
+    options?: ModelSwitchOptions,
+    origin?: CommandOrigin,
+  ): Promise<ModelSwitchResult> {
+    const channel = options?.channel?.trim() || "cli";
+    const trimmedEffort = effort.trim();
+    try {
+      this.assertModelControlAllowed("setReasoningEffort", channel);
+      if (trimmedEffort.length === 0) {
+        throw new Error("Reasoning effort must be a non-empty string.");
+      }
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return new Promise<ModelSwitchResult>((resolve, reject) => {
+      this.taskQueue.push({
+        kind: "model_switch",
+        mode: "effort",
+        effort: trimmedEffort,
+        ...(origin ? { origin } : {}),
+        resolve,
+        reject,
+        settled: false,
+      });
+      this.ensureDrainScheduled();
+    });
+  }
+
+  private enqueueModelReload(
+    options?: ModelSwitchOptions,
+    origin?: CommandOrigin,
+  ): Promise<readonly ModelProfileSummary[]> {
+    const channel = options?.channel?.trim() || "cli";
+    try {
+      this.assertModelControlAllowed("reloadModels", channel);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return new Promise<readonly ModelProfileSummary[]>((resolve, reject) => {
+      this.taskQueue.push({
+        kind: "model_reload",
+        ...(origin ? { origin } : {}),
+        resolve,
+        reject,
+        settled: false,
+      });
+      this.ensureDrainScheduled();
+    });
+  }
+
+  switchModel(
+    profileId: string,
+    effort?: ReasoningEffort,
+    options?: ModelSwitchOptions,
+  ): Promise<ModelSwitchResult> {
+    return this.enqueueModelSwitchProfile(profileId, effort, options);
+  }
+
+  setReasoningEffort(
+    effort: ReasoningEffort,
+    options?: ModelSwitchOptions,
+  ): Promise<ModelSwitchResult> {
+    return this.enqueueModelSwitchEffort(effort, options);
+  }
+
+  reloadModels(options?: ModelSwitchOptions): Promise<readonly ModelProfileSummary[]> {
+    return this.enqueueModelReload(options);
+  }
+
   getState(): HostState {
     const active = this.store.getActiveSegment();
     return {
@@ -3758,7 +4467,8 @@ export class DefaultSessionHost implements SessionHost {
       prefixHash: this.frozenPrefix?.prefixHash ?? null,
       pendingPrefixRefresh: this.pendingPrefixRefresh,
       queuedTurns: this.taskQueue.filter((t) => t.kind === "turn").length,
-      modelId: this.config.provider.modelId,
+      modelId: this.activeModel.modelId,
+      activeModel: this.activeModel,
       pendingApprovals: [...this.pendingApprovals.values()].map((entry) => entry.view),
       tools: this.tools.getSchemas(),
       commands: this.commands.list(),

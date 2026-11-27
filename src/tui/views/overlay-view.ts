@@ -19,12 +19,14 @@ import {
   plainChunk,
   styledLine,
 } from "../ui/primitives.ts";
+import { renderModelPanelBody } from "./panels/model-panel.ts";
 
 export interface OverlayViewCallbacks {
   readonly onCtrlClickLink: (displayText: string, url: string) => void;
 }
 
 const OVERLAY_TITLES: Readonly<Record<TuiOverlayKind, string>> = {
+  models: "模型与思考档位 · Model",
   plugins: "插件管理",
   mind: "长期记忆 · Mind",
   mcp: "外部工具连接器 · MCP",
@@ -60,6 +62,8 @@ function getOverlayHintLine(overlay: TuiOverlayState): string {
     return "Enter 确认删除  Esc 取消";
   }
   switch (overlay.kind) {
+    case "models":
+      return "↑↓ 选择档案  ←→/Tab 选档位  Enter 切换  R 重载配置  Esc 关闭";
     case "plugins":
       return "↑↓ 选择  Space 启停  R 重载配置  Esc 关闭";
     case "mind":
@@ -164,6 +168,19 @@ export function buildOverlayRenderable(params: {
   }
 
   switch (overlay.kind) {
+    case "models": {
+      renderModelPanelBody({
+        ctx,
+        body,
+        theme,
+        activeModel: params.state.activeModel,
+        profiles: overlay.modelProfiles,
+        selectedIndex: overlay.selectedIndex,
+        selectedEffort: overlay.selectedModelEffort,
+      });
+      break;
+    }
+
     case "plugins": {
       if (params.state.plugins.length === 0) {
         body.add(

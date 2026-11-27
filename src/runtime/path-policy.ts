@@ -136,6 +136,9 @@ function checkNormalizedSensitivePath(normalized: string): string | null {
   if (base === "mcp-auth.json" || base.startsWith("mcp-auth.json.")) {
     return `Access to MCP credential file "${base}" is denied.`;
   }
+  if (base.startsWith("models.yaml")) {
+    return `Access to model profile config file "${base}" is denied.`;
+  }
   if (SENSITIVE_BASENAMES.has(base)) {
     return `Access to sensitive credential file "${base}" is denied.`;
   }

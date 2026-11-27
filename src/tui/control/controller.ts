@@ -98,6 +98,8 @@ const TUI_SLASH_COMMANDS: readonly TuiSlashCommandSpec[] = [
   },
   { name: "compact", description: "手动压缩当前上下文", group: "core" },
   { name: "back", description: "从外部助手全屏会话返回 Amadeus 主会话", group: "core" },
+  { name: "model", description: "切换模型档案与思考档位", overlay: "models", group: "panel" },
+  { name: "effort", description: "切换当前模型的思考档位", overlay: "models", group: "panel" },
   { name: "plugins", description: "打开插件管理面板", overlay: "plugins", group: "panel" },
   { name: "mind", description: "打开长期记忆面板", overlay: "mind", group: "panel" },
   { name: "mcp", description: "打开外部工具连接器面板", overlay: "mcp", group: "panel" },
@@ -418,17 +420,19 @@ export class TuiController {
       await this.host.start();
     }
 
+    const currentHostState = this.host.getState();
     const events = await this.host.getHistory();
     this.state = hydrateHistoryIntoState(
       {
         ...this.state,
-        modelId: this.host.getState().modelId,
-        hostStatus: this.host.getState().status,
-        hostQueuedTurns: this.host.getState().queuedTurns,
-        permissionMode: this.host.getState().permissionMode,
-        pendingApprovals: this.host.getState().pendingApprovals,
-        commands: this.host.getState().commands,
-        plugins: this.host.getState().plugins,
+        modelId: currentHostState.modelId,
+        activeModel: currentHostState.activeModel ?? this.state.activeModel,
+        hostStatus: currentHostState.status,
+        hostQueuedTurns: currentHostState.queuedTurns,
+        permissionMode: currentHostState.permissionMode,
+        pendingApprovals: currentHostState.pendingApprovals,
+        commands: currentHostState.commands,
+        plugins: currentHostState.plugins,
       },
       events,
     );
@@ -463,6 +467,7 @@ export class TuiController {
     }
     this.subscription?.unsubscribe();
     this.subscription = null;
+    await this.preferencesStore.flush?.().catch(() => undefined);
     this.view.destroy();
   }
 
@@ -578,6 +583,14 @@ export class TuiController {
       composerEmpty: this.view.editor.plainText.length === 0,
     });
 
+    if (event.type === "model_changed") {
+      void this.persistPreferences({
+        lastModelProfileId: event.next.profileId,
+        lastReasoningEffort: event.next.reasoningEffort ?? null,
+      });
+      const effortSuffix = event.next.reasoningEffort ? ` · ${event.next.reasoningEffort}` : "";
+      this.setTransientNote(`已切换模型：${event.next.label}${effortSuffix}`, 2_500);
+    }
     if (event.type === "plugin_event") {
       this.handlePluginSignal(event.source, event.topic);
     }
@@ -1618,9 +1631,39 @@ export class TuiController {
     });
   }
 
+  private async persistPreferences(patch: {
+    readonly themeId?: TuiThemeId;
+    readonly lastModelProfileId?: string | null;
+    readonly lastReasoningEffort?: string | null;
+  }): Promise<void> {
+    try {
+      if (this.preferencesStore.update) {
+        await this.preferencesStore.update(patch);
+        return;
+      }
+      const prev = await this.preferencesStore.load();
+      const nextTheme = patch.themeId ?? prev.themeId;
+      const nextProfile =
+        patch.lastModelProfileId === null
+          ? undefined
+          : (patch.lastModelProfileId ?? prev.lastModelProfileId);
+      const nextEffort =
+        patch.lastReasoningEffort === null
+          ? undefined
+          : (patch.lastReasoningEffort ?? prev.lastReasoningEffort);
+      await this.preferencesStore.save({
+        themeId: nextTheme,
+        ...(nextProfile !== undefined ? { lastModelProfileId: nextProfile } : {}),
+        ...(nextEffort !== undefined ? { lastReasoningEffort: nextEffort } : {}),
+      });
+    } catch {
+      void 0;
+    }
+  }
+
   private async switchTheme(themeId: TuiThemeId): Promise<void> {
     this.dispatchLocal({ type: "set_theme", themeId });
-    await this.preferencesStore.save({ themeId }).catch(() => undefined);
+    await this.persistPreferences({ themeId });
     this.setTransientNote(`已切换主题：${themeId}`, 2000);
   }
 
@@ -2090,10 +2133,45 @@ export class TuiController {
     await this.refreshOverlayData(kind);
   }
 
+  private resolveProfileEffortForOverlay(
+    profile: { readonly id: string; readonly defaultEffort?: string; readonly supportedEfforts: readonly string[] } | undefined,
+    preferredEffort?: string | null,
+  ): string | null {
+    if (!profile || profile.supportedEfforts.length === 0) return null;
+    if (preferredEffort && profile.supportedEfforts.includes(preferredEffort)) {
+      return preferredEffort;
+    }
+    if (
+      profile.id === this.state.activeModel.profileId &&
+      this.state.activeModel.reasoningEffort !== undefined &&
+      profile.supportedEfforts.includes(this.state.activeModel.reasoningEffort)
+    ) {
+      return this.state.activeModel.reasoningEffort;
+    }
+    return profile.defaultEffort ?? profile.supportedEfforts[0] ?? null;
+  }
+
   private async refreshOverlayData(kind: TuiOverlayKind): Promise<void> {
     if (this.disposed || this.state.overlay?.kind !== kind) return;
     try {
       switch (kind) {
+        case "models": {
+          const profiles = this.host.listModels();
+          const activeIdx = profiles.findIndex((p) => p.id === this.state.activeModel.profileId);
+          const selectedIndex = activeIdx >= 0 ? activeIdx : 0;
+          const selected = profiles[selectedIndex];
+          const selectedModelEffort = this.resolveProfileEffortForOverlay(selected);
+          this.dispatchLocal({
+            type: "patch_overlay",
+            patch: {
+              modelProfiles: profiles,
+              selectedIndex,
+              selectedModelEffort,
+            },
+          });
+          break;
+        }
+
         case "plugins":
           this.state = { ...this.state, plugins: this.host.listPlugins() };
           this.renderNow();
@@ -2163,7 +2241,8 @@ export class TuiController {
     const ov = this.state.overlay;
     if (!ov) return;
     let count = 0;
-    if (ov.kind === "plugins") count = this.state.plugins.length;
+    if (ov.kind === "models") count = ov.modelProfiles.length;
+    else if (ov.kind === "plugins") count = this.state.plugins.length;
     else if (ov.kind === "mind") count = 4;
     else if (ov.kind === "mcp") count = ov.mcpServers.length;
     else if (ov.kind === "herdr") count = ov.herdrOverview?.terminals.length ?? 0;
@@ -2171,6 +2250,19 @@ export class TuiController {
     if (count === 0) return;
 
     const next = (ov.selectedIndex + delta + count) % count;
+    if (ov.kind === "models") {
+      const nextProfile = ov.modelProfiles[next];
+      const nextEffort = this.resolveProfileEffortForOverlay(nextProfile);
+      this.dispatchLocal({
+        type: "patch_overlay",
+        patch: {
+          selectedIndex: next,
+          selectedModelEffort: nextEffort,
+          statusLine: null,
+        },
+      });
+      return;
+    }
     this.dispatchLocal({ type: "patch_overlay", patch: { selectedIndex: next, statusLine: null } });
   }
 
@@ -2180,6 +2272,93 @@ export class TuiController {
 
     try {
       switch (ov.kind) {
+        case "models": {
+          const profiles = ov.modelProfiles;
+          const selected = profiles[ov.selectedIndex];
+          if (action === "r") {
+            const prevSelectedId = selected?.id;
+            const prevEffort = ov.selectedModelEffort;
+            const reloaded = await this.host.reloadModels({ channel: "cli" });
+            const preservedIdx = prevSelectedId
+              ? reloaded.findIndex((p) => p.id === prevSelectedId)
+              : -1;
+            const activeIdx = reloaded.findIndex((p) => p.id === this.state.activeModel.profileId);
+            const nextIdx = preservedIdx >= 0 ? preservedIdx : activeIdx >= 0 ? activeIdx : 0;
+            const nextSelected = reloaded[nextIdx];
+            const nextEffort = this.resolveProfileEffortForOverlay(nextSelected, prevEffort);
+            this.dispatchLocal({
+              type: "patch_overlay",
+              patch: {
+                modelProfiles: reloaded,
+                selectedIndex: nextIdx,
+                selectedModelEffort: nextEffort,
+                statusLine: `已重载 ${reloaded.length} 个模型档案`,
+              },
+            });
+            break;
+          }
+          if (!selected) break;
+          if (action === "left" || action === "right" || action === "tab") {
+            const efforts = selected.supportedEfforts;
+            if (efforts.length === 0) {
+              this.dispatchLocal({
+                type: "patch_overlay",
+                patch: { statusLine: `${selected.label} 不支持调节思考档位` },
+              });
+              break;
+            }
+            const curIdx = ov.selectedModelEffort ? efforts.indexOf(ov.selectedModelEffort) : -1;
+            const step = action === "left" ? -1 : 1;
+            const nextIdx =
+              curIdx === -1 ? 0 : (curIdx + step + efforts.length) % efforts.length;
+            this.dispatchLocal({
+              type: "patch_overlay",
+              patch: {
+                selectedModelEffort: efforts[nextIdx] ?? null,
+                statusLine: null,
+              },
+            });
+          } else if (action === "enter" || action === "space") {
+            if (!selected.apiKeyConfigured) {
+              const missing =
+                selected.missingEnvVars.length > 0
+                  ? `（缺少 ${selected.missingEnvVars.join(", ")}）`
+                  : "";
+              this.dispatchLocal({
+                type: "patch_overlay",
+                patch: { statusLine: `无法切换：${selected.label} 未配置密钥${missing}` },
+              });
+              break;
+            }
+            const chosenEffort =
+              selected.supportedEfforts.length > 0
+                ? (ov.selectedModelEffort ?? selected.defaultEffort)
+                : undefined;
+            const wasBusy = isHostBusy(this.state);
+            const switchPromise = this.host.switchModel(selected.id, chosenEffort, {
+              channel: "cli",
+            });
+            if (wasBusy) {
+              this.dispatchLocal({ type: "close_overlay" });
+              this.setTransientNote(
+                `模型切换已排队（${selected.label}${chosenEffort ? ` · ${chosenEffort}` : ""}），将在当前回合结束后生效`,
+                3_000,
+              );
+              switchPromise.catch((err) => {
+                this.dispatchLocal({
+                  type: "append_error",
+                  summary: err instanceof Error ? err.message : String(err),
+                  nowMs: this.clock.now(),
+                });
+              });
+            } else {
+              await switchPromise;
+              this.dispatchLocal({ type: "close_overlay" });
+            }
+          }
+          break;
+        }
+
         case "plugins": {
           const plugin = this.state.plugins[ov.selectedIndex];
           const control = this.ports.getPluginControl();

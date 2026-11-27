@@ -9,6 +9,8 @@ import type {
   SystemBlock,
   ToolSchema,
 } from "../core/types.ts";
+import type { ModelProfileSummary } from "../providers/models-config.ts";
+import type { ProviderProtocol, ReasoningEffort } from "../providers/types.ts";
 import type {
   ApprovalResponse,
   AskRule,
@@ -195,6 +197,61 @@ export interface RunCommandOptions {
   readonly requestId?: string;
 }
 
+export interface ActiveModelSnapshot {
+  readonly profileId: string;
+  readonly label: string;
+  readonly modelId: string;
+  readonly protocol?: ProviderProtocol;
+  readonly endpointDigest?: string;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly supportedEfforts: readonly ReasoningEffort[];
+  readonly contextWindow: number;
+  readonly maxOutputTokens: number;
+  readonly nativeWebSearch: boolean;
+}
+
+export interface ResolvedModelTarget {
+  readonly activeModel: ActiveModelSnapshot;
+  readonly provider: ModelProvider;
+  readonly providerWithoutNative?: ModelProvider;
+  readonly contextPressure: ContextPressureConfig;
+  readonly loopGuard?: LoopGuardConfig;
+}
+
+export interface ModelResolver {
+  listProfiles(): readonly ModelProfileSummary[];
+  resolve(
+    profileId: string,
+    effort?: ReasoningEffort,
+  ): Promise<ResolvedModelTarget> | ResolvedModelTarget;
+  reload?(): Promise<readonly ModelProfileSummary[]>;
+}
+
+export interface ModelSwitchOptions {
+  readonly channel?: string;
+}
+
+export interface ModelSwitchResult {
+  readonly prev: ActiveModelSnapshot;
+  readonly next: ActiveModelSnapshot;
+  readonly changed: boolean;
+}
+
+export interface ModelSwitchReconcileApi {
+  listPlugins(): readonly PluginMeta[];
+  replacePlugin(pluginName: string, plugin: HostPlugin): void;
+  onCommit(fn: () => void): void;
+}
+
+export type ModelSwitchReconciler = (
+  params: {
+    readonly prev: ActiveModelSnapshot;
+    readonly next: ActiveModelSnapshot;
+    readonly target: ResolvedModelTarget;
+  },
+  api: ModelSwitchReconcileApi,
+) => Promise<void> | void;
+
 export interface ExpandCommandContext {
   readonly signal: AbortSignal;
   readonly channel: string;
@@ -203,12 +260,19 @@ export interface ExpandCommandContext {
   readonly getMetrics: () => Promise<SessionMetrics>;
   readonly listCommands: () => readonly CommandMeta[];
   readonly listPlugins: () => readonly PluginMeta[];
+  readonly listModels: () => readonly ModelProfileSummary[];
 }
 
 export interface ControlCommandContext extends ExpandCommandContext {
   readonly setPermissionMode: (mode: PermissionMode) => void;
   readonly compact: () => Promise<PressureReliefResult>;
   readonly setPluginEnabled: (pluginName: string, enabled: boolean) => Promise<boolean>;
+  readonly switchModel: (
+    profileId: string,
+    effort?: ReasoningEffort,
+  ) => Promise<ModelSwitchResult>;
+  readonly setReasoningEffort: (effort: ReasoningEffort) => Promise<ModelSwitchResult>;
+  readonly reloadModels: () => Promise<readonly ModelProfileSummary[]>;
 }
 
 export interface ControlCommandOutcome {
@@ -282,6 +346,7 @@ export interface HostState {
   readonly pendingPrefixRefresh: PrefixRefreshUrgency | null;
   readonly queuedTurns: number;
   readonly modelId: string;
+  readonly activeModel: ActiveModelSnapshot;
   readonly pendingApprovals: readonly PendingApprovalView[];
   readonly tools: readonly ToolSchema[];
   readonly commands: readonly CommandMeta[];
@@ -350,6 +415,15 @@ export type HostEvent =
       readonly action: PluginChangeAction;
     }
   | {
+      readonly type: "model_changed";
+      readonly prev: ActiveModelSnapshot;
+      readonly next: ActiveModelSnapshot;
+    }
+  | {
+      readonly type: "models_reloaded";
+      readonly profiles: readonly ModelProfileSummary[];
+    }
+  | {
       readonly type: "plugin_event";
       readonly source: string;
       readonly topic: string;
@@ -408,6 +482,9 @@ export interface SessionHostConfig {
   readonly sessionDir: string;
   readonly workspaceDir: string;
   readonly provider: ModelProvider;
+  readonly initialModel?: ActiveModelSnapshot;
+  readonly modelResolver?: ModelResolver;
+  readonly onReconcileModelSwitch?: ModelSwitchReconciler;
   readonly prefixProvider: PrefixProvider;
   readonly permissionPolicy: PermissionPolicyConfig;
   readonly pathPolicy?: PathPolicyConfig;
@@ -459,6 +536,18 @@ export interface SessionHost {
     enabled: boolean,
     options?: PluginControlOptions,
   ): Promise<boolean>;
+
+  listModels(): readonly ModelProfileSummary[];
+  switchModel(
+    profileId: string,
+    effort?: ReasoningEffort,
+    options?: ModelSwitchOptions,
+  ): Promise<ModelSwitchResult>;
+  setReasoningEffort(
+    effort: ReasoningEffort,
+    options?: ModelSwitchOptions,
+  ): Promise<ModelSwitchResult>;
+  reloadModels(options?: ModelSwitchOptions): Promise<readonly ModelProfileSummary[]>;
 
   listRecentFiles(
     query?: string,

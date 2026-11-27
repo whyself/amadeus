@@ -5,37 +5,105 @@ import type {
   TuiClock,
   TuiHistoryStore,
   TuiPreferences,
+  TuiPreferencesPatch,
   TuiPreferencesStore,
 } from "../ports/types.ts";
 
 async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void> {
   const dir = path.dirname(filePath);
   await mkdir(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
   await rename(tmp, filePath);
 }
 
+function parsePreferencesRecord(parsed: unknown): TuiPreferences {
+  if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+    const rec = parsed as Record<string, unknown>;
+    const themeId =
+      typeof rec["themeId"] === "string" && isTuiThemeId(rec["themeId"])
+        ? rec["themeId"]
+        : DEFAULT_TUI_THEME_ID;
+    const lastModelProfileId =
+      typeof rec["lastModelProfileId"] === "string" && rec["lastModelProfileId"].trim().length > 0
+        ? rec["lastModelProfileId"].trim()
+        : undefined;
+    const lastReasoningEffort =
+      typeof rec["lastReasoningEffort"] === "string" && rec["lastReasoningEffort"].trim().length > 0
+        ? rec["lastReasoningEffort"].trim()
+        : undefined;
+    return {
+      themeId,
+      ...(lastModelProfileId !== undefined ? { lastModelProfileId } : {}),
+      ...(lastReasoningEffort !== undefined ? { lastReasoningEffort } : {}),
+    };
+  }
+  return { themeId: DEFAULT_TUI_THEME_ID };
+}
+
+function mergePreferences(base: TuiPreferences, patch: TuiPreferencesPatch): TuiPreferences {
+  const themeId = patch.themeId ?? base.themeId;
+  const lastModelProfileId =
+    patch.lastModelProfileId === null
+      ? undefined
+      : (patch.lastModelProfileId ?? base.lastModelProfileId);
+  const lastReasoningEffort =
+    patch.lastReasoningEffort === null
+      ? undefined
+      : (patch.lastReasoningEffort ?? base.lastReasoningEffort);
+  return {
+    themeId,
+    ...(lastModelProfileId !== undefined ? { lastModelProfileId } : {}),
+    ...(lastReasoningEffort !== undefined ? { lastReasoningEffort } : {}),
+  };
+}
+
 export function createFilePreferencesStore(tuiDataDir: string): TuiPreferencesStore {
   const prefsPath = path.join(tuiDataDir, "preferences.json");
+  let writeQueue: Promise<void> = Promise.resolve();
+  let cached: TuiPreferences | null = null;
+
+  const readFromDisk = async (): Promise<TuiPreferences> => {
+    try {
+      const raw = await readFile(prefsPath, "utf8");
+      return parsePreferencesRecord(JSON.parse(raw));
+    } catch {
+      return { themeId: DEFAULT_TUI_THEME_ID };
+    }
+  };
+
+  const enqueue = <T>(op: () => Promise<T>): Promise<T> => {
+    const next = writeQueue.then(op, op);
+    writeQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
   return {
     async load(): Promise<TuiPreferences> {
-      try {
-        const raw = await readFile(prefsPath, "utf8");
-        const parsed: unknown = JSON.parse(raw);
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          const rec = parsed as Record<string, unknown>;
-          if (typeof rec["themeId"] === "string" && isTuiThemeId(rec["themeId"])) {
-            return { themeId: rec["themeId"] };
-          }
-        }
-      } catch {
-        void 0;
-      }
-      return { themeId: DEFAULT_TUI_THEME_ID };
+      const loaded = await readFromDisk();
+      cached = loaded;
+      return loaded;
     },
-    async save(prefs: TuiPreferences): Promise<void> {
-      await writeJsonAtomic(prefsPath, prefs);
+    save(prefs: TuiPreferences): Promise<void> {
+      return enqueue(async () => {
+        cached = prefs;
+        await writeJsonAtomic(prefsPath, prefs);
+      });
+    },
+    update(patch: TuiPreferencesPatch): Promise<TuiPreferences> {
+      return enqueue(async () => {
+        const current = cached ?? (await readFromDisk());
+        const merged = mergePreferences(current, patch);
+        cached = merged;
+        await writeJsonAtomic(prefsPath, merged);
+        return merged;
+      });
+    },
+    async flush(): Promise<void> {
+      await writeQueue;
     },
   };
 }

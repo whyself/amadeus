@@ -10,6 +10,7 @@ interface MutableToolCallBuffer {
 export interface FinalizedStreamTurn {
   readonly assistantText: string;
   readonly reasoningText: string;
+  readonly opaqueReasoningBlocks: readonly Readonly<Record<string, unknown>>[];
   readonly toolCalls: readonly ToolCallIntent[];
   readonly usage: LlmUsage;
   readonly stopReason: LlmStopReason | null;
@@ -22,6 +23,7 @@ export type ParsedToolArgumentsResult =
 export class StreamAccumulator {
   private readonly textParts: string[] = [];
   private readonly reasoningParts: string[] = [];
+  private readonly opaqueReasoningBlocks: Readonly<Record<string, unknown>>[] = [];
   private readonly toolBuffers = new Map<number, MutableToolCallBuffer>();
   private usage: LlmUsage = emptyUsage();
   private stopReason: LlmStopReason | null = null;
@@ -33,6 +35,9 @@ export class StreamAccumulator {
         return;
       case "reasoning_delta":
         this.reasoningParts.push(chunk.text);
+        return;
+      case "reasoning_opaque":
+        this.opaqueReasoningBlocks.push(chunk.block);
         return;
       case "tool_call_delta": {
         let buffer = this.toolBuffers.get(chunk.index);
@@ -67,6 +72,7 @@ export class StreamAccumulator {
     return {
       assistantText: this.textParts.join(""),
       reasoningText: this.reasoningParts.join(""),
+      opaqueReasoningBlocks: [...this.opaqueReasoningBlocks],
       toolCalls,
       usage: this.usage,
       stopReason: this.stopReason,

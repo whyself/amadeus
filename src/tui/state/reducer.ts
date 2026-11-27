@@ -34,6 +34,8 @@ export function createOverlayState(kind: TuiOverlayKind, state: TuiState): TuiOv
     inputMode: null,
     inputText: "",
     statusLine: null,
+    modelProfiles: [],
+    selectedModelEffort: state.activeModel.reasoningEffort ?? null,
     mindOverview: null,
     mcpServers: [],
     mcpAuthPrompt: state.mcpAuthPrompt,
@@ -49,10 +51,20 @@ export function createInitialTuiState(params: {
   readonly themeId?: TuiThemeId;
   readonly reducedMotion?: boolean;
 }): TuiState {
+  const activeModel = params.hostState.activeModel ?? {
+    profileId: "default",
+    label: params.hostState.modelId,
+    modelId: params.hostState.modelId,
+    supportedEfforts: [],
+    contextWindow: 128_000,
+    maxOutputTokens: 4_096,
+    nativeWebSearch: false,
+  };
   return {
     themeId: params.themeId ?? DEFAULT_TUI_THEME_ID,
     reducedMotion: params.reducedMotion === true,
     modelId: params.hostState.modelId,
+    activeModel,
     hostStatus: params.hostState.status,
     hostQueuedTurns: params.hostState.queuedTurns,
     permissionMode: params.hostState.permissionMode,
@@ -342,6 +354,7 @@ export function reduceHostEvent(
     ? {
         ...state,
         modelId: latest.modelId,
+        activeModel: latest.activeModel ?? state.activeModel,
         hostStatus: latest.status,
         hostQueuedTurns: latest.queuedTurns,
         permissionMode: latest.permissionMode,
@@ -722,6 +735,35 @@ export function reduceHostEvent(
       return settledAny ? { ...base, messages: nextMessages } : base;
     }
 
+    case "model_changed":
+      return {
+        ...base,
+        modelId: event.next.modelId,
+        activeModel: event.next,
+        overlay:
+          base.overlay && base.overlay.kind === "models"
+            ? {
+                ...base.overlay,
+                selectedModelEffort: event.next.reasoningEffort ?? base.overlay.selectedModelEffort,
+              }
+            : base.overlay,
+      };
+
+    case "models_reloaded":
+      return {
+        ...base,
+        overlay:
+          base.overlay && base.overlay.kind === "models"
+            ? {
+                ...base.overlay,
+                modelProfiles: event.profiles,
+                selectedIndex: Math.min(
+                  base.overlay.selectedIndex,
+                  Math.max(0, event.profiles.length - 1),
+                ),
+              }
+            : base.overlay,
+      };
     case "prefix_refreshed":
       return base;
   }
@@ -1173,7 +1215,8 @@ export function selectFooterViewModel(state: TuiState, nowMs: number): TuiFooter
 
   return {
     brandTone: herdrMeta ? herdrMeta.brandTone : selectBrandRunTone(state),
-    modelLabel: state.modelId,
+    modelLabel: state.activeModel.label || state.modelId,
+    effortLabel: state.activeModel.reasoningEffort ?? null,
     statusSuffix,
     herdrSessionLabel,
     alertItems,

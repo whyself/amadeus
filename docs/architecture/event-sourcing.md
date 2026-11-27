@@ -51,7 +51,7 @@ Amadeus 的会话持久化底座：单主会话（默认目录 `.agent-data/sess
 
 4. **纯函数投影、常规请求重建范围与回合配对不变量**
    - **单段自包含投影**：仅读当前活跃段即可将 `segment_started.handoffSummary` 投影为交接锚点、将 `user_message.turnMetaLines` 渲染为 `<turn_meta>` 前置块、按最新 `tool_cleared_checkpoint` 折叠旧工具输出与卸载旧图片，并执行 `toolCalls`/`tool_result` 严格配对清洗。
-   - **请求重建契约范围**：`reconstructRequestAt` / `reconstructRequestAtWithImages` 针对任一条段内**原始已提交的常规 `assistant_message`**（显式拒绝带 `carriedFrom` 的抄录副本，需回到原封存段重建），结合其前序最近一条 `request_header` 与持久化事件投影还原发送给模型的 `{ model, prefixHash, system, tools, messages }`。压缩摘要请求、未落盘的失败/取消步以及 `before_llm` 钩子仅在内存中进行的临时消息改写不在单事件流重建契约范围内。
+   - **请求重建契约范围**：`reconstructRequestAt` / `reconstructRequestAtWithImages` 针对任一条段内**原始已提交的常规 `assistant_message`**（显式拒绝带 `carriedFrom` 的抄录副本，需回到原封存段重建），结合其前序最近一条 `request_header` 与持久化事件投影还原发送给模型的 `{ model, prefixHash, system, tools, messages }` 及可选脱敏模型上下文（`profileId`、`protocol`、`reasoningEffort` 与不含账密的 `endpointDigest`；兼容验读不含这些字段的历史事件，且同步覆盖带图与无图两条重建路径）。压缩摘要请求、未落盘的失败/取消步以及 `before_llm` 钩子仅在内存中进行的临时消息改写不在单事件流重建契约范围内。
 
 ## 与其他架构的关系
 

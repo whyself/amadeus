@@ -28,6 +28,7 @@ import {
   ProviderError,
   resolveDefaultDownloadDir,
   resolveDefaultMindDataDir,
+  resolveDefaultModelsConfigPath,
   sanitizeTerminalAndMetaText,
   totalInputTokens,
   validateDsWebBaseUrl,
@@ -214,6 +215,7 @@ interface EnvConfig {
   readonly baseUrl: string;
   readonly apiKey: string;
   readonly modelId: string;
+  readonly allowInsecureHttp: boolean;
   readonly sendReasoningContent: boolean;
   readonly requestedNativeWebSearch: boolean;
   readonly providerConfig: ModelProviderConfig;
@@ -417,6 +419,7 @@ function buildModelProviderConfigFromParts(parts: {
   readonly apiKey: string;
   readonly modelId: string;
   readonly maxOutputTokens: number;
+  readonly allowInsecureHttp: boolean;
   readonly sendReasoningContent: boolean;
   readonly nativeWebSearch: boolean;
 }): { readonly providerConfig: ModelProviderConfig; readonly nativeWebSearch: boolean } {
@@ -429,6 +432,7 @@ function buildModelProviderConfigFromParts(parts: {
           apiKey: parts.apiKey,
           modelId: parts.modelId,
           maxOutputTokens: parts.maxOutputTokens,
+          ...(parts.allowInsecureHttp ? { allowInsecureHttp: true } : {}),
           ...(parts.nativeWebSearch ? { nativeWebSearch: true } : {}),
         },
         nativeWebSearch: parts.nativeWebSearch,
@@ -446,6 +450,7 @@ function buildModelProviderConfigFromParts(parts: {
           apiKey: parts.apiKey,
           modelId: parts.modelId,
           maxOutputTokens: parts.maxOutputTokens,
+          ...(parts.allowInsecureHttp ? { allowInsecureHttp: true } : {}),
           sendReasoningContent: parts.sendReasoningContent,
         },
         nativeWebSearch: false,
@@ -458,6 +463,7 @@ function buildModelProviderConfigFromParts(parts: {
           apiKey: parts.apiKey,
           modelId: parts.modelId,
           maxOutputTokens: parts.maxOutputTokens,
+          ...(parts.allowInsecureHttp ? { allowInsecureHttp: true } : {}),
           ...(parts.nativeWebSearch ? { nativeWebSearch: true } : {}),
         },
         nativeWebSearch: parts.nativeWebSearch,
@@ -479,6 +485,7 @@ function resolveEffectiveEnvConfig(env: EnvConfig, pluginsConfig: CliPluginsConf
     apiKey: env.apiKey,
     modelId: env.modelId,
     maxOutputTokens: env.maxOutputTokens,
+    allowInsecureHttp: env.allowInsecureHttp,
     sendReasoningContent: env.sendReasoningContent,
     nativeWebSearch: effectiveNative,
   });
@@ -518,6 +525,7 @@ function buildProviderPair(
     apiKey: env.apiKey,
     modelId: env.modelId,
     maxOutputTokens: env.maxOutputTokens,
+    allowInsecureHttp: env.allowInsecureHttp,
     sendReasoningContent: env.sendReasoningContent,
     nativeWebSearch: false,
   });
@@ -533,6 +541,7 @@ function buildProviderPair(
           apiKey: env.apiKey,
           modelId: env.modelId,
           maxOutputTokens: env.maxOutputTokens,
+          allowInsecureHttp: env.allowInsecureHttp,
           sendReasoningContent: env.sendReasoningContent,
           nativeWebSearch: true,
         }).providerConfig,
@@ -578,6 +587,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
       ? path.join(dataDir, "secrets", "mcp-auth.json")
       : resolveDefaultMcpTokenPath());
 
+  const allowInsecureHttp = parseBooleanEnv("AMADEUS_ALLOW_INSECURE_HTTP", false);
   const requestedNativeWebSearch = parseBooleanEnv("AMADEUS_NATIVE_WEB_SEARCH", false);
   const sendReasoningContent = parseBooleanEnv("AMADEUS_SEND_REASONING", false);
   if (protocol === "openai-completions" && requestedNativeWebSearch) {
@@ -611,6 +621,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     apiKey,
     modelId,
     maxOutputTokens,
+    allowInsecureHttp,
     sendReasoningContent,
     nativeWebSearch: false,
   });
@@ -643,6 +654,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     baseUrl,
     apiKey,
     modelId,
+    allowInsecureHttp,
     sendReasoningContent,
     requestedNativeWebSearch,
     providerConfig,
@@ -1735,6 +1747,7 @@ export function buildSharedPathPolicy(
     path.join(env.dataDir, "tui"),
     path.join(env.dataDir, "mcp.json"),
     path.join(env.dataDir, "plugins.yaml"),
+    resolveDefaultModelsConfigPath(process.env),
   ]);
   const mindEntry = pluginsConfig.plugins.find((entry) => entry.id === "mind");
   const protectedMindDataDir = path.resolve(
@@ -2795,6 +2808,17 @@ async function main(): Promise<void> {
               `${ANSI_CYAN}[plugin] ${event.pluginName} ${event.action}${ANSI_RESET}\n`,
             );
             break;
+          case "model_changed": {
+            flushInlineStream();
+            const effortSuffix = event.next.reasoningEffort
+              ? ` · ${event.next.reasoningEffort}`
+              : "";
+            process.stdout.write(
+              `${ANSI_CYAN}[model] ${event.next.label} (${event.next.modelId}${effortSuffix})${ANSI_RESET}\n`,
+            );
+            break;
+          }
+          case "models_reloaded":
           case "state_changed":
           case "prefix_refreshed":
           case "command_result":

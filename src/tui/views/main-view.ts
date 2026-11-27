@@ -1306,7 +1306,8 @@ export class TuiMainView {
 
     const rightWidth = estimateDisplayWidth(rightPlainText);
     const leftBudget = Math.max(8, footerInnerWidth - rightWidth - 2);
-    const baseLeftLabel = vm.herdrSessionLabel ?? `amadeus · ${vm.modelLabel}`;
+    const effortSuffix = vm.effortLabel ? ` · ${vm.effortLabel}` : "";
+    const baseLeftLabel = vm.herdrSessionLabel ?? `amadeus · ${vm.modelLabel}${effortSuffix}`;
     const baseLeftColor = vm.herdrSessionLabel ? theme.accent : theme.inkMuted;
     const statusSuffix = vm.herdrSessionLabel ? null : vm.statusSuffix;
     const suffixText = statusSuffix ? ` · ${statusSuffix}` : "";

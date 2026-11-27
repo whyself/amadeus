@@ -215,11 +215,21 @@ export interface TuiPlatform {
 
 export interface TuiPreferences {
   readonly themeId: TuiThemeId;
+  readonly lastModelProfileId?: string;
+  readonly lastReasoningEffort?: string;
+}
+
+export interface TuiPreferencesPatch {
+  readonly themeId?: TuiThemeId;
+  readonly lastModelProfileId?: string | null;
+  readonly lastReasoningEffort?: string | null;
 }
 
 export interface TuiPreferencesStore {
   load(): Promise<TuiPreferences>;
   save(prefs: TuiPreferences): Promise<void>;
+  update?(patch: TuiPreferencesPatch): Promise<TuiPreferences>;
+  flush?(): Promise<void>;
 }
 
 export interface TuiHistoryStore {

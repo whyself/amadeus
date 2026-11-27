@@ -1,10 +1,12 @@
 import type {
+  ActiveModelSnapshot,
   CommandMeta,
   HostLifecycleStatus,
   PendingApprovalView,
   PluginMeta,
   UserAttachment,
 } from "../../host/types.ts";
+import type { ModelProfileSummary } from "../../providers/models-config.ts";
 import type { PermissionMode } from "../../runtime/types.ts";
 import type { BrandRunTone } from "../brand/logo.ts";
 import type { TuiThemeId } from "../design/tokens.ts";
@@ -23,7 +25,7 @@ import type {
   HerdrSessionState,
 } from "./herdr-session.ts";
 
-export type TuiOverlayKind = "plugins" | "mind" | "mcp" | "herdr" | "scheduler";
+export type TuiOverlayKind = "models" | "plugins" | "mind" | "mcp" | "herdr" | "scheduler";
 
 export type TuiFocusLayer =
   | "composer"
@@ -146,6 +148,8 @@ export interface TuiOverlayState {
   readonly inputMode: null | "scheduler_delete_confirm";
   readonly inputText: string;
   readonly statusLine: string | null;
+  readonly modelProfiles: readonly ModelProfileSummary[];
+  readonly selectedModelEffort: string | null;
   readonly mindOverview: MindOverviewSnapshot | null;
   readonly mcpServers: readonly McpServerSummary[];
   readonly mcpAuthPrompt: McpAuthPromptView | null;
@@ -159,6 +163,7 @@ export interface TuiState {
   readonly themeId: TuiThemeId;
   readonly reducedMotion: boolean;
   readonly modelId: string;
+  readonly activeModel: ActiveModelSnapshot;
   readonly hostStatus: HostLifecycleStatus;
   readonly hostQueuedTurns: number;
   readonly permissionMode: PermissionMode;
@@ -205,6 +210,7 @@ export interface TuiState {
 export interface TuiFooterViewModel {
   readonly brandTone: BrandRunTone;
   readonly modelLabel: string;
+  readonly effortLabel: string | null;
   readonly statusSuffix: string | null;
   readonly herdrSessionLabel: string | null;
   readonly alertItems: readonly { readonly text: string; readonly tone: "warning" | "danger" }[];

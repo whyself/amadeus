@@ -3,6 +3,7 @@ import { createTestRenderer } from "@opentui/core/testing";
 import type { PressureReliefResult } from "../../src/context/compaction.ts";
 import { emptyUsage } from "../../src/core/types.ts";
 import type {
+  ActiveModelSnapshot,
   ApprovalRequestView,
   CommandMeta,
   CommandResult,
@@ -12,6 +13,8 @@ import type {
   HostPlugin,
   HostState,
   HostSubscription,
+  ModelSwitchOptions,
+  ModelSwitchResult,
   PendingApprovalView,
   PluginMeta,
   RecentFileCandidate,
@@ -22,6 +25,8 @@ import type {
   SubscribeOptions,
   TriggerDeliveryReceipt,
 } from "../../src/host/types.ts";
+import type { ModelProfileSummary } from "../../src/providers/models-config.ts";
+import type { ReasoningEffort } from "../../src/providers/types.ts";
 import type { ApprovalResponse, PermissionMode } from "../../src/runtime/types.ts";
 import type { SessionEvent, SessionMetrics } from "../../src/session/types.ts";
 import { createTuiApp, createTuiPortRegistry } from "../../src/tui/app.ts";
@@ -147,6 +152,15 @@ class MockSessionHost implements SessionHost {
       prefixHash: null,
       pendingPrefixRefresh: null,
       modelId: this.modelId,
+      activeModel: {
+        profileId: "default",
+        label: this.modelId,
+        modelId: this.modelId,
+        supportedEfforts: [],
+        contextWindow: 128_000,
+        maxOutputTokens: 4_096,
+        nativeWebSearch: false,
+      },
       pendingApprovals: [...this.pendingApprovals],
       tools: [],
       commands: [...this.commands],
@@ -193,6 +207,35 @@ class MockSessionHost implements SessionHost {
 
   listCommands(): readonly CommandMeta[] {
     return this.commands;
+  }
+
+  listModels(): readonly ModelProfileSummary[] {
+    return [];
+  }
+
+  async switchModel(
+    profileId: string,
+    effort?: ReasoningEffort,
+    _options?: ModelSwitchOptions,
+  ): Promise<ModelSwitchResult> {
+    const prev: ActiveModelSnapshot = this.getState().activeModel;
+    const next: ActiveModelSnapshot = {
+      ...prev,
+      profileId,
+      ...(effort !== undefined ? { reasoningEffort: effort } : {}),
+    };
+    return { prev, next, changed: true };
+  }
+
+  async setReasoningEffort(
+    effort: ReasoningEffort,
+    options?: ModelSwitchOptions,
+  ): Promise<ModelSwitchResult> {
+    return this.switchModel("default", effort, options);
+  }
+
+  async reloadModels(_options?: ModelSwitchOptions): Promise<readonly ModelProfileSummary[]> {
+    return [];
   }
 
   async listRecentFiles(): Promise<readonly RecentFileCandidate[]> {

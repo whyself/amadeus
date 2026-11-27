@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  computeEndpointDigest,
   createModelProvider,
   JsonlSessionStore,
   parseRetryAfterMs,
@@ -897,6 +898,15 @@ describe("Provider + AgentLoop + JsonlSessionStore 全链路闭环", () => {
         role: "assistant" as const,
         content: "",
         reasoning: "check files first",
+        providerReasoning: {
+          protocol: "openai-completions",
+          modelId: "deepseek-reasoner",
+          endpointDigest: computeEndpointDigest(
+            "https://api.deepseek.com/v1",
+            "openai-completions",
+          ),
+          blocks: [{ type: "completions_reasoning", text: "check files first" }],
+        },
         toolCalls: [{ id: "c1", name: "lookup", argumentsJson: "{}" }],
       },
       { role: "tool" as const, callId: "c1", toolName: "lookup", content: "found", isError: false },

@@ -26,6 +26,7 @@ export type {
   LoopGuardConfig,
   ModelProvider,
   ModelStreamParams,
+  ProviderReasoningState,
   SystemBlock,
   ToolCallIntent,
   ToolExecutionOutcome,
@@ -81,30 +82,65 @@ export type {
 
 export { createAnthropicProvider } from "./providers/anthropic.ts";
 export { createModelProvider } from "./providers/factory.ts";
+export {
+  buildModelsConfigFromEnv,
+  createDelegatingModelProvider,
+  loadModelsConfig,
+  MODEL_PROFILE_ID_RE,
+  ModelProfileRegistry,
+  parseModelsConfigYaml,
+  resolveDefaultModelsConfigPath,
+  resolveEnvTemplate,
+} from "./providers/models-config.ts";
+export type {
+  LoadModelsConfigOptions,
+  ModelProfileDefinition,
+  ModelProfileSummary,
+  ParsedModelsConfig,
+  ResolvedProfileBuild,
+} from "./providers/models-config.ts";
 export { createOpenAiCompletionsProvider } from "./providers/openai-completions.ts";
 export { createOpenAiResponsesProvider } from "./providers/openai-responses.ts";
 export { DEFAULT_RETRY_POLICY, withPreFirstChunkRetry } from "./providers/retry.ts";
 export { parseSseStream } from "./providers/sse.ts";
 export type { SseEvent } from "./providers/sse.ts";
 export {
+  ANTHROPIC_ADAPTIVE_EFFORTS,
+  assertNoReservedHeaderConflict,
+  assertValidReasoningEffort,
+  collectProviderSecretValues,
+  computeEndpointDigest,
+  DEFAULT_ANTHROPIC_THINKING_BUDGETS,
+  fetchWithRedirectGuard,
+  formatSanitizedErrorMessage,
+  isLoopbackHostname,
   isRetryableHttpStatus,
+  isValidReasoningEffort,
   parseRetryAfterMs,
   ProviderError,
+  REASONING_EFFORT_RE,
+  redactProviderSecrets,
   resolveApiKey,
   resolveProviderEndpoint,
   validateBaseUrl,
 } from "./providers/types.ts";
 export type {
   AnthropicProviderConfig,
+  AnthropicThinkingMode,
   ApiKeyProvider,
   BaseProviderConfig,
   FetchLike,
   ModelProviderConfig,
+  OpenAiCompletionsMaxTokensField,
   OpenAiCompletionsProviderConfig,
+  OpenAiCompletionsReasoningDialect,
+  OpenAiReasoningSummary,
   OpenAiResponsesProviderConfig,
+  ProviderBaseUrlValidationOptions,
   ProviderErrorCode,
   ProviderErrorOptions,
   ProviderProtocol,
+  ReasoningEffort,
   RetryInternals,
   RetryPolicy,
 } from "./providers/types.ts";
@@ -259,6 +295,7 @@ export {
 } from "./host/session-host.ts";
 export type { DefaultSessionHostConfig } from "./host/session-host.ts";
 export type {
+  ActiveModelSnapshot,
   ApprovalRequestView,
   CommandMeta,
   CommandResult,
@@ -279,6 +316,11 @@ export type {
   JsonObject,
   JsonPrimitive,
   JsonValue,
+  ModelResolver,
+  ModelSwitchOptions,
+  ModelSwitchReconcileApi,
+  ModelSwitchReconciler,
+  ModelSwitchResult,
   PendingApprovalView,
   PluginChangeAction,
   PluginControlOptions,
@@ -288,6 +330,7 @@ export type {
   PrefixRefreshUrgency,
   RecentFileCandidate,
   RegisteredPluginEventMeta,
+  ResolvedModelTarget,
   RunCommandOptions,
   SendDeliveryMode,
   SendMessageInput,

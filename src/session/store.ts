@@ -251,9 +251,38 @@ function isToolSchema(value: unknown): boolean {
   );
 }
 
+function isProviderReasoningState(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value["protocol"] === "string" &&
+    typeof value["modelId"] === "string" &&
+    typeof value["endpointDigest"] === "string" &&
+    Array.isArray(value["blocks"]) &&
+    value["blocks"].every(isPlainObject)
+  );
+}
+
 function isRequestHeaderSnapshot(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
   if (typeof value["model"] !== "string" || typeof value["prefixHash"] !== "string") {
+    return false;
+  }
+  if (value["profileId"] !== undefined && typeof value["profileId"] !== "string") {
+    return false;
+  }
+  if (value["protocol"] !== undefined && typeof value["protocol"] !== "string") {
+    return false;
+  }
+  if (value["reasoningEffort"] !== undefined && typeof value["reasoningEffort"] !== "string") {
+    return false;
+  }
+  if (value["endpointDigest"] !== undefined && typeof value["endpointDigest"] !== "string") {
+    return false;
+  }
+  if (value["contextWindow"] !== undefined && !isPositiveInteger(value["contextWindow"])) {
+    return false;
+  }
+  if (value["maxOutputTokens"] !== undefined && !isPositiveInteger(value["maxOutputTokens"])) {
     return false;
   }
   if (!Array.isArray(value["system"]) || !value["system"].every(isSystemBlock)) {
@@ -365,7 +394,12 @@ function hasValidPayload(value: Record<string, unknown>, type: SessionEventPaylo
         (value["attachedPaths"] === undefined || isStringArray(value["attachedPaths"]))
       );
     case "assistant_message":
-      return typeof value["content"] === "string" && typeof value["stopReason"] === "string";
+      return (
+        typeof value["content"] === "string" &&
+        typeof value["stopReason"] === "string" &&
+        (value["providerReasoning"] === undefined ||
+          isProviderReasoningState(value["providerReasoning"]))
+      );
     case "tool_result":
       return (
         typeof value["callId"] === "string" &&
@@ -566,6 +600,16 @@ function cloneCarriedPayload(
         type: "assistant_message",
         content: ev.content,
         ...(ev.reasoning !== undefined ? { reasoning: ev.reasoning } : {}),
+        ...(ev.providerReasoning !== undefined
+          ? {
+              providerReasoning: {
+                protocol: ev.providerReasoning.protocol,
+                modelId: ev.providerReasoning.modelId,
+                endpointDigest: ev.providerReasoning.endpointDigest,
+                blocks: ev.providerReasoning.blocks.map((block) => ({ ...block })),
+              },
+            }
+          : {}),
         ...(ev.toolCalls !== undefined
           ? { toolCalls: ev.toolCalls.map((call) => ({ ...call })) }
           : {}),
@@ -851,6 +895,9 @@ export class JsonlSessionStore {
         type: "assistant_message",
         content: turn.assistantText,
         ...(turn.reasoningText.length > 0 ? { reasoning: turn.reasoningText } : {}),
+        ...(turn.providerReasoning !== undefined
+          ? { providerReasoning: turn.providerReasoning }
+          : {}),
         ...(turn.toolCalls.length > 0 ? { toolCalls: turn.toolCalls } : {}),
         stopReason: turn.stopReason,
       },

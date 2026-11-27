@@ -11,6 +11,11 @@ import type {
 } from "../core/types.ts";
 import { parseSseStream } from "./sse.ts";
 import {
+  assertNoReservedHeaderConflict,
+  assertValidReasoningEffort,
+  collectProviderSecretValues,
+  computeEndpointDigest,
+  fetchWithRedirectGuard,
   isJsonRecord,
   isRetryableHttpStatus,
   parseRetryAfterMs,
@@ -20,8 +25,12 @@ import {
   readRecord,
   readResponseErrorText,
   readString,
+  redactProviderSecrets,
   resolveApiKey,
   resolveProviderEndpoint,
+  sanitizeCredentialError,
+  sanitizeProviderThrownError,
+  sanitizeUpstreamErrorToken,
 } from "./types.ts";
 import type { OpenAiResponsesProviderConfig } from "./types.ts";
 
@@ -39,7 +48,11 @@ function encodeResponsesImagePart(image: ImageInput): Record<string, unknown> {
   };
 }
 
-function encodeInputItems(messages: readonly LlmMessage[]): readonly Record<string, unknown>[] {
+function encodeInputItems(
+  messages: readonly LlmMessage[],
+  modelId: string,
+  endpointDigest: string,
+): readonly Record<string, unknown>[] {
   const items: Record<string, unknown>[] = [];
 
   for (const msg of messages) {
@@ -58,7 +71,20 @@ function encodeInputItems(messages: readonly LlmMessage[]): readonly Record<stri
           items.push({ type: "message", role: "user", content: msg.content });
         }
         break;
-      case "assistant":
+      case "assistant": {
+        const opaque = msg.providerReasoning;
+        if (
+          opaque &&
+          opaque.protocol === "openai-responses" &&
+          opaque.modelId === modelId &&
+          opaque.endpointDigest === endpointDigest
+        ) {
+          for (const rawItem of opaque.blocks) {
+            if (rawItem["type"] === "reasoning") {
+              items.push({ ...rawItem });
+            }
+          }
+        }
         if (msg.content.length > 0) {
           items.push({ type: "message", role: "assistant", content: msg.content });
         }
@@ -73,6 +99,7 @@ function encodeInputItems(messages: readonly LlmMessage[]): readonly Record<stri
           }
         }
         break;
+      }
       case "tool":
         if (msg.images && msg.images.length > 0) {
           const parts: Record<string, unknown>[] = [];
@@ -157,15 +184,56 @@ function responseContainsOutputType(responseObj: Record<string, unknown>, target
   return false;
 }
 
+const KNOWN_RESPONSES_ERROR_CODES = new Set([
+  "server_error",
+  "rate_limit_exceeded",
+  "invalid_request_error",
+  "invalid_api_key",
+  "insufficient_quota",
+  "context_length_exceeded",
+  "model_not_found",
+  "bad_request",
+]);
+
+function resolveResponsesReasoningPayload(config: OpenAiResponsesProviderConfig): {
+  readonly reasoning?: Readonly<Record<string, unknown>>;
+  readonly includeEncrypted: boolean;
+} {
+  if (config.reasoningEffort === undefined) {
+    return { includeEncrypted: true };
+  }
+  const effort = assertValidReasoningEffort(config.reasoningEffort);
+  const wireEffort = effort === "off" ? "none" : effort;
+  const enabled = wireEffort !== "none";
+  if (enabled && config.temperature !== undefined && config.temperature !== 1) {
+    throw new Error(
+      `Invalid OpenAI Responses config for "${config.modelId}": temperature (${config.temperature}) is incompatible with reasoning.effort="${wireEffort}".`,
+    );
+  }
+  return {
+    reasoning: {
+      effort: wireEffort,
+      ...(enabled && config.reasoningSummary ? { summary: config.reasoningSummary } : {}),
+    },
+    includeEncrypted: enabled,
+  };
+}
+
 export function createOpenAiResponsesProvider(
   config: OpenAiResponsesProviderConfig,
 ): ModelProvider {
+  assertNoReservedHeaderConflict(config.headers);
   const fetchFn = config.fetch ?? fetch;
-  const endpoint = resolveProviderEndpoint(config.baseUrl, "openai-responses");
+  const urlOpts = { allowInsecureHttp: config.allowInsecureHttp === true };
+  const endpoint = resolveProviderEndpoint(config.baseUrl, "openai-responses", urlOpts);
+  const endpointDigest = computeEndpointDigest(config.baseUrl, "openai-responses", urlOpts);
   const nativeWebSearch = config.nativeWebSearch === true;
+  const { reasoning, includeEncrypted } = resolveResponsesReasoningPayload(config);
 
   return {
     modelId: config.modelId,
+    protocol: "openai-responses",
+    endpointDigest,
     async *stream(params: ModelStreamParams): AsyncIterable<LlmStreamChunk> {
       const instructions = encodeInstructions(params.system);
       const tools = encodeTools(params.tools, nativeWebSearch);
@@ -173,43 +241,57 @@ export function createOpenAiResponsesProvider(
         model: config.modelId,
         store: false,
         stream: true,
-        input: encodeInputItems(params.messages),
+        input: encodeInputItems(params.messages, config.modelId, endpointDigest),
       };
       if (instructions.length > 0) body["instructions"] = instructions;
       if (tools.length > 0) body["tools"] = tools;
       if (config.promptCacheKey !== undefined) body["prompt_cache_key"] = config.promptCacheKey;
       if (config.maxOutputTokens !== undefined) body["max_output_tokens"] = config.maxOutputTokens;
       if (config.temperature !== undefined) body["temperature"] = config.temperature;
+      if (reasoning) body["reasoning"] = reasoning;
+      if (includeEncrypted) body["include"] = ["reasoning.encrypted_content"];
 
-      const apiKey = await resolveApiKey(config.apiKey, params.signal);
+      let secrets = collectProviderSecretValues("", config.headers);
+      let apiKey: string;
+      try {
+        apiKey = await resolveApiKey(config.apiKey, params.signal);
+      } catch (error) {
+        if (params.signal.aborted) throw error;
+        throw sanitizeCredentialError(error, secrets);
+      }
+      secrets = collectProviderSecretValues(apiKey, config.headers);
 
       let response: Response;
       try {
-        response = await fetchFn(endpoint, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${apiKey}`,
-            ...config.headers,
+        response = await fetchWithRedirectGuard(
+          fetchFn,
+          endpoint,
+          {
+            method: "POST",
+            headers: {
+              ...config.headers,
+              "content-type": "application/json",
+              authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify(body),
+            signal: params.signal,
           },
-          body: JSON.stringify(body),
-          signal: params.signal,
-        });
+          "openai-responses",
+        );
       } catch (error) {
         if (params.signal.aborted) throw error;
-        throw new ProviderError(
-          `OpenAI Responses request failed: ${error instanceof Error ? error.message : String(error)}`,
-          {
-            code: "network_error",
-            protocol: "openai-responses",
-            retryable: true,
-            cause: error,
-          },
+        throw sanitizeProviderThrownError(
+          error,
+          "openai-responses",
+          secrets,
+          "OpenAI Responses request failed",
+          "network_error",
+          true,
         );
       }
 
       if (!response.ok) {
-        const detail = await readResponseErrorText(response);
+        const detail = await readResponseErrorText(response, secrets);
         const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
         throw new ProviderError(
           `OpenAI Responses HTTP ${response.status}${detail ? `: ${detail}` : ""}`,
@@ -240,20 +322,20 @@ export function createOpenAiResponsesProvider(
       let stopReason: LlmStopReason | null = null;
       let sawAnyEvent = false;
 
-      for await (const sse of parseSseStream(response.body, params.signal)) {
-        const trimmed = sse.data.trim();
-        if (trimmed.length === 0 || trimmed === "[DONE]") continue;
-        sawAnyEvent = true;
+      try {
+        for await (const sse of parseSseStream(response.body, params.signal)) {
+          const trimmed = sse.data.trim();
+          if (trimmed.length === 0 || trimmed === "[DONE]") continue;
+          sawAnyEvent = true;
 
         let parsed: unknown;
         try {
           parsed = JSON.parse(trimmed);
-        } catch (error) {
+        } catch {
           throw new ProviderError("Invalid JSON in OpenAI Responses SSE event.", {
             code: "invalid_response",
             protocol: "openai-responses",
             retryable: false,
-            cause: error,
           });
         }
 
@@ -303,6 +385,14 @@ export function createOpenAiResponsesProvider(
               ...(name !== undefined ? { name } : {}),
               argumentsDelta: initialArgs,
             };
+          }
+          continue;
+        }
+
+        if (eventType === "response.output_item.done") {
+          const item = readRecord(parsed, "item");
+          if (item && readString(item, "type") === "reasoning") {
+            yield { type: "reasoning_opaque", block: { ...item } };
           }
           continue;
         }
@@ -363,17 +453,30 @@ export function createOpenAiResponsesProvider(
           const errObj =
             (responseObj ? readRecord(responseObj, "error") : undefined) ??
             readRecord(parsed, "error");
-          const errCode = errObj ? readString(errObj, "code") : undefined;
-          const errMessage = errObj ? readString(errObj, "message") : undefined;
+          const rawErrCode = errObj ? readString(errObj, "code") : undefined;
+          const safeErrCode = sanitizeUpstreamErrorToken(rawErrCode, KNOWN_RESPONSES_ERROR_CODES);
+          const rawErrMessage = errObj ? readString(errObj, "message") : undefined;
+          const cleanErrMessage = redactProviderSecrets(rawErrMessage ?? "unknown error", secrets);
           throw new ProviderError(
-            `OpenAI Responses stream error${errCode ? ` (${errCode})` : ""}: ${errMessage ?? "unknown error"}`,
+            `OpenAI Responses stream error${safeErrCode ? ` (${safeErrCode})` : ""}: ${cleanErrMessage}`,
             {
               code: "stream_error",
               protocol: "openai-responses",
-              retryable: errCode === "server_error" || errCode === "rate_limit_exceeded",
+              retryable: rawErrCode === "server_error" || rawErrCode === "rate_limit_exceeded",
             },
           );
         }
+      }
+      } catch (error) {
+        if (params.signal.aborted) throw error;
+        throw sanitizeProviderThrownError(
+          error,
+          "openai-responses",
+          secrets,
+          "OpenAI Responses stream failed",
+          "stream_error",
+          true,
+        );
       }
 
       if (!sawAnyEvent && stopReason === null) {
