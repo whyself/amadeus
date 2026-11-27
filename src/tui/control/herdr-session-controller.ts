@@ -2,6 +2,7 @@ import type {
   HerdrBlockedPromptSnapshot,
   HerdrOverviewSnapshot,
   HerdrTerminalItem,
+  TuiClock,
   TuiPortRegistry,
 } from "../ports/types.ts";
 import {
@@ -23,6 +24,10 @@ import type {
 import { sanitizeSingleLine } from "../state/sanitize.ts";
 import type { TuiLocalAction, TuiState } from "../state/types.ts";
 
+export const HERDR_COMPENSATION_POLL_MS = 1_200;
+export const HERDR_POST_ACTION_POLL_WINDOW_MS = 20_000;
+export const HERDR_POST_SETTLE_TAIL_WINDOW_MS = 4_000;
+
 export interface HerdrSessionControllerDeps {
   readonly ports: TuiPortRegistry;
   readonly getState: () => TuiState;
@@ -40,18 +45,152 @@ export interface HerdrSessionControllerDeps {
     readonly screenFingerprint: string;
   }) => boolean;
   readonly isDisposed: () => boolean;
+  readonly clock?: Pick<TuiClock, "now" | "setTimeout">;
+  readonly pollIntervalMs?: number;
 }
 
 export class HerdrSessionController {
   private readonly deps: HerdrSessionControllerDeps;
+  private readonly pollIntervalMs: number;
   private sessionVersion = 0;
   private refreshSeq = 0;
   private readonly inFlightQueueKeys = new Set<string>();
   private readonly inFlightMessageIds = new Map<string, string>();
   private readonly pausedQueueKeys = new Set<string>();
+  private stopPollTimer: (() => void) | null = null;
+  private pollUntilMs = 0;
+  private pollWaitingForReply = false;
+  private pollBaselineMessageCount = 0;
+  private pollBaselineLastMessageId: string | null = null;
+  private pollBaselineLastMessageText = "";
+  private pollObservedReplySignature: string | null = null;
+  private pollInFlightVersion: number | null = null;
 
   constructor(deps: HerdrSessionControllerDeps) {
     this.deps = deps;
+    this.pollIntervalMs = Math.max(200, deps.pollIntervalMs ?? HERDR_COMPENSATION_POLL_MS);
+  }
+
+  dispose(): void {
+    this.stopCompensationPolling();
+  }
+
+  private nowMs(): number {
+    return this.deps.clock ? this.deps.clock.now() : Date.now();
+  }
+
+  private scheduleTimer(fn: () => void, ms: number): () => void {
+    if (this.deps.clock) {
+      return this.deps.clock.setTimeout(fn, ms);
+    }
+    const timer = setTimeout(fn, ms);
+    const unrefFn: unknown = Reflect.get(timer, "unref");
+    if (typeof unrefFn === "function") {
+      Reflect.apply(unrefFn, timer, []);
+    }
+    return () => {
+      clearTimeout(timer);
+    };
+  }
+
+  private stopCompensationPolling(): void {
+    if (this.stopPollTimer !== null) {
+      this.stopPollTimer();
+      this.stopPollTimer = null;
+    }
+    this.pollUntilMs = 0;
+    this.pollWaitingForReply = false;
+    this.pollObservedReplySignature = null;
+  }
+
+  private shouldKeepCompensationPolling(): boolean {
+    if (this.deps.isDisposed()) return false;
+    const session = this.deps.getState().herdrSession;
+    if (!session || session.exited) return false;
+    if (isHerdrSessionWorking(session)) return true;
+    return this.nowMs() < this.pollUntilMs;
+  }
+
+  private armPostActionPolling(windowMs: number, waitForReply: boolean): void {
+    const session = this.deps.getState().herdrSession;
+    if (!session || session.exited || this.deps.isDisposed()) return;
+    if (waitForReply) {
+      const last = session.messages[session.messages.length - 1];
+      this.pollBaselineMessageCount = session.messages.length;
+      this.pollBaselineLastMessageId = last?.id ?? null;
+      this.pollBaselineLastMessageText = last?.text ?? "";
+      this.pollWaitingForReply = true;
+      this.pollObservedReplySignature = null;
+    }
+    this.pollUntilMs = Math.max(this.pollUntilMs, this.nowMs() + windowMs);
+    this.ensureCompensationPolling();
+  }
+
+  private getSettledReplySignature(): string | null {
+    if (!this.pollWaitingForReply) return null;
+    const session = this.deps.getState().herdrSession;
+    if (!session || session.exited || isHerdrSessionWorking(session)) return null;
+    if (session.optimisticMessages.length > 0) return null;
+    const last = session.messages[session.messages.length - 1];
+    if (!last || last.role !== "assistant" || last.text.trim().length === 0) return null;
+    const changed =
+      session.messages.length > this.pollBaselineMessageCount ||
+      last.id !== this.pollBaselineLastMessageId ||
+      last.text !== this.pollBaselineLastMessageText;
+    if (!changed) return null;
+    return `${session.messages.length}:${last.id}:${last.text}`;
+  }
+
+  private ensureCompensationPolling(): void {
+    if (!this.shouldKeepCompensationPolling()) {
+      this.stopCompensationPolling();
+      return;
+    }
+    if (this.stopPollTimer !== null) {
+      return;
+    }
+    const scheduledVersion = this.sessionVersion;
+    this.stopPollTimer = this.scheduleTimer(() => {
+      this.stopPollTimer = null;
+      void this.runCompensationPollTick(scheduledVersion);
+    }, this.pollIntervalMs);
+  }
+
+  private async runCompensationPollTick(scheduledVersion: number): Promise<void> {
+    if (scheduledVersion !== this.sessionVersion) {
+      return;
+    }
+    if (!this.shouldKeepCompensationPolling()) {
+      this.stopCompensationPolling();
+      return;
+    }
+    if (this.pollInFlightVersion !== scheduledVersion) {
+      this.pollInFlightVersion = scheduledVersion;
+      try {
+        await this.refreshActiveSession(scheduledVersion, true);
+      } finally {
+        if (this.pollInFlightVersion === scheduledVersion) {
+          this.pollInFlightVersion = null;
+        }
+      }
+    }
+    if (scheduledVersion !== this.sessionVersion) {
+      return;
+    }
+    const replySig = this.getSettledReplySignature();
+    if (replySig !== null) {
+      if (this.pollObservedReplySignature === replySig) {
+        this.pollWaitingForReply = false;
+        this.pollObservedReplySignature = null;
+        this.pollUntilMs = 0;
+      } else {
+        this.pollObservedReplySignature = replySig;
+        this.pollUntilMs = Math.min(this.pollUntilMs, this.nowMs() + this.pollIntervalMs * 2);
+      }
+    } else {
+      this.pollObservedReplySignature = null;
+    }
+    this.ensureCompensationPolling();
   }
 
   private dispatchHerdr(action: HerdrSessionAction): void {
@@ -160,6 +299,7 @@ export class HerdrSessionController {
         }
       : undefined;
 
+    this.stopCompensationPolling();
     this.sessionVersion += 1;
     this.refreshSeq += 1;
     const version = this.sessionVersion;
@@ -175,12 +315,14 @@ export class HerdrSessionController {
     });
 
     await this.refreshActiveSession(version, false);
+    this.ensureCompensationPolling();
   }
 
   exitSession(): void {
     const state = this.deps.getState();
     if (!state.herdrSession) return;
     const saved = state.savedMainComposer;
+    this.stopCompensationPolling();
     this.sessionVersion += 1;
     this.refreshSeq += 1;
     this.deps.dispatchLocal({ type: "close_suggest" });
@@ -219,6 +361,8 @@ export class HerdrSessionController {
 
     const session = this.deps.getState().herdrSession;
     if (session) {
+      const prevStatus = session.status;
+      const prevTurn = session.turn;
       const matched =
         overview.terminals.find(
           (t) =>
@@ -229,7 +373,16 @@ export class HerdrSessionController {
         ) ?? null;
       this.dispatchHerdr({ type: "sync_terminal", terminal: matched });
       if (matched) {
+        const leftWorking = prevStatus === "working" && matched.status !== "working";
+        const turnAdvanced = matched.turn > prevTurn;
+        if (leftWorking || turnAdvanced) {
+          this.armPostActionPolling(HERDR_POST_SETTLE_TAIL_WINDOW_MS, false);
+        } else {
+          this.ensureCompensationPolling();
+        }
         void this.refreshActiveSession(this.sessionVersion, true);
+      } else {
+        this.stopCompensationPolling();
       }
     }
 
@@ -269,6 +422,8 @@ export class HerdrSessionController {
 
     const overview = this.getSortedOverview();
     if (overview) {
+      const prevStatus = session.status;
+      const prevTurn = session.turn;
       const matched =
         overview.terminals.find(
           (t) =>
@@ -278,7 +433,15 @@ export class HerdrSessionController {
               t.terminalInstanceId === session.terminalInstanceId),
         ) ?? null;
       this.dispatchHerdr({ type: "sync_terminal", terminal: matched });
-      if (!matched) return;
+      if (!matched) {
+        this.stopCompensationPolling();
+        return;
+      }
+      const leftWorking = prevStatus === "working" && matched.status !== "working";
+      const turnAdvanced = matched.turn > prevTurn;
+      if (leftWorking || turnAdvanced) {
+        this.armPostActionPolling(HERDR_POST_SETTLE_TAIL_WINDOW_MS, false);
+      }
     }
 
     const latestSession = this.deps.getState().herdrSession;
@@ -520,6 +683,7 @@ export class HerdrSessionController {
       });
       if (this.sessionVersion === version && this.deps.getState().herdrSession?.queueKey === session.queueKey) {
         this.deps.setTransientNote(`已向 ${session.name} 发送 ${key}`, 2000);
+        this.armPostActionPolling(HERDR_POST_ACTION_POLL_WINDOW_MS, true);
         await this.refreshActiveSession(version, true);
       }
     } catch (error) {
@@ -603,6 +767,7 @@ export class HerdrSessionController {
       });
       if (this.sessionVersion === version && this.deps.getState().herdrSession?.queueKey === session.queueKey) {
         this.deps.setTransientNote(`已向 ${session.name} 发送弹窗回复`, 2000);
+        this.armPostActionPolling(HERDR_POST_ACTION_POLL_WINDOW_MS, true);
         await this.refreshActiveSession(version, true);
       }
     } catch (error) {
@@ -749,6 +914,7 @@ export class HerdrSessionController {
           type: "append_optimistic_user",
           message: { id: this.deps.nextSeq("hopt"), text: params.text },
         });
+        this.armPostActionPolling(HERDR_POST_ACTION_POLL_WINDOW_MS, true);
         await this.refreshActiveSession(this.sessionVersion, true);
       }
       return true;

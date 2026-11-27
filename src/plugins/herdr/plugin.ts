@@ -94,7 +94,50 @@ function sameLiveBlockedContext(before: HerdrTerminalInfo, after: HerdrTerminalI
   );
 }
 
-function parseSpacesFromDoc(machine: string, data: unknown): HerdrSpaceInfo[] {
+function normalizeSpaceTerminalAddress(machine: string, rawTerminal: string): string {
+  const trimmed = rawTerminal.trim();
+  if (trimmed.length === 0) return "";
+  if (machine !== "local" && !trimmed.includes("/")) {
+    return `${machine}/${trimmed}`;
+  }
+  return trimmed;
+}
+
+function collectPaneTerminals(
+  node: unknown,
+  machine: string,
+  out: string[],
+  seen: Set<string>,
+  depth = 0,
+): void {
+  if (depth > 32 || !isPlainRecord(node)) return;
+  const content = isPlainRecord(node["content"]) ? node["content"] : undefined;
+  const directCandidates = [content?.["terminal"], content?.["address"], node["terminal"], node["address"]];
+  for (const cand of directCandidates) {
+    if (typeof cand === "string" && cand.trim().length > 0) {
+      const normalized = normalizeSpaceTerminalAddress(machine, cand);
+      if (normalized && !seen.has(normalized)) {
+        seen.add(normalized);
+        out.push(normalized);
+      }
+    }
+  }
+  if (isPlainRecord(node["root"])) {
+    collectPaneTerminals(node["root"], machine, out, seen, depth + 1);
+  }
+  if (Array.isArray(node["children"])) {
+    for (const child of node["children"]) {
+      collectPaneTerminals(child, machine, out, seen, depth + 1);
+    }
+  }
+  if (Array.isArray(node["floating"])) {
+    for (const item of node["floating"]) {
+      collectPaneTerminals(item, machine, out, seen, depth + 1);
+    }
+  }
+}
+
+export function parseHerdrAppSpacesDoc(machine: string, data: unknown): HerdrSpaceInfo[] {
   if (!isPlainRecord(data)) return [];
   const rawSpaces = Array.isArray(data["spaces"])
     ? data["spaces"]
@@ -116,28 +159,44 @@ function parseSpacesFromDoc(machine: string, data: unknown): HerdrSpaceInfo[] {
       if (!isPlainRecord(tab)) continue;
       const tabId = typeof tab["id"] === "string" ? tab["id"] : "";
       if (!tabId) continue;
-      const terminalAddress =
-        typeof tab["terminal"] === "string"
-          ? tab["terminal"]
-          : typeof tab["address"] === "string"
-            ? tab["address"]
+      const terminalAddresses: string[] = [];
+      const seen = new Set<string>();
+      collectPaneTerminals(tab, machine, terminalAddresses, seen);
+      const rawTitle =
+        typeof tab["name"] === "string" && tab["name"].trim().length > 0
+          ? tab["name"].trim()
+          : typeof tab["title"] === "string" && tab["title"].trim().length > 0
+            ? tab["title"].trim()
             : undefined;
+      const firstTerminal = terminalAddresses[0];
       tabs.push({
         id: tabId,
-        ...(typeof tab["title"] === "string" ? { title: tab["title"] } : {}),
-        ...(terminalAddress ? { terminalAddress } : {}),
+        ...(rawTitle !== undefined ? { title: stripAnsiAndControlChars(rawTitle) } : {}),
+        ...(firstTerminal !== undefined ? { terminalAddress: firstTerminal } : {}),
+        ...(terminalAddresses.length > 0 ? { terminalAddresses } : {}),
       });
     }
+    const rawName =
+      typeof item["name"] === "string" && item["name"].trim().length > 0
+        ? stripAnsiAndControlChars(item["name"].trim())
+        : undefined;
+    const rawFolder =
+      typeof item["folder"] === "string" && item["folder"].trim().length > 0
+        ? stripAnsiAndControlChars(item["folder"].trim())
+        : undefined;
     out.push({
       id: fullId,
       localId,
       machine,
-      ...(typeof item["name"] === "string" ? { name: item["name"] } : {}),
+      ...(rawName !== undefined ? { name: rawName } : {}),
+      ...(rawFolder !== undefined ? { folder: rawFolder } : {}),
       tabs,
     });
   }
   return out;
 }
+
+const parseSpacesFromDoc = parseHerdrAppSpacesDoc;
 
 function stripMachineSpacePrefix(spaceId: string, machine: string): string {
   const trimmed = spaceId.trim();
@@ -210,9 +269,15 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
   let connected = false;
   let helloInfo: HerdrCoreHelloInfo | null = null;
   let machines: HerdrMachineInfo[] = [];
+  let machineStateEpoch = 0;
+  let baselineSnapshotEpoch = 0;
+  let globalDocEpoch = 0;
+  const docEpochByMachine = new Map<string, number>();
   let templates: HerdrTemplateInfo[] = [];
   let programs: HerdrProgramEntry[] = [];
   const terminals = new Map<string, HerdrTerminalInfo>();
+  const realtimeTouchedAddresses = new Set<string>();
+  const realtimeRemovedAddresses = new Set<string>();
   const spacesByMachine = new Map<string, { readonly version: number; readonly spaces: readonly HerdrSpaceInfo[] }>();
   const lastDoneNotifyAt = new Map<string, number>();
   const terminalQueues = new Map<string, Promise<void>>();
@@ -273,11 +338,27 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
   };
 
   const buildSnapshot = (): HerdrPluginSnapshot => {
-    const spaceByTerminal = new Map<string, string>();
-    for (const space of getAllSpaces()) {
+    const allSpaces = getAllSpaces();
+    const activeSpaceByTerminal = new Map<
+      string,
+      { readonly spaceId: string; readonly spaceName?: string; readonly tabName?: string }
+    >();
+    for (const space of allSpaces) {
       for (const tab of space.tabs) {
-        if (tab.terminalAddress) {
-          spaceByTerminal.set(tab.terminalAddress, space.id);
+        const addrs =
+          tab.terminalAddresses && tab.terminalAddresses.length > 0
+            ? tab.terminalAddresses
+            : tab.terminalAddress
+              ? [tab.terminalAddress]
+              : [];
+        for (const addr of addrs) {
+          if (!activeSpaceByTerminal.has(addr)) {
+            activeSpaceByTerminal.set(addr, {
+              spaceId: space.id,
+              ...(space.name ? { spaceName: stripAnsiAndControlChars(space.name) } : {}),
+              ...(tab.title ? { tabName: stripAnsiAndControlChars(tab.title) } : {}),
+            });
+          }
         }
       }
     }
@@ -286,11 +367,15 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       const managedByAmadeus = t.labels["amadeus.managed"] === "true";
       const managedByCurrentSession =
         managedByAmadeus && t.labels["amadeus.session"] === sessionId;
-      const spaceId = t.labels["herdr.space"]
-        ? t.machine === "local"
-          ? t.labels["herdr.space"]
-          : `${t.machine}/${t.labels["herdr.space"]}`
-        : spaceByTerminal.get(t.address);
+      const activeSpace = activeSpaceByTerminal.get(t.address);
+      const inActiveSpace = activeSpace !== undefined;
+      const spaceId = activeSpace
+        ? activeSpace.spaceId
+        : t.labels["herdr.space"]
+          ? t.machine === "local"
+            ? t.labels["herdr.space"]
+            : `${t.machine}/${t.labels["herdr.space"]}`
+          : undefined;
       return {
         address: t.address,
         terminalInstanceId: buildTerminalInstanceId(t),
@@ -303,6 +388,9 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         turn: t.turn,
         ...(t.title ? { title: stripAnsiAndControlChars(t.title) } : {}),
         ...(spaceId ? { spaceId } : {}),
+        ...(activeSpace?.spaceName ? { spaceName: activeSpace.spaceName } : {}),
+        ...(activeSpace?.tabName ? { tabName: activeSpace.tabName } : {}),
+        inActiveSpace,
         managedByAmadeus,
         managedByCurrentSession,
         chatTranscriptSupported:
@@ -310,13 +398,16 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       };
     });
 
+    const localMachineName = connected ? (helloInfo?.coreName ?? "local") : undefined;
+
     return {
       connected,
       ...(helloInfo?.coreId ? { coreId: helloInfo.coreId } : {}),
       ...(helloInfo?.coreName ? { coreName: helloInfo.coreName } : {}),
+      ...(localMachineName ? { localMachineName } : {}),
       ...(helloInfo?.version ? { version: helloInfo.version } : {}),
       machines: [...machines],
-      spaces: getAllSpaces(),
+      spaces: allSpaces,
       terminals: terminalViews,
       templates: [...templates],
       programs: [...programs],
@@ -405,16 +496,35 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     }
   };
 
+  const resetAllDocsCache = (): void => {
+    spacesByMachine.clear();
+    globalDocEpoch++;
+  };
+
+  const resetMachineDocCache = (machine: string): void => {
+    spacesByMachine.delete(machine);
+    docEpochByMachine.set(machine, (docEpochByMachine.get(machine) ?? 0) + 1);
+  };
+
   const refreshDocForMachine = async (
     machine: string,
     gen: number,
-    minVersion = -1,
+    _minVersion = -1,
     signal?: AbortSignal,
   ): Promise<void> => {
+    const startGlobalEpoch = globalDocEpoch;
+    const startMachineEpoch = docEpochByMachine.get(machine) ?? 0;
     const doc = await backend.getDoc("herdr-app", { on: machine }, signal);
-    if (activeGeneration !== gen || !doc) return;
+    if (
+      activeGeneration !== gen ||
+      !doc ||
+      startGlobalEpoch !== globalDocEpoch ||
+      startMachineEpoch !== (docEpochByMachine.get(machine) ?? 0)
+    ) {
+      return;
+    }
     const prev = spacesByMachine.get(machine);
-    if (prev && doc.version < prev.version && minVersion >= 0) {
+    if (prev && doc.version < prev.version) {
       return;
     }
     spacesByMachine.set(machine, {
@@ -425,15 +535,63 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     emitTopologyChanged(gen);
   };
 
-  const refreshAllDocs = async (gen: number, signal?: AbortSignal): Promise<void> => {
-    const machineNames = ["local", ...machines.filter((m) => m.state === "connected").map((m) => m.name)];
+  const refreshAllDocs = async (
+    gen: number,
+    signal?: AbortSignal,
+    extraMachines?: readonly string[],
+  ): Promise<void> => {
+    const machineSet = new Set<string>(["local"]);
+    for (const m of machines) {
+      if (m.state === "connected") {
+        machineSet.add(m.name);
+      }
+    }
+    if (extraMachines) {
+      for (const name of extraMachines) {
+        if (name && name !== "local") {
+          machineSet.add(name);
+        }
+      }
+    }
     await Promise.all(
-      machineNames.map((m) =>
+      [...machineSet].map((m) =>
         refreshDocForMachine(m, gen, -1, signal).catch((err) => {
           options.onError?.("herdr:doc", err);
         }),
       ),
     );
+  };
+
+  const refreshAfterMissed = async (
+    gen: number,
+    snapshotTerminals: readonly HerdrTerminalInfo[],
+    hadMachinesInEvent: boolean,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const remoteFromSnapshot = new Set<string>();
+    for (const t of snapshotTerminals) {
+      if (t.machine && t.machine !== "local") {
+        remoteFromSnapshot.add(t.machine);
+      }
+    }
+    if (!hadMachinesInEvent && backend.isConnected()) {
+      const beforeEpoch = machineStateEpoch;
+      try {
+        const listed = await backend.listTerminals({ all: false }, signal);
+        if (activeGeneration !== gen) return;
+        if (machineStateEpoch === beforeEpoch) {
+          machines = [...listed.machines];
+          machineStateEpoch++;
+          updatedAtMs = now().getTime();
+          emitConnectionChanged(gen);
+          notifyWaiters();
+        }
+      } catch (err) {
+        options.onError?.("herdr:missed_machines", err);
+      }
+    }
+    if (activeGeneration !== gen) return;
+    await refreshAllDocs(gen, signal, [...remoteFromSnapshot]);
   };
 
   const applyBaselineSnapshot = (
@@ -447,6 +605,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     }
     if (nextMachines !== undefined) {
       machines = [...nextMachines];
+      machineStateEpoch++;
     }
     updatedAtMs = now().getTime();
     emitTopologyChanged(gen);
@@ -457,26 +616,47 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     if (activeGeneration !== gen) return;
     switch (event.type) {
       case "snapshot":
+        realtimeTouchedAddresses.clear();
+        realtimeRemovedAddresses.clear();
+        if (connected) {
+          baselineSnapshotEpoch++;
+        }
         applyBaselineSnapshot(event.terminals, event.machines, gen);
-        void refreshAllDocs(gen, activeAbortController?.signal);
+        if (connected) {
+          void refreshAllDocs(gen, activeAbortController?.signal);
+        }
         break;
       case "missed":
-        spacesByMachine.clear();
+        realtimeTouchedAddresses.clear();
+        realtimeRemovedAddresses.clear();
+        baselineSnapshotEpoch++;
+        resetAllDocsCache();
         applyBaselineSnapshot(event.terminals, event.machines, gen);
-        void refreshAllDocs(gen, activeAbortController?.signal);
+        void refreshAfterMissed(
+          gen,
+          event.terminals,
+          event.machines !== undefined,
+          activeAbortController?.signal,
+        );
         break;
       case "terminal_added":
+        realtimeTouchedAddresses.add(event.terminal.address);
+        realtimeRemovedAddresses.delete(event.terminal.address);
         terminals.set(event.terminal.address, event.terminal);
         updatedAtMs = now().getTime();
         emitTopologyChanged(gen);
         notifyWaiters();
         break;
       case "terminal_updated": {
+        realtimeTouchedAddresses.add(event.terminal.address);
+        realtimeRemovedAddresses.delete(event.terminal.address);
         const prev = terminals.get(event.terminal.address);
         terminals.set(event.terminal.address, event.terminal);
         updatedAtMs = now().getTime();
         if (prev && event.terminal.status && prev.status !== event.terminal.status) {
           emitStatusTransition(gen, event.terminal, prev.status ?? "unknown", event.terminal.status, true);
+        } else {
+          emitTopologyChanged(gen);
         }
         notifyWaiters();
         break;
@@ -484,17 +664,35 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       case "terminal_status": {
         const prev = terminals.get(event.address);
         if (!prev) break;
+        realtimeTouchedAddresses.add(event.address);
         const prevStatus = prev.status ?? "unknown";
+        if (event.status === null) {
+          const { status: _prevStatus, statusMessage: _prevMsg, ...rest } = prev;
+          const nextTerm: HerdrTerminalInfo = { ...rest };
+          terminals.set(event.address, nextTerm);
+          updatedAtMs = now().getTime();
+          if (prev.status !== undefined || prev.statusMessage !== undefined) {
+            emitTopologyChanged(gen);
+          }
+          notifyWaiters();
+          break;
+        }
+        const { statusMessage: _prevMsg, ...rest } = prev;
         const nextTerm: HerdrTerminalInfo = {
-          ...prev,
+          ...rest,
           status: event.status,
           ...(event.message !== undefined ? { statusMessage: event.message } : {}),
-          ...(event.app !== undefined && !prev.agent ? { agent: event.app } : {}),
+          ...(event.app !== undefined ? { agent: event.app } : {}),
         };
         terminals.set(event.address, nextTerm);
         updatedAtMs = now().getTime();
         if (prevStatus !== event.status) {
           emitStatusTransition(gen, nextTerm, prevStatus, event.status, true);
+        } else if (
+          prev.statusMessage !== nextTerm.statusMessage ||
+          prev.agent !== nextTerm.agent
+        ) {
+          emitTopologyChanged(gen);
         }
         notifyWaiters();
         break;
@@ -502,19 +700,56 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       case "terminal_turn": {
         const prev = terminals.get(event.address);
         if (!prev) break;
+        realtimeTouchedAddresses.add(event.address);
+        const turnChanged = prev.turn !== event.turn;
         terminals.set(event.address, { ...prev, turn: event.turn });
         updatedAtMs = now().getTime();
+        if (turnChanged) {
+          emitTopologyChanged(gen);
+        }
+        notifyWaiters();
+        break;
+      }
+      case "terminal_patched": {
+        const prev = terminals.get(event.address);
+        if (!prev) break;
+        realtimeTouchedAddresses.add(event.address);
+        const { foreground: _prevFg, ...restWithoutFg } = prev;
+        const nextTerm: HerdrTerminalInfo = {
+          ...(event.foreground === null ? restWithoutFg : prev),
+          ...(event.title !== undefined ? { title: event.title } : {}),
+          ...(event.labels !== undefined ? { labels: { ...event.labels } } : {}),
+          ...(event.foreground !== undefined && event.foreground !== null
+            ? { foreground: event.foreground }
+            : {}),
+          ...(event.keep !== undefined ? { keep: event.keep } : {}),
+        };
+        terminals.set(event.address, nextTerm);
+        updatedAtMs = now().getTime();
+        if (event.title !== undefined || event.labels !== undefined) {
+          emitTopologyChanged(gen);
+        }
         notifyWaiters();
         break;
       }
       case "terminal_exited": {
         const prev = terminals.get(event.address);
         if (prev) {
-          const updated: HerdrTerminalInfo = {
-            ...prev,
-            state: "finished",
-            ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
-          };
+          realtimeTouchedAddresses.add(event.address);
+          const isKeptLost = event.reason === "lost" && prev.keep === true;
+          const {
+            foreground: _prevFg,
+            status: _prevStatus,
+            statusMessage: _prevMsg,
+            ...restWithoutTransient
+          } = prev;
+          const updated: HerdrTerminalInfo = isKeptLost
+            ? { ...restWithoutTransient, state: "live" }
+            : {
+                ...prev,
+                state: "finished",
+                ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
+              };
           terminals.set(event.address, updated);
           transcriptMapper.invalidateTerminal(event.address);
           updatedAtMs = now().getTime();
@@ -532,6 +767,9 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
             ...(updated.agent ? { agent: updated.agent } : {}),
             ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
           });
+          if (isKeptLost) {
+            emitTopologyChanged(gen);
+          }
           const label = updated.name ? `${updated.name} (${updated.address})` : updated.address;
           if (event.reason === "exited" && event.exitCode === 0) {
             activeApi?.notify({
@@ -553,6 +791,8 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         break;
       }
       case "terminal_removed":
+        realtimeTouchedAddresses.add(event.address);
+        realtimeRemovedAddresses.add(event.address);
         terminals.delete(event.address);
         transcriptMapper.invalidateTerminal(event.address);
         updatedAtMs = now().getTime();
@@ -572,6 +812,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       case "machine_changed": {
         const prevMap = new Map(machines.map((m) => [m.name, m.state]));
         machines = [...event.machines];
+        machineStateEpoch++;
         updatedAtMs = now().getTime();
         for (const m of machines) {
           const prevState = prevMap.get(m.name);
@@ -583,7 +824,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
               metadata: { machine: m.name, state: m.state },
             });
           } else if (prevState !== "connected" && m.state === "connected") {
-            spacesByMachine.delete(m.name);
+            resetMachineDocCache(m.name);
             void refreshDocForMachine(m.name, gen, -1, activeAbortController?.signal);
           }
         }
@@ -624,6 +865,8 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       if (activeGeneration !== gen || !activeApi) return false;
       clearReconnectTimer();
       try {
+        realtimeTouchedAddresses.clear();
+        realtimeRemovedAddresses.clear();
         programs = [...(await loadHerdrProgramsConfig(programsJsonPath))];
         const info = await backend.connect(signal);
         if (activeGeneration !== gen) {
@@ -639,25 +882,48 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
         connected = true;
         helloInfo = info;
         reconnectAttempt = 0;
-        spacesByMachine.clear();
+        resetAllDocsCache();
+        const beforeBaselineEpoch = baselineSnapshotEpoch;
+        const beforeMachineEpoch = machineStateEpoch;
         const [listed, loadedTemplates] = await Promise.all([
           backend.listTerminals({ all: true }, signal),
           backend.listTemplates(signal).catch(() => [] as readonly HerdrTemplateInfo[]),
         ]);
         if (activeGeneration !== gen) return false;
         templates = [...loadedTemplates];
-        const mergedTerminals = listed.terminals.map((term) => {
-          const newer = terminals.get(term.address);
-          if (
-            newer &&
-            buildTerminalInstanceId(newer) === buildTerminalInstanceId(term) &&
-            newer.turn > term.turn
-          ) {
-            return newer;
+        const nextMachines =
+          machineStateEpoch === beforeMachineEpoch ? listed.machines : undefined;
+        if (baselineSnapshotEpoch === beforeBaselineEpoch) {
+          const mergedByAddress = new Map<string, HerdrTerminalInfo>();
+          for (const term of listed.terminals) {
+            if (realtimeRemovedAddresses.has(term.address)) {
+              continue;
+            }
+            const newer = terminals.get(term.address);
+            if (
+              newer &&
+              (realtimeTouchedAddresses.has(term.address) ||
+                (buildTerminalInstanceId(newer) === buildTerminalInstanceId(term) &&
+                  newer.turn > term.turn))
+            ) {
+              mergedByAddress.set(term.address, newer);
+            } else {
+              mergedByAddress.set(term.address, term);
+            }
           }
-          return term;
-        });
-        applyBaselineSnapshot(mergedTerminals, listed.machines, gen);
+          for (const addr of realtimeTouchedAddresses) {
+            if (realtimeRemovedAddresses.has(addr) || mergedByAddress.has(addr)) continue;
+            const added = terminals.get(addr);
+            if (added) {
+              mergedByAddress.set(addr, added);
+            }
+          }
+          applyBaselineSnapshot([...mergedByAddress.values()], nextMachines, gen);
+        } else if (nextMachines !== undefined) {
+          machines = [...nextMachines];
+          machineStateEpoch++;
+          updatedAtMs = now().getTime();
+        }
         await refreshAllDocs(gen, signal);
         emitConnectionChanged(gen);
         return true;

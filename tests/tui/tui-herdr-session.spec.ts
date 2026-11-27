@@ -30,6 +30,10 @@ import type { PermissionMode } from "../../src/runtime/types.ts";
 import type { SessionEvent, SessionMetrics } from "../../src/session/types.ts";
 import { createTuiApp, createTuiPortRegistry } from "../../src/tui/app.ts";
 import { arbitrateKeyPress } from "../../src/tui/control/arbiter.ts";
+import {
+  HERDR_COMPENSATION_POLL_MS,
+  HerdrSessionController,
+} from "../../src/tui/control/herdr-session-controller.ts";
 import type { TuiThemeId } from "../../src/tui/design/tokens.ts";
 import type {
   HerdrBlockedPromptSnapshot,
@@ -82,6 +86,34 @@ class ManualClock implements TuiClock {
     return () => {
       this.timers.delete(id);
     };
+  }
+
+  activeTimerCount(): number {
+    return this.timers.size;
+  }
+
+  advanceBy(ms: number): void {
+    const target = this.currentMs + ms;
+    while (true) {
+      let nextEntry:
+        | { readonly id: number; readonly fn: () => void; readonly everyMs: number | null; nextAt: number }
+        | null = null;
+      for (const [id, entry] of this.timers) {
+        if (entry.nextAt <= target && (!nextEntry || entry.nextAt < nextEntry.nextAt)) {
+          nextEntry = { id, ...entry };
+        }
+      }
+      if (!nextEntry) break;
+      this.currentMs = nextEntry.nextAt;
+      if (nextEntry.everyMs === null) {
+        this.timers.delete(nextEntry.id);
+      } else {
+        const cur = this.timers.get(nextEntry.id);
+        if (cur) cur.nextAt += nextEntry.everyMs;
+      }
+      nextEntry.fn();
+    }
+    this.currentMs = target;
   }
 }
 
@@ -1061,5 +1093,312 @@ describe("Herdr 全屏沉浸式会话流离线渲染与交互闭环", () => {
       await app.dispose();
       testSetup.renderer.destroy();
     }
+  });
+
+  test("HerdrSessionController 发送消息后补偿轮询捕捉延迟落盘回复并在稳定后与退出视图时销毁定时器", async () => {
+    const clock = new ManualClock();
+    const host = new MockHost();
+    let state = createInitialTuiState({ hostState: host.getState() });
+    let status: "idle" | "working" | "done" = "idle";
+    let turn = 6;
+    let chatMessages: HerdrChatEntry[] = [
+      { id: "m1", role: "user", text: "旧问题", toolCalls: [] },
+      { id: "m2", role: "assistant", text: "旧回复", toolCalls: [] },
+    ];
+    let readCount = 0;
+    let disposed = false;
+    let seq = 0;
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        localMachineName: "amadeus",
+        machines: [{ name: "amadeus", connected: true, isLocal: true }],
+        spaces: [],
+        terminals: [
+          makeTerminal({
+            address: "t6q",
+            terminalInstanceId: "inst-t6q",
+            name: "t6q",
+            agent: "codex",
+            status,
+            turn,
+          }),
+        ],
+      }),
+      readChat: async () => {
+        readCount += 1;
+        return {
+          address: "t6q",
+          terminalInstanceId: "inst-t6q",
+          sessionId: "sess-t6q",
+          available: true,
+          messages: [...chatMessages],
+          hasMore: false,
+          startIndex: 0,
+        };
+      },
+      readBlockedPrompt: async () => ({
+        address: "t6q",
+        terminalInstanceId: "inst-t6q",
+        turn,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      sendMessage: async () => ({ sent: true }),
+      interrupt: async () => {},
+      focus: async () => ({ focused: true }),
+      close: async () => {},
+      reconnect: async () => true,
+    };
+
+    const controller = new HerdrSessionController({
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      getState: () => state,
+      dispatchLocal: (action) => {
+        state = reduceLocalAction(state, action);
+      },
+      setTransientNote: () => {},
+      nextSeq: (prefix) => `${prefix}-${++seq}`,
+      getEditorText: () => "",
+      setEditorText: () => {},
+      clearEditor: () => {},
+      getViewportSize: () => ({ width: 120, height: 32 }),
+      isBlockedCardVisible: () => true,
+      isDisposed: () => disposed,
+      clock,
+    });
+
+    await controller.enterSession(
+      makeTerminal({
+        address: "t6q",
+        terminalInstanceId: "inst-t6q",
+        name: "t6q",
+        agent: "codex",
+        status: "idle",
+        turn: 6,
+      }),
+    );
+    expect(readCount).toBe(1);
+    expect(clock.activeTimerCount()).toBe(0);
+
+    await controller.handleSubmit("你好", "你好", false);
+    expect(state.herdrSession?.optimisticMessages.map((m) => m.text)).toEqual(["你好"]);
+    expect(clock.activeTimerCount()).toBe(1);
+
+    status = "working";
+    clock.advanceBy(HERDR_COMPENSATION_POLL_MS);
+    await flush(10);
+    expect(state.herdrSession?.status).toBe("working");
+    expect(clock.activeTimerCount()).toBe(1);
+
+    status = "done";
+    turn = 7;
+    chatMessages = [
+      ...chatMessages,
+      { id: "m3", role: "user", text: "你好", toolCalls: [] },
+      {
+        id: "codex_tools_1",
+        role: "assistant",
+        text: "",
+        toolCalls: [{ name: "read_file", summary: "README.md" }],
+      },
+    ];
+    clock.advanceBy(HERDR_COMPENSATION_POLL_MS);
+    await flush(10);
+    expect(state.herdrSession?.status).toBe("done");
+    expect(state.herdrSession?.turn).toBe(7);
+    expect(clock.activeTimerCount()).toBe(1);
+
+    chatMessages = [
+      ...chatMessages,
+      { id: "m4", role: "assistant", text: "正在核对结果…", toolCalls: [] },
+    ];
+    clock.advanceBy(HERDR_COMPENSATION_POLL_MS);
+    await flush(10);
+    expect(state.herdrSession?.messages.map((m) => m.text)).toContain("正在核对结果…");
+    expect(clock.activeTimerCount()).toBe(1);
+
+    chatMessages = [
+      ...chatMessages,
+      { id: "m5", role: "assistant", text: "你好！有什么需要我帮忙的？", toolCalls: [] },
+    ];
+    clock.advanceBy(HERDR_COMPENSATION_POLL_MS);
+    await flush(10);
+    expect(state.herdrSession?.optimisticMessages).toHaveLength(0);
+    expect(state.herdrSession?.messages.map((m) => m.text)).toContain("你好！有什么需要我帮忙的？");
+    expect(clock.activeTimerCount()).toBe(1);
+
+    clock.advanceBy(HERDR_COMPENSATION_POLL_MS);
+    await flush(10);
+    expect(clock.activeTimerCount()).toBe(0);
+
+    status = "working";
+    controller.handlePluginSignal();
+    await flush(10);
+    expect(clock.activeTimerCount()).toBe(1);
+
+    controller.exitSession();
+    expect(clock.activeTimerCount()).toBe(0);
+    disposed = true;
+    controller.dispose();
+  });
+
+  test("HerdrSessionController 旧会话在途轮询不取消新会话定时器，且轮询发现结束状态保留 4 秒尾随补刷窗口", async () => {
+    const clock = new ManualClock();
+    const host = new MockHost();
+    let state = createInitialTuiState({ hostState: host.getState() });
+    let statusA: "working" | "done" = "working";
+    let turnA = 1;
+    let statusB: "working" | "done" = "working";
+    let messagesA: HerdrChatEntry[] = [{ id: "a1", role: "user", text: "问 A", toolCalls: [] }];
+    let messagesB: HerdrChatEntry[] = [{ id: "b1", role: "user", text: "问 B", toolCalls: [] }];
+    const slowGate: { resolve: (() => void) | null } = { resolve: null };
+    let slowNextA = false;
+    let seq = 0;
+
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        localMachineName: "amadeus",
+        machines: [{ name: "amadeus", connected: true, isLocal: true }],
+        spaces: [],
+        terminals: [
+          makeTerminal({
+            address: "tA",
+            terminalInstanceId: "inst-A",
+            name: "tA",
+            agent: "codex",
+            status: statusA,
+            turn: turnA,
+          }),
+          makeTerminal({
+            address: "tB",
+            terminalInstanceId: "inst-B",
+            name: "tB",
+            agent: "codex",
+            status: statusB,
+            turn: 1,
+          }),
+        ],
+      }),
+      readChat: async (target) => {
+        if (target === "tA" && slowNextA) {
+          slowNextA = false;
+          await new Promise<void>((resolve) => {
+            slowGate.resolve = resolve;
+          });
+        }
+        return {
+          address: target,
+          terminalInstanceId: target === "tA" ? "inst-A" : "inst-B",
+          sessionId: `sess-${target}`,
+          available: true,
+          messages: target === "tA" ? [...messagesA] : [...messagesB],
+          hasMore: false,
+          startIndex: 0,
+        };
+      },
+      readBlockedPrompt: async () => ({
+        address: "tA",
+        terminalInstanceId: "inst-A",
+        turn: 1,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      sendMessage: async () => ({ sent: true }),
+      interrupt: async () => {},
+      focus: async () => ({ focused: true }),
+      close: async () => {},
+      reconnect: async () => true,
+    };
+
+    const controller = new HerdrSessionController({
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      getState: () => state,
+      dispatchLocal: (action) => {
+        state = reduceLocalAction(state, action);
+      },
+      setTransientNote: () => {},
+      nextSeq: (prefix) => `${prefix}-${++seq}`,
+      getEditorText: () => "",
+      setEditorText: () => {},
+      clearEditor: () => {},
+      getViewportSize: () => ({ width: 120, height: 32 }),
+      isBlockedCardVisible: () => true,
+      isDisposed: () => false,
+      clock,
+    });
+
+    await controller.enterSession(
+      makeTerminal({
+        address: "tA",
+        terminalInstanceId: "inst-A",
+        name: "tA",
+        agent: "codex",
+        status: "working",
+        turn: 1,
+      }),
+    );
+    expect(clock.activeTimerCount()).toBe(1);
+
+    statusA = "done";
+    turnA = 2;
+    clock.advanceBy(HERDR_COMPENSATION_POLL_MS);
+    await flush(10);
+    expect(state.herdrSession?.status).toBe("done");
+    expect(state.herdrSession?.turn).toBe(2);
+    expect(clock.activeTimerCount()).toBe(1);
+
+    messagesA = [
+      ...messagesA,
+      { id: "a2", role: "assistant", text: "延迟落盘的回复", toolCalls: [] },
+    ];
+    clock.advanceBy(HERDR_COMPENSATION_POLL_MS);
+    await flush(10);
+    expect(state.herdrSession?.messages.map((m) => m.text)).toContain("延迟落盘的回复");
+
+    statusA = "working";
+    controller.handlePluginSignal();
+    await flush(10);
+    slowNextA = true;
+    clock.advanceBy(HERDR_COMPENSATION_POLL_MS);
+    await flush(5);
+    expect(slowGate.resolve).not.toBeNull();
+
+    await controller.enterSession(
+      makeTerminal({
+        address: "tB",
+        terminalInstanceId: "inst-B",
+        name: "tB",
+        agent: "codex",
+        status: "working",
+        turn: 1,
+      }),
+    );
+    expect(state.herdrSession?.address).toBe("tB");
+    expect(clock.activeTimerCount()).toBe(1);
+
+    slowGate.resolve?.();
+    await flush(10);
+    expect(state.herdrSession?.address).toBe("tB");
+    expect(state.herdrSession?.status).toBe("working");
+    expect(clock.activeTimerCount()).toBe(1);
+
+    messagesB = [...messagesB, { id: "b2", role: "assistant", text: "B 的回复", toolCalls: [] }];
+    statusB = "done";
+    clock.advanceBy(HERDR_COMPENSATION_POLL_MS);
+    await flush(10);
+    expect(state.herdrSession?.messages.map((m) => m.text)).toContain("B 的回复");
+
+    controller.exitSession();
+    expect(clock.activeTimerCount()).toBe(0);
+    controller.dispose();
   });
 });

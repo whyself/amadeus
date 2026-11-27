@@ -119,24 +119,92 @@ export function bindHerdrPort(getHandle: () => HerdrPluginHandle | null): HerdrP
   return {
     getOverview() {
       const snap = handle.getSnapshot();
+      const localMachineName = snap.connected
+        ? (snap.localMachineName ?? snap.coreName ?? "local")
+        : undefined;
+      const remoteMachines = snap.machines
+        .filter(
+          (m) =>
+            !m.isLocal &&
+            m.name !== "local" &&
+            (localMachineName === undefined || m.name !== localMachineName) &&
+            (snap.coreId === undefined || m.coreId !== snap.coreId),
+        )
+        .map((m) => ({
+          name: m.name,
+          connected: m.state === "connected",
+          isLocal: false,
+        }));
+      const machines = snap.connected
+        ? [{ name: localMachineName!, connected: true, isLocal: true }, ...remoteMachines]
+        : remoteMachines;
+
+      const activeSpaceByTerminal = new Map<
+        string,
+        { readonly spaceId: string; readonly spaceName?: string; readonly tabName?: string }
+      >();
+      const spaces = snap.spaces.map((space) => ({
+        id: space.id,
+        localId: space.localId,
+        machine: space.machine,
+        ...(space.name ? { name: space.name } : {}),
+        ...(space.folder ? { folder: space.folder } : {}),
+        tabs: space.tabs.map((tab) => {
+          const terminalAddresses =
+            tab.terminalAddresses && tab.terminalAddresses.length > 0
+              ? [...tab.terminalAddresses]
+              : tab.terminalAddress
+                ? [tab.terminalAddress]
+                : [];
+          for (const addr of terminalAddresses) {
+            if (!activeSpaceByTerminal.has(addr)) {
+              activeSpaceByTerminal.set(addr, {
+                spaceId: space.id,
+                ...(space.name ? { spaceName: space.name } : {}),
+                ...(tab.title ? { tabName: tab.title } : {}),
+              });
+            }
+          }
+          const firstAddress = terminalAddresses[0];
+          return {
+            id: tab.id,
+            ...(tab.title ? { name: tab.title } : {}),
+            ...(firstAddress ? { terminalAddress: firstAddress } : {}),
+            terminalAddresses,
+          };
+        }),
+      }));
+
       return {
         connected: snap.connected,
-        machines: snap.machines.map((m) => ({ name: m.name, connected: m.state === "connected" })),
+        ...(localMachineName ? { localMachineName } : {}),
+        machines,
+        spaces,
         terminals: snap.terminals
           .filter((t) => t.state === "live")
-          .map((t) => ({
-            address: t.address,
-            terminalInstanceId: t.terminalInstanceId,
-            machine: t.machine,
-            ...(t.spaceId ? { spaceId: t.spaceId } : {}),
-            name: t.name ?? t.title ?? t.address,
-            ...(t.agent ? { agent: t.agent } : {}),
-            status: t.status ?? t.state,
-            state: t.state,
-            turn: t.turn,
-            managedByCurrentSession: t.managedByCurrentSession,
-            chatTranscriptSupported: t.chatTranscriptSupported,
-          })),
+          .map((t) => {
+            const activeSpace = activeSpaceByTerminal.get(t.address);
+            const inActiveSpace = t.inActiveSpace ?? activeSpace !== undefined;
+            const spaceId = inActiveSpace ? (activeSpace?.spaceId ?? t.spaceId) : t.spaceId;
+            const spaceName = inActiveSpace ? (t.spaceName ?? activeSpace?.spaceName) : undefined;
+            const tabName = inActiveSpace ? (t.tabName ?? activeSpace?.tabName) : undefined;
+            return {
+              address: t.address,
+              terminalInstanceId: t.terminalInstanceId,
+              machine: t.machine,
+              ...(spaceId ? { spaceId } : {}),
+              ...(spaceName ? { spaceName } : {}),
+              ...(tabName ? { tabName } : {}),
+              inActiveSpace,
+              name: t.name ?? t.title ?? t.address,
+              ...(t.agent ? { agent: t.agent } : {}),
+              status: t.status ?? t.state,
+              state: t.state,
+              turn: t.turn,
+              managedByCurrentSession: t.managedByCurrentSession,
+              chatTranscriptSupported: t.chatTranscriptSupported,
+            };
+          }),
       };
     },
     async readChat(target, options, signal) {

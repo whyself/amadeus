@@ -88,11 +88,36 @@ export interface McpPort {
   setConnected(serverId: string, enabled: boolean, signal?: AbortSignal): Promise<McpServerSummary>;
 }
 
+export interface HerdrMachineSummary {
+  readonly name: string;
+  readonly connected: boolean;
+  readonly isLocal?: boolean;
+}
+
+export interface HerdrSpaceTabSummary {
+  readonly id: string;
+  readonly name?: string;
+  readonly terminalAddress?: string;
+  readonly terminalAddresses: readonly string[];
+}
+
+export interface HerdrSpaceSummary {
+  readonly id: string;
+  readonly localId: string;
+  readonly machine: string;
+  readonly name?: string;
+  readonly folder?: string;
+  readonly tabs: readonly HerdrSpaceTabSummary[];
+}
+
 export interface HerdrTerminalItem {
   readonly address: string;
   readonly terminalInstanceId?: string;
   readonly machine: string;
   readonly spaceId?: string;
+  readonly spaceName?: string;
+  readonly tabName?: string;
+  readonly inActiveSpace?: boolean;
   readonly name: string;
   readonly agent?: string;
   readonly status: string;
@@ -104,7 +129,9 @@ export interface HerdrTerminalItem {
 
 export interface HerdrOverviewSnapshot {
   readonly connected: boolean;
-  readonly machines: readonly { readonly name: string; readonly connected: boolean }[];
+  readonly localMachineName?: string;
+  readonly machines: readonly HerdrMachineSummary[];
+  readonly spaces?: readonly HerdrSpaceSummary[];
   readonly terminals: readonly HerdrTerminalItem[];
 }
 

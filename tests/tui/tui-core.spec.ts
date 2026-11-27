@@ -784,6 +784,93 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     expect(overview?.terminals.map((t) => t.address)).toEqual(["t5v"]);
   });
 
+  test("bindHerdrPort 暴露本机首位机器、spaces 拓扑与活跃 Space 归属", () => {
+    const mockHandle: Pick<HerdrPluginHandle, "getSnapshot"> = {
+      getSnapshot: () => ({
+        connected: true,
+        coreId: "core-local-1",
+        coreName: "amadeus",
+        localMachineName: "amadeus",
+        machines: [{ name: "ubuntu24", state: "connected", coreId: "core-remote-1" }],
+        spaces: [
+          {
+            id: "sp-blog",
+            localId: "sp-blog",
+            machine: "local",
+            name: "blog",
+            folder: "D:\\Projects\\blog",
+            tabs: [
+              {
+                id: "tb-1",
+                title: "Codex",
+                terminalAddress: "t6q",
+                terminalAddresses: ["t6q"],
+              },
+            ],
+          },
+        ],
+        terminals: [
+          {
+            address: "t6q",
+            terminalInstanceId: "inst-t6q",
+            machine: "local",
+            name: "t6q",
+            agent: "codex",
+            cwd: "D:\\Projects\\blog",
+            state: "live",
+            status: "idle",
+            turn: 6,
+            spaceId: "sp-blog",
+            spaceName: "blog",
+            tabName: "Codex",
+            inActiveSpace: true,
+            managedByAmadeus: false,
+            managedByCurrentSession: false,
+            chatTranscriptSupported: true,
+          },
+          {
+            address: "t5v",
+            terminalInstanceId: "inst-t5v",
+            machine: "local",
+            name: "t5v",
+            agent: "antigravity",
+            cwd: "C:\\Users\\11588",
+            state: "live",
+            status: "idle",
+            turn: 0,
+            spaceId: "sp-old-deleted",
+            inActiveSpace: false,
+            managedByAmadeus: true,
+            managedByCurrentSession: true,
+            chatTranscriptSupported: true,
+          },
+        ],
+        templates: [],
+        programs: [],
+        updatedAtMs: 2_000,
+      }),
+    };
+    const port = bindHerdrPort(() => mockHandle as HerdrPluginHandle);
+    const overview = port?.getOverview();
+    expect(overview?.localMachineName).toBe("amadeus");
+    expect(overview?.machines).toEqual([
+      { name: "amadeus", connected: true, isLocal: true },
+      { name: "ubuntu24", connected: true, isLocal: false },
+    ]);
+    expect(overview?.spaces).toHaveLength(1);
+    expect(overview?.spaces?.[0]?.name).toBe("blog");
+    expect(overview?.spaces?.[0]?.tabs[0]?.terminalAddresses).toEqual(["t6q"]);
+
+    const active = overview?.terminals.find((t) => t.address === "t6q");
+    const headless = overview?.terminals.find((t) => t.address === "t5v");
+    expect(active?.inActiveSpace).toBe(true);
+    expect(active?.spaceName).toBe("blog");
+    expect(active?.tabName).toBe("Codex");
+    expect(headless?.inActiveSpace).toBe(false);
+    expect(headless?.spaceName).toBeUndefined();
+    expect(headless?.tabName).toBeUndefined();
+  });
+
   test("mind.sync_progress 原地更新超细线进度条、不阻断主会话且覆盖 manual / sealed_auto / failed", () => {
     expect(buildMindSyncProgressBar(0, 1)).toBe("────────────────");
     expect(buildMindSyncProgressBar(1, 4)).toBe("━━━━────────────");

@@ -17,12 +17,15 @@ import {
   HERDR_RESPOND_BLOCKED_TOOL_NAME,
   HERDR_SEND_AGENT_TOOL_NAME,
   HERDR_SPAWN_AGENT_TOOL_NAME,
+  HERDR_TOPOLOGY_CHANGED_TOPIC,
   HERDR_WAIT_AGENT_TOOL_NAME,
   HerdrTranscriptMapper,
   isAllowedAgentExecutable,
   isForbiddenShellCommand,
   isLiveControlledAgentTerminal,
   isOutboundSensitivePath,
+  parseHerdrAppSpacesDoc,
+  parseHerdrEventNotification,
   parseHerdrTerminalInfo,
   resolveSpawnPlan,
   SCHEDULER_CREATE_TRIGGER_TOOL_NAME,
@@ -1735,6 +1738,497 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
       expect(agyView.sessionId).toBe("conv-agy-real");
       expect(agyView.messages[0]?.text).toBe("Fix login bug");
       expect(agyView.messages[1]?.text).toBe("Fixed login bug.");
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("v0.1.21 协议事件解析、herdr-app 布局树拓扑、turn 刷新信号与活跃 Space 归属", async () => {
+    const statusEv = parseHerdrEventNotification("event", {
+      type: "status",
+      seq: 101,
+      terminal: "t6q",
+      data: { state: "working", app: "codex", msg: "thinking" },
+    });
+    expect(statusEv).toEqual({
+      type: "terminal_status",
+      address: "t6q",
+      status: "working",
+      message: "thinking",
+      app: "codex",
+    });
+
+    const turnEv = parseHerdrEventNotification("event", {
+      type: "turn",
+      seq: 102,
+      terminal: "t6q",
+      data: { turn: 7 },
+    });
+    expect(turnEv).toEqual({
+      type: "terminal_turn",
+      address: "t6q",
+      turn: 7,
+    });
+
+    const createdEv = parseHerdrEventNotification("event", {
+      type: "created",
+      seq: 103,
+      terminal: "t7b",
+      data: {
+        address: "t7b",
+        argv: ["codex", "--no-daemon"],
+        cwd: "D:\\Projects\\blog",
+        state: "live",
+        turn: 0,
+        created_ms: 1795773299185,
+        labels: {},
+      },
+    });
+    expect(createdEv?.type).toBe("terminal_added");
+
+    const titleEv = parseHerdrEventNotification("event", {
+      type: "title",
+      seq: 104,
+      terminal: "t6q",
+      data: { title: "Codex Session" },
+    });
+    expect(titleEv).toEqual({
+      type: "terminal_patched",
+      address: "t6q",
+      title: "Codex Session",
+    });
+
+    const labelsEv = parseHerdrEventNotification("event", {
+      type: "labels",
+      seq: 105,
+      terminal: "t6q",
+      data: { labels: { "amadeus.managed": "true" } },
+    });
+    expect(labelsEv).toEqual({
+      type: "terminal_patched",
+      address: "t6q",
+      labels: { "amadeus.managed": "true" },
+    });
+
+    const fgEv = parseHerdrEventNotification("event", {
+      type: "foreground",
+      seq: 106,
+      terminal: "t6q",
+      data: { name: "node.exe", pid: 4242, cwd: "D:\\Projects\\blog", argv: ["node.exe", "codex.js"] },
+    });
+    expect(fgEv).toEqual({
+      type: "terminal_patched",
+      address: "t6q",
+      foreground: { program: "node.exe", pid: 4242, cwd: "D:\\Projects\\blog", argv: ["node.exe", "codex.js"] },
+    });
+
+    const finishedEv = parseHerdrEventNotification("event", {
+      type: "finished",
+      seq: 107,
+      terminal: "t7b",
+      data: { exit_code: 0, reason: "exited", finished_ms: 1795773300000 },
+    });
+    expect(finishedEv).toEqual({
+      type: "terminal_exited",
+      address: "t7b",
+      reason: "exited",
+      exitCode: 0,
+    });
+
+    const removedEv = parseHerdrEventNotification("event", {
+      type: "removed",
+      seq: 108,
+      terminal: "t7b",
+      data: {},
+    });
+    expect(removedEv).toEqual({ type: "terminal_removed", address: "t7b" });
+
+    const docEv = parseHerdrEventNotification("event", {
+      type: "doc",
+      seq: 109,
+      data: { name: "herdr-app", version: 196 },
+    });
+    expect(docEv).toEqual({
+      type: "doc_changed",
+      name: "herdr-app",
+      version: 196,
+    });
+
+    expect(
+      parseHerdrEventNotification("event", { type: "heartbeat", seq: 110, data: {} }),
+    ).toBeNull();
+
+    const parsedLocalSpaces = parseHerdrAppSpacesDoc("local", {
+      spaces: [
+        {
+          id: "sp-blog",
+          name: "blog",
+          folder: "D:\\Projects\\blog",
+          tabs: [
+            {
+              id: "tb-1",
+              name: "",
+              root: {
+                id: "tb-1",
+                type: "row",
+                children: [
+                  { id: "p1", type: "block", content: { terminal: "t6q" } },
+                  {
+                    id: "col-1",
+                    type: "col",
+                    children: [{ id: "p2", type: "block", content: { terminal: "t6r" } }],
+                  },
+                ],
+              },
+            },
+            {
+              id: "tb-2",
+              name: "Antigravity",
+              root: {
+                id: "tb-2",
+                type: "row",
+                children: [{ id: "p3", type: "block", content: { terminal: "t5v" } }],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    expect(parsedLocalSpaces).toHaveLength(1);
+    expect(parsedLocalSpaces[0]?.name).toBe("blog");
+    expect(parsedLocalSpaces[0]?.folder).toBe("D:\\Projects\\blog");
+    expect(parsedLocalSpaces[0]?.tabs[0]?.terminalAddress).toBe("t6q");
+    expect(parsedLocalSpaces[0]?.tabs[0]?.terminalAddresses).toEqual(["t6q", "t6r"]);
+    expect(parsedLocalSpaces[0]?.tabs[1]?.title).toBe("Antigravity");
+    expect(parsedLocalSpaces[0]?.tabs[1]?.terminalAddress).toBe("t5v");
+
+    const parsedRemoteSpaces = parseHerdrAppSpacesDoc("ubuntu24", {
+      spaces: [
+        {
+          id: "sp-remote",
+          name: "api",
+          tabs: [
+            {
+              id: "tb-r1",
+              name: "Claude",
+              root: {
+                type: "row",
+                children: [{ type: "block", content: { terminal: "t9" } }],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    expect(parsedRemoteSpaces[0]?.id).toBe("ubuntu24/sp-remote");
+    expect(parsedRemoteSpaces[0]?.tabs[0]?.terminalAddress).toBe("ubuntu24/t9");
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-v21-"));
+    try {
+      const backend = new MockHerdrCoreBackend();
+      backend.hello = { ...backend.hello, coreName: "amadeus-pc" };
+      backend.machines = [{ name: "ubuntu24", state: "connected", coreId: "remote-1" }];
+      backend.spacesDoc = {
+        spaces: [
+          {
+            id: "sp-blog",
+            name: "blog",
+            folder: "D:\\Projects\\blog",
+            tabs: [
+              {
+                id: "tb-1",
+                name: "Codex Tab",
+                root: {
+                  type: "row",
+                  children: [{ type: "block", content: { terminal: "t6q" } }],
+                },
+              },
+            ],
+          },
+        ],
+      };
+      backend.terminals.set("t6q", {
+        address: "t6q",
+        machine: "local",
+        agent: "codex",
+        cwd: "D:\\Projects\\blog",
+        argv: ["codex", "--no-daemon"],
+        state: "live",
+        status: "idle",
+        turn: 6,
+        createdMs: 1_000,
+        labels: {},
+      });
+      backend.terminals.set("t-headless", {
+        address: "t-headless",
+        machine: "local",
+        name: "review-temp",
+        agent: "codex",
+        cwd: "D:\\Projects\\blog",
+        argv: ["codex", "--no-daemon"],
+        state: "live",
+        status: "idle",
+        turn: 0,
+        createdMs: 2_000,
+        labels: { "herdr.space": "sp-stale-deleted" },
+      });
+
+      const { plugin, handle } = createHerdrPluginWithHandle({
+        backend,
+        enableAppBridge: false,
+        programsJsonPath: path.join(tmpDir, "missing-programs.json"),
+      });
+      const scripted = createScriptedProvider([]);
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, scripted.provider, { plugins: [plugin] }),
+      );
+      const topics: string[] = [];
+      const sub = host.subscribe((ev) => {
+        if (ev.type === "plugin_event" && ev.source === "herdr") {
+          topics.push(ev.topic);
+        }
+      });
+      await host.start();
+      await new Promise((r) => setTimeout(r, 30));
+
+      const snap = handle.getSnapshot();
+      expect(snap.localMachineName).toBe("amadeus-pc");
+      expect(snap.spaces.filter((s) => s.machine === "local")).toHaveLength(1);
+      const t6qView = snap.terminals.find((t) => t.address === "t6q");
+      const headlessView = snap.terminals.find((t) => t.address === "t-headless");
+      expect(t6qView?.inActiveSpace).toBe(true);
+      expect(t6qView?.spaceId).toBe("sp-blog");
+      expect(t6qView?.spaceName).toBe("blog");
+      expect(t6qView?.tabName).toBe("Codex Tab");
+      expect(headlessView?.inActiveSpace).toBe(false);
+      expect(headlessView?.spaceName).toBeUndefined();
+      expect(headlessView?.tabName).toBeUndefined();
+
+      topics.length = 0;
+      backend.emit({ type: "terminal_turn", address: "t6q", turn: 7 });
+      expect(handle.getSnapshot().terminals.find((t) => t.address === "t6q")?.turn).toBe(7);
+      expect(topics).toContain(HERDR_TOPOLOGY_CHANGED_TOPIC);
+
+      topics.length = 0;
+      backend.emit({ type: "terminal_patched", address: "t6q", title: "Updated Title" });
+      expect(handle.getSnapshot().terminals.find((t) => t.address === "t6q")?.title).toBe(
+        "Updated Title",
+      );
+      expect(topics).toContain(HERDR_TOPOLOGY_CHANGED_TOPIC);
+
+      expect(
+        parseHerdrEventNotification("event", {
+          type: "status",
+          seq: 111,
+          terminal: "t6q",
+          data: null,
+        }),
+      ).toEqual({ type: "terminal_status", address: "t6q", status: null });
+
+      expect(
+        parseHerdrEventNotification("event", {
+          type: "foreground",
+          seq: 112,
+          terminal: "t6q",
+          data: null,
+        }),
+      ).toEqual({ type: "terminal_patched", address: "t6q", foreground: null });
+
+      const floatingSpaces = parseHerdrAppSpacesDoc("local", {
+        spaces: [
+          {
+            id: "sp-float",
+            name: "float-space",
+            tabs: [
+              {
+                id: "tb-f1",
+                name: "Main",
+                root: {
+                  type: "row",
+                  children: [{ type: "block", content: { terminal: "t6q" } }],
+                  floating: [{ id: "f1", content: { terminal: "t-float" } }],
+                },
+              },
+            ],
+          },
+        ],
+      });
+      expect(floatingSpaces[0]?.tabs[0]?.terminalAddresses).toEqual(["t6q", "t-float"]);
+
+      backend.emit({
+        type: "terminal_status",
+        address: "t6q",
+        status: "working",
+        message: "step1",
+        app: "claude",
+      });
+      expect(handle.getSnapshot().terminals.find((t) => t.address === "t6q")?.status).toBe("working");
+      expect(handle.getSnapshot().terminals.find((t) => t.address === "t6q")?.agent).toBe("claude");
+
+      backend.emit({ type: "terminal_status", address: "t6q", status: null });
+      expect(handle.getSnapshot().terminals.find((t) => t.address === "t6q")?.status).toBeUndefined();
+
+      backend.emit({
+        type: "terminal_patched",
+        address: "t-headless",
+        labels: { "amadeus.managed": "true", "amadeus.session": "main" },
+      });
+      expect(
+        handle.getSnapshot().terminals.find((t) => t.address === "t-headless")?.managedByCurrentSession,
+      ).toBe(true);
+      backend.emit({ type: "terminal_patched", address: "t-headless", labels: {} });
+      expect(
+        handle.getSnapshot().terminals.find((t) => t.address === "t-headless")?.managedByCurrentSession,
+      ).toBe(false);
+
+      backend.emit({ type: "terminal_patched", address: "t6q", keep: true });
+      backend.emit({ type: "terminal_exited", address: "t6q", reason: "lost" });
+      expect(handle.getSnapshot().terminals.find((t) => t.address === "t6q")?.state).toBe("live");
+      expect(handle.getSnapshot().terminals.find((t) => t.address === "t6q")?.status).toBeUndefined();
+
+      backend.machines = [{ name: "ubuntu24", state: "connecting", coreId: "remote-1" }];
+      backend.emit({ type: "machine_changed", machines: backend.machines });
+      backend.machines = [{ name: "ubuntu24", state: "connected", coreId: "remote-1" }];
+      backend.emit({
+        type: "missed",
+        terminals: [
+          {
+            address: "ubuntu24/t9",
+            machine: "ubuntu24",
+            agent: "codex",
+            cwd: "/srv/api",
+            argv: ["codex", "--no-daemon"],
+            state: "live",
+            status: "idle",
+            turn: 1,
+            createdMs: 3_000,
+            labels: {},
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const snapAfterMissed = handle.getSnapshot();
+      expect(snapAfterMissed.machines.find((m) => m.name === "ubuntu24")?.state).toBe("connected");
+      expect(snapAfterMissed.spaces.some((s) => s.machine === "ubuntu24")).toBe(true);
+
+      sub.unsubscribe();
+      await host.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("连接初始化期间到达的同轮次实时状态不被旧 terminal.list 覆盖", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-race-"));
+    try {
+      const backend = new MockHerdrCoreBackend();
+      const baseTerm: HerdrTerminalInfo = {
+        address: "t-race",
+        machine: "local",
+        agent: "codex",
+        cwd: tmpDir,
+        argv: ["codex", "--no-daemon"],
+        state: "live",
+        status: "idle",
+        turn: 3,
+        createdMs: 5_000,
+        labels: {},
+      };
+      backend.terminals.set("t-race", baseTerm);
+      backend.listTemplates = async () => {
+        backend.emit({ type: "snapshot", terminals: [baseTerm] });
+        backend.emit({ type: "terminal_status", address: "t-race", status: "working" });
+        await new Promise((r) => setTimeout(r, 20));
+        return [];
+      };
+
+      const { plugin, handle } = createHerdrPluginWithHandle({
+        backend,
+        enableAppBridge: false,
+        programsJsonPath: path.join(tmpDir, "missing-programs.json"),
+      });
+      const scripted = createScriptedProvider([]);
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, scripted.provider, { plugins: [plugin] }),
+      );
+      await host.start();
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(handle.getSnapshot().terminals.find((t) => t.address === "t-race")?.status).toBe(
+        "working",
+      );
+
+      const restartedTerm: HerdrTerminalInfo = {
+        ...baseTerm,
+        createdMs: 9_999,
+        turn: 0,
+        status: "idle",
+      };
+      backend.listTemplates = async () => {
+        backend.emit({ type: "terminal_updated", terminal: restartedTerm });
+        await new Promise((r) => setTimeout(r, 15));
+        return [];
+      };
+      await handle.reconnect();
+      expect(
+        handle.getSnapshot().terminals.find((t) => t.address === "t-race")?.terminalInstanceId,
+      ).toBe("local:t-race:9999");
+
+      let docCallCount = 0;
+      const oldDocGate: { resolve: (() => void) | null } = { resolve: null };
+      backend.getDoc = async (name, opts) => {
+        if ((opts?.on ?? "local") !== "local") return null;
+        docCallCount += 1;
+        if (docCallCount === 1) {
+          await new Promise<void>((resolve) => {
+            oldDocGate.resolve = resolve;
+          });
+          return {
+            name,
+            version: 1,
+            machine: "local",
+            data: { spaces: [{ id: "sp-old", name: "old-space", tabs: [] }] },
+          };
+        }
+        return {
+          name,
+          version: 2,
+          machine: "local",
+          data: { spaces: [{ id: "sp-new", name: "new-space", tabs: [] }] },
+        };
+      };
+      backend.emit({ type: "doc_changed", name: "herdr-app", version: 1, machine: "local" });
+      await new Promise((r) => setTimeout(r, 10));
+      backend.emit({ type: "doc_changed", name: "herdr-app", version: 2, machine: "local" });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(handle.getSnapshot().spaces.map((s) => s.name)).toEqual(["new-space"]);
+      oldDocGate.resolve?.();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(handle.getSnapshot().spaces.map((s) => s.name)).toEqual(["new-space"]);
+
+      const missedListGate: { resolve: (() => void) | null } = { resolve: null };
+      backend.listTerminals = async () => {
+        await new Promise<void>((resolve) => {
+          missedListGate.resolve = resolve;
+        });
+        return {
+          terminals: [restartedTerm],
+          machines: [{ name: "ubuntu24", state: "connected", coreId: "remote-1" }],
+        };
+      };
+      backend.emit({ type: "missed", terminals: [restartedTerm] });
+      await new Promise((r) => setTimeout(r, 10));
+      backend.emit({
+        type: "machine_changed",
+        machines: [{ name: "ubuntu24", state: "unreachable", coreId: "remote-1" }],
+      });
+      missedListGate.resolve?.();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(handle.getSnapshot().machines.find((m) => m.name === "ubuntu24")?.state).toBe(
+        "unreachable",
+      );
+
+      await host.stop();
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }

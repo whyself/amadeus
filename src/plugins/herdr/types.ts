@@ -71,6 +71,7 @@ export interface HerdrMachineInfo {
   readonly name: string;
   readonly state: string;
   readonly coreId?: string;
+  readonly isLocal?: boolean;
 }
 
 export interface HerdrTemplateInfo {
@@ -91,6 +92,7 @@ export interface HerdrSpaceTabInfo {
   readonly id: string;
   readonly title?: string;
   readonly terminalAddress?: string;
+  readonly terminalAddresses?: readonly string[];
 }
 
 export interface HerdrSpaceInfo {
@@ -98,6 +100,7 @@ export interface HerdrSpaceInfo {
   readonly localId: string;
   readonly machine: string;
   readonly name?: string;
+  readonly folder?: string;
   readonly tabs: readonly HerdrSpaceTabInfo[];
 }
 
@@ -168,7 +171,7 @@ export type HerdrCoreEvent =
   | {
       readonly type: "snapshot";
       readonly terminals: readonly HerdrTerminalInfo[];
-      readonly machines: readonly HerdrMachineInfo[];
+      readonly machines?: readonly HerdrMachineInfo[];
     }
   | {
       readonly type: "missed";
@@ -186,7 +189,7 @@ export type HerdrCoreEvent =
   | {
       readonly type: "terminal_status";
       readonly address: string;
-      readonly status: HerdrAgentStatus;
+      readonly status: HerdrAgentStatus | null;
       readonly message?: string;
       readonly app?: string;
     }
@@ -194,6 +197,14 @@ export type HerdrCoreEvent =
       readonly type: "terminal_turn";
       readonly address: string;
       readonly turn: number;
+    }
+  | {
+      readonly type: "terminal_patched";
+      readonly address: string;
+      readonly title?: string;
+      readonly labels?: Readonly<Record<string, string>>;
+      readonly foreground?: HerdrForegroundInfo | null;
+      readonly keep?: boolean;
     }
   | {
       readonly type: "terminal_exited";
@@ -339,6 +350,9 @@ export interface HerdrSnapshotTerminalView {
   readonly turn: number;
   readonly title?: string;
   readonly spaceId?: string;
+  readonly spaceName?: string;
+  readonly tabName?: string;
+  readonly inActiveSpace?: boolean;
   readonly managedByAmadeus: boolean;
   readonly managedByCurrentSession: boolean;
   readonly chatTranscriptSupported: boolean;
@@ -348,6 +362,7 @@ export interface HerdrPluginSnapshot {
   readonly connected: boolean;
   readonly coreId?: string;
   readonly coreName?: string;
+  readonly localMachineName?: string;
   readonly version?: string;
   readonly machines: readonly HerdrMachineInfo[];
   readonly spaces: readonly HerdrSpaceInfo[];

@@ -355,7 +355,15 @@ describe("居中浮层精简去噪与 Herdr Space 分组 (#9 / #11 / #55)", () =
     const rawHerdrOverview = {
       connected: true,
       machines: [{ name: "ubuntu24", connected: true }],
-      spaces: [{ id: "sp-blog", name: "blog", machine: "local" }],
+      spaces: [
+        {
+          id: "sp-blog",
+          localId: "sp-blog",
+          name: "blog",
+          machine: "local",
+          tabs: [{ id: "tb-1", terminalAddress: "t6q", terminalAddresses: ["t6q"] }],
+        },
+      ],
       terminals: [
         {
           address: "t5v",

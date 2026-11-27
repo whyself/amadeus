@@ -861,6 +861,7 @@ export type { HerdrAppCliBridgeOptions } from "./plugins/herdr/app-bridge.ts";
 export {
   buildMinimalHerdrEnv,
   HcConnectBackend,
+  parseHerdrEventNotification,
   parseHerdrTerminalInfo,
   resolveTrustedExecutable,
 } from "./plugins/herdr/core-client.ts";
@@ -869,6 +870,7 @@ export {
   createHerdrPlugin,
   createHerdrPluginWithHandle,
   HERDR_STATIC_GUIDANCE_TEXT,
+  parseHerdrAppSpacesDoc,
 } from "./plugins/herdr/plugin.ts";
 export {
   computeScreenFingerprint,
