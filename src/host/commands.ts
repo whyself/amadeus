@@ -327,7 +327,7 @@ export function createBuiltinHostCommands(): readonly SlashCommandDefinition[] {
   return [
     {
       name: "help",
-      description: "List available slash commands.",
+      description: "查看全部可用斜杠指令",
       mode: "control",
       execute: (_args, ctx) => {
         const lines = ctx.listCommands().map((cmd) => {
@@ -343,7 +343,7 @@ export function createBuiltinHostCommands(): readonly SlashCommandDefinition[] {
     },
     {
       name: "stats",
-      description: "Show session metrics, cache hit ratio, and host status.",
+      description: "查看当前会话统计、缓存命中率与宿主状态",
       mode: "control",
       execute: async (_args, ctx) => {
         const state = ctx.getState();
@@ -364,7 +364,7 @@ export function createBuiltinHostCommands(): readonly SlashCommandDefinition[] {
     },
     {
       name: "mode",
-      description: "Switch permission mode (default | full_access).",
+      description: "切换权限模式（default | full_access）",
       usage: "[default|full_access]",
       mode: "control",
       requiresTrustedChannel: true,
@@ -396,7 +396,7 @@ export function createBuiltinHostCommands(): readonly SlashCommandDefinition[] {
     },
     {
       name: "compact",
-      description: "Force context compaction to shrink active conversation history.",
+      description: "手动压缩历史上下文以释放对话窗口",
       mode: "control",
       requiresTrustedChannel: true,
       execute: async (_args, ctx) => {
@@ -431,7 +431,7 @@ export function createBuiltinHostCommands(): readonly SlashCommandDefinition[] {
     },
     {
       name: "plugins",
-      description: "List or hot-toggle host plugins (enable | disable).",
+      description: "查看或热启停宿主插件（list | enable | disable）",
       usage: "[list | enable <name> | disable <name>]",
       mode: "control",
       execute: async (args, ctx) => {

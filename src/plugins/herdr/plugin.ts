@@ -1752,7 +1752,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
 
   const command: SlashCommandDefinition = {
     name: "herdr",
-    description: "Inspect and operate connected herdr-core terminals",
+    description: "查看或管理外部编程助手终端（status | list | focus | close | reconnect）",
     usage: "/herdr [status|list|focus <target>|close <target>|reconnect]",
     mode: "control",
     requiresTrustedChannel: true,

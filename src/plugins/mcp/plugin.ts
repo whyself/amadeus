@@ -879,7 +879,7 @@ export function createMcpPluginWithHandle(options: McpPluginOptions): McpPluginH
       api.registerCommand({
         name: "mcp",
         description:
-          "Inspect or manage connected MCP servers (status|login|logout|reconnect|enable|disable|tools).",
+          "查看或管理外部 MCP 连接器服务（status | login | logout | reconnect | enable | disable | tools）",
         usage:
           "[status|login <id>|logout <id>|reconnect <id>|enable <id>|disable <id>|tools [id]]",
         mode: "control",

@@ -1222,7 +1222,7 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
       api.registerCommand({
         name: "mind",
         description:
-          "查看或管理 Amadeus 人格与长期记忆（status|sync|toggle [soul|memory|daydream|external]）。",
+          "查看或管理人格与长期记忆（status | sync | toggle <soul|memory|daydream|external>）",
         usage: "/mind <status|sync|toggle [soul|memory|daydream|external]>",
         mode: "control",
         requiresTrustedChannel: true,

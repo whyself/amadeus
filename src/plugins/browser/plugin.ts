@@ -1060,7 +1060,7 @@ export function createBrowserPluginWithHandle(options: BrowserPluginOptions): Br
 
       api.registerCommand({
         name: "browser",
-        description: "Inspect or control the Amadeus browser peripheral.",
+        description: "查看或控制本地浏览器外设（status | open | headed | headless | tabs | close）",
         usage: "/browser <status|open [url]|headed [url]|headless|tabs|close>",
         mode: "control",
         requiresTrustedChannel: true,

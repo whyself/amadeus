@@ -810,7 +810,8 @@ export function createSchedulerPluginWithHandle(
 
   const command: SlashCommandDefinition = {
     name: "schedule",
-    description: "Inspect and manage scheduled tasks and event triggers",
+    description:
+      "查看或管理定时任务与事件触发器（list | events | inspect | pause | resume | delete | run | reload）",
     usage: "/schedule [list|events|inspect <id>|pause <id>|resume <id>|delete <id>|run <id>|reload]",
     mode: "control",
     requiresTrustedChannel: true,

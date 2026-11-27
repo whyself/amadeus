@@ -531,7 +531,7 @@ export function createDsWebToolsPluginWithHandle(
 
       const dsWebCommand: SlashCommandDefinition = {
         name: "dsweb",
-        description: "Show DeepSeek Web Tools plugin status and active capabilities",
+        description: "查看 DeepSeek 联网搜索与网页读取插件状态",
         usage: "/dsweb [status]",
         mode: "control",
         requiresTrustedChannel: true,
