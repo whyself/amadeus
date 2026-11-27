@@ -279,6 +279,7 @@ export class TuiController {
   private startEpochMs: number;
   private localSeq = 0;
   private suggestVersion = 0;
+  private suppressedSuggestText: string | null = null;
   private renderScheduled = false;
   private stopRenderTimer: (() => void) | null = null;
   private stopAnimTimer: (() => void) | null = null;
@@ -419,12 +420,18 @@ export class TuiController {
       nextSeq: (prefix) => this.nextSeq(prefix),
       getEditorText: () => this.view.editor.plainText,
       setEditorText: (text, gotoEnd = true) => {
+        this.suppressedSuggestText = text.length > 0 ? text : null;
+        this.suggestVersion += 1;
         this.view.editor.setText(text);
         if (gotoEnd) {
           this.view.editor.gotoBufferEnd();
         }
       },
-      clearEditor: () => this.view.editor.clear(),
+      clearEditor: () => {
+        this.suppressedSuggestText = null;
+        this.suggestVersion += 1;
+        this.view.editor.clear();
+      },
       getViewportSize: () => ({
         width: this.renderer.width || this.renderer.terminalWidth,
         height: this.renderer.height || this.renderer.terminalHeight,
@@ -1085,7 +1092,10 @@ export class TuiController {
         return;
 
       case "clear_composer":
+        this.suppressedSuggestText = null;
+        this.suggestVersion += 1;
         editor.clear();
+        this.dispatchLocal({ type: "set_history_cursor", cursor: -1, stash: "" });
         this.dispatchLocal({ type: "clear_folded_pastes" });
         this.dispatchLocal({ type: "close_suggest" });
         return;
@@ -1486,6 +1496,7 @@ export class TuiController {
   }
 
   private async handleSubmit(interrupt: boolean): Promise<void> {
+    this.suppressedSuggestText = null;
     const rawText = this.view.editor.plainText;
     const foldedPastes = [...this.state.foldedPastes];
     const expandedText = this.expandFoldedPastes(rawText).trim();
@@ -1616,6 +1627,16 @@ export class TuiController {
     void this.historyStore.save(this.state.inputHistory).catch(() => undefined);
   }
 
+  private applyHistoryText(text: string): void {
+    this.suppressedSuggestText = text.length > 0 ? text : null;
+    this.suggestVersion += 1;
+    if (this.state.suggestMode !== null) {
+      this.dispatchLocal({ type: "close_suggest" });
+    }
+    this.view.editor.setText(text);
+    this.view.editor.gotoBufferEnd();
+  }
+
   private navigateHistory(delta: -1 | 1): void {
     const history = this.state.inputHistory;
     if (history.length === 0) return;
@@ -1627,16 +1648,14 @@ export class TuiController {
           cursor: nextIdx,
           stash: this.view.editor.plainText,
         });
-        this.view.editor.setText(history[nextIdx] ?? "");
-        this.view.editor.gotoBufferEnd();
+        this.applyHistoryText(history[nextIdx] ?? "");
       } else if (this.state.inputHistoryCursor > 0) {
         const nextIdx = this.state.inputHistoryCursor - 1;
         this.state = reduceLocalAction(this.state, {
           type: "set_history_cursor",
           cursor: nextIdx,
         });
-        this.view.editor.setText(history[nextIdx] ?? "");
-        this.view.editor.gotoBufferEnd();
+        this.applyHistoryText(history[nextIdx] ?? "");
       }
       return;
     }
@@ -1648,8 +1667,7 @@ export class TuiController {
         type: "set_history_cursor",
         cursor: nextIdx,
       });
-      this.view.editor.setText(history[nextIdx] ?? "");
-      this.view.editor.gotoBufferEnd();
+      this.applyHistoryText(history[nextIdx] ?? "");
     } else {
       const stash = this.state.inputHistoryStash;
       this.state = reduceLocalAction(this.state, {
@@ -1657,8 +1675,7 @@ export class TuiController {
         cursor: -1,
         stash: "",
       });
-      this.view.editor.setText(stash);
-      this.view.editor.gotoBufferEnd();
+      this.applyHistoryText(stash);
     }
   }
 
@@ -2030,6 +2047,16 @@ export class TuiController {
 
   private async handleEditorContentChange(): Promise<void> {
     const text = this.view.editor.plainText;
+    if (this.suppressedSuggestText !== null) {
+      if (text === this.suppressedSuggestText) {
+        this.suggestVersion += 1;
+        if (this.state.suggestMode !== null) {
+          this.dispatchLocal({ type: "close_suggest" });
+        }
+        return;
+      }
+      this.suppressedSuggestText = null;
+    }
     const cursorIndex = this.getEditorCursorStringIndex();
     const trigger = extractTriggerAtQuery(text, cursorIndex);
 
@@ -2043,7 +2070,7 @@ export class TuiController {
     const version = ++this.suggestVersion;
     if (trigger.mode === "slash") {
       const items = this.buildSlashSuggestions(trigger.query);
-      if (version !== this.suggestVersion) return;
+      if (this.disposed || version !== this.suggestVersion) return;
       if (items.length === 0) {
         if (this.state.suggestMode !== null) {
           this.dispatchLocal({ type: "close_suggest" });
@@ -2066,7 +2093,13 @@ export class TuiController {
     }
 
     const items = await this.buildAtSuggestions(trigger.query);
-    if (version !== this.suggestVersion) return;
+    if (this.disposed || version !== this.suggestVersion) return;
+    if (
+      this.suppressedSuggestText !== null &&
+      this.view.editor.plainText === this.suppressedSuggestText
+    ) {
+      return;
+    }
     if (this.state.suggestMode === "at") {
       this.dispatchLocal({ type: "update_suggest", query: trigger.query, items });
     } else {
@@ -2354,6 +2387,7 @@ export class TuiController {
   }
 
   private handleEditorPaste(event: PasteEvent): void {
+    this.suppressedSuggestText = null;
     const text = new TextDecoder("utf-8").decode(event.bytes);
     if (text.trim().length === 0) {
       event.preventDefault();

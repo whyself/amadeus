@@ -2263,4 +2263,226 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       testSetup.renderer.destroy();
     }
   });
+
+  test("上下键翻阅含 /herdr 与 @ 的历史输入不自动弹联想、防异步竞态，手动编辑后恢复联想（覆盖主会话与 Herdr 全屏）", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    host.commands = [
+      { name: "herdr", description: "Manage external coding agents", mode: "control", source: "herdr" },
+    ];
+    let resolveDelayedAtSearch: ((items: readonly string[]) => void) | null = null;
+    let slowQueryCalls = 0;
+    const mockPlat = createMockPlatform();
+    const platform: TuiPlatform = {
+      ...mockPlat.platform,
+      listWindowsRecentFiles: async () => ["C:\\work\\foo.ts"],
+      listPathCompletions: async (prefix: string) => {
+        if (prefix === "src/slow") {
+          slowQueryCalls += 1;
+          return await new Promise<readonly string[]>((resolve) => {
+            resolveDelayedAtSearch = resolve;
+          });
+        }
+        return [`C:\\work\\${prefix || "foo"}.ts`];
+      },
+    };
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        machines: [{ name: "local", connected: true }],
+        terminals: [
+          {
+            address: "dev-h1",
+            machine: "local",
+            name: "codex-h1",
+            agent: "codex",
+            status: "idle",
+            state: "live",
+            turn: 1,
+            managedByCurrentSession: true,
+            chatTranscriptSupported: true,
+          },
+        ],
+      }),
+      readChat: async () => ({
+        address: "dev-h1",
+        available: true,
+        messages: [{ id: "m1", role: "assistant", text: "ready", toolCalls: [] }],
+        hasMore: false,
+      }),
+      readBlockedPrompt: async () => ({
+        address: "dev-h1",
+        terminalInstanceId: "inst-h1",
+        turn: 1,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      sendMessage: async () => undefined,
+      interrupt: async () => undefined,
+      focus: async () => ({ focused: true }),
+      close: async () => undefined,
+      reconnect: async () => true,
+    };
+
+    const historyEntries = ["earliest prompt", "@foo", "/herdr", "latest prompt"];
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore: {
+        load: async () => ({ themeId: "paper", hasSavedTheme: true }),
+        save: async () => undefined,
+      },
+      historyStore: {
+        load: async () => historyEntries,
+        save: async () => undefined,
+      },
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+
+      await testSetup.mockInput.typeText("@src/slow");
+      await flushMicrotasks(25);
+      expect(resolveDelayedAtSearch).not.toBeNull();
+      const slowCallsBeforeHistory = slowQueryCalls;
+      expect(slowCallsBeforeHistory).toBeGreaterThanOrEqual(1);
+
+      testSetup.mockInput.pressEscape();
+      await flushMicrotasks(20);
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(3);
+      expect(app.getState().suggestMode).toBeNull();
+
+      const finishDelayedAt = resolveDelayedAtSearch as
+        | ((items: readonly string[]) => void)
+        | null;
+      finishDelayedAt?.(["C:\\work\\slow.ts"]);
+      await flushMicrotasks(25);
+      expect(app.getState().suggestMode).toBeNull();
+
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(2);
+      expect(app.getState().suggestMode).toBeNull();
+      expect(app.getState().focusLayer).toBe("composer");
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("/herdr");
+
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(1);
+      expect(app.getState().suggestMode).toBeNull();
+      expect(app.getState().focusLayer).toBe("composer");
+
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(0);
+      expect(app.getState().suggestMode).toBeNull();
+
+      testSetup.mockInput.pressArrow("down");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(1);
+      expect(app.getState().suggestMode).toBeNull();
+
+      testSetup.mockInput.pressArrow("down");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(2);
+      expect(app.getState().suggestMode).toBeNull();
+
+      testSetup.mockInput.pressArrow("down");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(3);
+      expect(app.getState().suggestMode).toBeNull();
+
+      testSetup.mockInput.pressArrow("down");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(-1);
+      expect(app.getState().suggestMode).toBeNull();
+      expect(slowQueryCalls).toBe(slowCallsBeforeHistory);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("@src/slow");
+
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(2);
+      expect(app.getState().suggestMode).toBeNull();
+
+      testSetup.mockInput.pressBackspace();
+      await flushMicrotasks(25);
+      expect(app.getState().suggestMode).toBe("slash");
+      expect(app.getState().suggestItems.some((i) => i.label === "/herdr")).toBe(true);
+
+      testSetup.mockInput.pressEscape();
+      await flushMicrotasks(20);
+      testSetup.mockInput.pressKey("c", { ctrl: true });
+      await flushMicrotasks(20);
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(20);
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(20);
+      expect(app.getState().inputHistoryCursor).toBe(2);
+      expect(app.getState().suggestMode).toBeNull();
+
+      await app.openOverlay("herdr");
+      await testSetup.renderOnce();
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(40);
+      expect(app.getState().herdrSession).not.toBeNull();
+
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(3);
+      expect(app.getState().suggestMode).toBeNull();
+
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(2);
+      expect(app.getState().suggestMode).toBeNull();
+      expect(app.getState().focusLayer).toBe("composer");
+
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(1);
+      expect(app.getState().suggestMode).toBeNull();
+
+      testSetup.mockInput.pressArrow("down");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(2);
+      expect(app.getState().suggestMode).toBeNull();
+
+      testSetup.mockInput.pressBackspace();
+      await flushMicrotasks(25);
+      expect(app.getState().suggestMode).toBe("slash");
+      expect(app.getState().suggestItems.some((i) => i.label === "/herdr")).toBe(true);
+
+      testSetup.mockInput.pressEscape();
+      await flushMicrotasks(20);
+      testSetup.mockInput.pressEscape();
+      await flushMicrotasks(40);
+      expect(app.getState().herdrSession).toBeNull();
+      expect(app.getState().inputHistoryCursor).toBe(2);
+      expect(app.getState().suggestMode).toBeNull();
+
+      testSetup.mockInput.pressArrow("up");
+      await flushMicrotasks(25);
+      expect(app.getState().inputHistoryCursor).toBe(1);
+      expect(app.getState().suggestMode).toBeNull();
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
 });
