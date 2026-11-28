@@ -28,6 +28,7 @@ export type BuiltinToolName =
   | "trash_file";
 
 export interface BuiltinToolsOptions {
+  readonly workspaceDir?: string;
   readonly pathPolicy?: PathPolicyConfig;
   readonly riskLevels?: Readonly<Partial<Record<BuiltinToolName, ToolRiskLevel>>>;
   readonly preToolUseHooks?: Readonly<Partial<Record<BuiltinToolName, PreToolUseHook | null>>>;
@@ -84,6 +85,11 @@ function optionalBoolean(args: Record<string, unknown>, key: string): boolean | 
     throw new Error(`Argument "${key}" must be a boolean.`);
   }
   return value;
+}
+
+function resolveToolPath(rawPath: string, workspaceDir?: string): string {
+  if (rawPath.trim().length === 0) return rawPath;
+  return workspaceDir ? path.resolve(workspaceDir, rawPath) : path.resolve(rawPath);
 }
 
 async function ensureDir(dirPath: string): Promise<void> {
@@ -152,7 +158,11 @@ function createGetCurrentTimeTool(now: () => Date): ToolDefinition {
   };
 }
 
-function createReadFileTool(maxFileBytes: number, maxReadLines: number): ToolDefinition {
+function createReadFileTool(
+  maxFileBytes: number,
+  maxReadLines: number,
+  workspaceDir?: string,
+): ToolDefinition {
   return {
     name: "read_file",
     description: "Read a UTF-8 text file with optional 1-based inclusive startLine and endLine.",
@@ -169,7 +179,7 @@ function createReadFileTool(maxFileBytes: number, maxReadLines: number): ToolDef
     riskLevel: "read_only",
     concurrencySafe: true,
     execute: async (args) => {
-      const targetPath = requireStringArg(args, "path");
+      const targetPath = resolveToolPath(requireStringArg(args, "path"), workspaceDir);
       const startLine = optionalPositiveInt(args, "startLine") ?? 1;
       const requestedEnd = optionalPositiveInt(args, "endLine");
 
@@ -181,7 +191,7 @@ function createReadFileTool(maxFileBytes: number, maxReadLines: number): ToolDef
       const endLine = Math.min(totalLines, effectiveTargetEnd, maxEnd);
 
       if (startLine > totalLines) {
-        return `File "${path.resolve(targetPath)}" has ${totalLines} lines; startLine ${startLine} is out of range.`;
+        return `File "${targetPath}" has ${totalLines} lines; startLine ${startLine} is out of range.`;
       }
 
       const slice = lines.slice(startLine - 1, endLine);
@@ -217,7 +227,7 @@ function sliceSafePrefix(text: string, maxUnits: number): string {
   return text.slice(0, end);
 }
 
-function createListDirTool(): ToolDefinition {
+function createListDirTool(workspaceDir?: string): ToolDefinition {
   return {
     name: "list_dir",
     description: "List files and subdirectories inside a directory with file sizes and modified dates.",
@@ -233,7 +243,7 @@ function createListDirTool(): ToolDefinition {
     riskLevel: "read_only",
     concurrencySafe: true,
     execute: async (args) => {
-      const targetPath = path.resolve(requireStringArg(args, "path"));
+      const targetPath = resolveToolPath(requireStringArg(args, "path"), workspaceDir);
       const maxEntries = optionalPositiveInt(args, "maxEntries") ?? 200;
       const entries = await readdir(targetPath, { withFileTypes: true });
       const sorted = [...entries].sort((a, b) =>
@@ -264,16 +274,37 @@ function createListDirTool(): ToolDefinition {
   };
 }
 
+function appendContentMatches(
+  filePath: string,
+  text: string,
+  query: string,
+  limit: number,
+  matches: string[],
+): boolean {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (line.toLowerCase().includes(query)) {
+      const snippet = sliceSafePrefix(line.trim(), 200);
+      matches.push(`${filePath}:${i + 1}: ${snippet}`);
+      if (matches.length >= limit) return true;
+    }
+  }
+  return false;
+}
+
 function createSearchFilesTool(
   maxFileBytes: number,
   maxSearchResults: number,
   maxVisitedEntries: number,
   maxDurationMs: number,
   pathPolicy: PathPolicyConfig,
+  workspaceDir?: string,
 ): ToolDefinition {
   return {
     name: "search_files",
-    description: "Recursively search text files by filename or case-insensitive content substring.",
+    description:
+      "Search a single text file or recursively search a directory of text files by filename or case-insensitive content substring. Prefer a specific subdirectory over large home/config roots.",
     inputSchema: {
       type: "object",
       properties: {
@@ -287,13 +318,42 @@ function createSearchFilesTool(
     riskLevel: "read_only",
     concurrencySafe: true,
     execute: async (args, ctx) => {
-      const rootDir = path.resolve(requireStringArg(args, "path"));
+      const rootPath = resolveToolPath(requireStringArg(args, "path"), workspaceDir);
       const query = requireStringArg(args, "query").toLowerCase();
       const limit = Math.min(optionalPositiveInt(args, "maxResults") ?? maxSearchResults, 200);
       const matches: string[] = [];
       const startedAt = performance.now();
       let visitedEntries = 0;
       let stopReason: "entries" | "timeout" | "aborted" | null = null;
+
+      if (ctx.signal.aborted) {
+        throw new Error("Search aborted.");
+      }
+
+      const rootAccess = evaluatePathAccess(rootPath, "read", pathPolicy);
+      if (rootAccess.decision === "deny") {
+        throw new Error(`Access denied: ${rootAccess.reason}`);
+      }
+
+      const rootInfo = await stat(rootPath);
+      if (rootInfo.isFile()) {
+        if (rootInfo.size > maxFileBytes) {
+          throw new Error(
+            `File "${rootPath}" exceeds max text size (${rootInfo.size} > ${maxFileBytes} bytes).`,
+          );
+        }
+        const bytes = await readFile(rootPath);
+        if (ctx.signal.aborted) {
+          throw new Error("Search aborted.");
+        }
+        const text = decodeStrictUtf8(bytes, rootPath);
+        appendContentMatches(rootPath, text, query, limit, matches);
+        return matches.length > 0 ? matches.join("\n") : "No matches found.";
+      }
+
+      if (!rootInfo.isDirectory()) {
+        throw new Error(`Path "${rootPath}" is neither a file nor a directory.`);
+      }
 
       const shouldStop = (): boolean => {
         if (matches.length >= limit) return true;
@@ -361,19 +421,13 @@ function createSearchFilesTool(
             continue;
           }
 
-          const lines = text.split(/\r?\n/);
-          for (let i = 0; i < lines.length; i++) {
-            const line = lines[i] ?? "";
-            if (line.toLowerCase().includes(query)) {
-              const snippet = sliceSafePrefix(line.trim(), 200);
-              matches.push(`${full}:${i + 1}: ${snippet}`);
-              if (matches.length >= limit) return;
-            }
+          if (appendContentMatches(full, text, query, limit, matches)) {
+            return;
           }
         }
       };
 
-      await walk(rootDir, true);
+      await walk(rootPath, true);
       const elapsedMs = Math.round(performance.now() - startedAt);
       if (stopReason === "aborted") {
         throw new Error("Search aborted.");
@@ -390,7 +444,7 @@ function createSearchFilesTool(
   };
 }
 
-function createWriteFileTool(maxFileBytes: number): ToolDefinition {
+function createWriteFileTool(maxFileBytes: number, workspaceDir?: string): ToolDefinition {
   return {
     name: "write_file",
     description: "Create or overwrite a UTF-8 text file.",
@@ -406,7 +460,7 @@ function createWriteFileTool(maxFileBytes: number): ToolDefinition {
     riskLevel: "local_write",
     concurrencySafe: false,
     execute: async (args) => {
-      const targetPath = path.resolve(requireStringArg(args, "path"));
+      const targetPath = resolveToolPath(requireStringArg(args, "path"), workspaceDir);
       const content = args["content"];
       if (typeof content !== "string") {
         throw new Error('Argument "content" must be a string.');
@@ -450,7 +504,7 @@ function createWriteFileTool(maxFileBytes: number): ToolDefinition {
   };
 }
 
-function createEditFileTool(maxFileBytes: number): ToolDefinition {
+function createEditFileTool(maxFileBytes: number, workspaceDir?: string): ToolDefinition {
   return {
     name: "edit_file",
     description: "Replace an exact substring inside an existing UTF-8 text file.",
@@ -468,7 +522,7 @@ function createEditFileTool(maxFileBytes: number): ToolDefinition {
     riskLevel: "local_write",
     concurrencySafe: false,
     execute: async (args) => {
-      const targetPath = path.resolve(requireStringArg(args, "path"));
+      const targetPath = resolveToolPath(requireStringArg(args, "path"), workspaceDir);
       const target = requireStringArg(args, "target");
       const replacement = args["replacement"];
       if (typeof replacement !== "string") {
@@ -564,10 +618,11 @@ function defaultMoveToWindowsRecycleBin(targetPath: string): Promise<void> {
   }
 }
 
-function createReadImageTool(maxImageBytes: number): ToolDefinition {
+function createReadImageTool(maxImageBytes: number, workspaceDir?: string): ToolDefinition {
   return {
     name: "read_image",
-    description: "Read a local image file (PNG, JPEG, WebP, GIF) and attach it for visual inspection.",
+    description:
+      "Read a local image file (PNG, JPEG, WebP, GIF) into your own model context for visual inspection (not shown to the user).",
     inputSchema: {
       type: "object",
       properties: {
@@ -579,7 +634,7 @@ function createReadImageTool(maxImageBytes: number): ToolDefinition {
     riskLevel: "read_only",
     concurrencySafe: true,
     execute: async (args) => {
-      const resolved = path.resolve(requireStringArg(args, "path"));
+      const resolved = resolveToolPath(requireStringArg(args, "path"), workspaceDir);
       const info = await stat(resolved);
       if (!info.isFile()) {
         throw new Error(`Path "${resolved}" is not a file.`);
@@ -599,7 +654,7 @@ function createReadImageTool(maxImageBytes: number): ToolDefinition {
   };
 }
 
-function createMoveFileTool(): ToolDefinition {
+function createMoveFileTool(workspaceDir?: string): ToolDefinition {
   return {
     name: "move_file",
     description: "Move or rename a local file or directory without overwriting an existing destination.",
@@ -615,8 +670,8 @@ function createMoveFileTool(): ToolDefinition {
     riskLevel: "local_write",
     concurrencySafe: false,
     execute: async (args) => {
-      const source = path.resolve(requireStringArg(args, "source"));
-      const destination = path.resolve(requireStringArg(args, "destination"));
+      const source = resolveToolPath(requireStringArg(args, "source"), workspaceDir);
+      const destination = resolveToolPath(requireStringArg(args, "destination"), workspaceDir);
       assertNotProtectedContainer(source, "move");
       assertNotProtectedContainer(destination, "move to");
 
@@ -654,7 +709,10 @@ function createMoveFileTool(): ToolDefinition {
   };
 }
 
-function createTrashFileTool(moveToTrash: (targetPath: string) => Promise<void>): ToolDefinition {
+function createTrashFileTool(
+  moveToTrash: (targetPath: string) => Promise<void>,
+  workspaceDir?: string,
+): ToolDefinition {
   return {
     name: "trash_file",
     description: "Move a local file or directory to the Windows Recycle Bin (reversible, never permanent delete).",
@@ -669,7 +727,7 @@ function createTrashFileTool(moveToTrash: (targetPath: string) => Promise<void>)
     riskLevel: "local_write",
     concurrencySafe: false,
     execute: async (args) => {
-      const targetPath = path.resolve(requireStringArg(args, "path"));
+      const targetPath = resolveToolPath(requireStringArg(args, "path"), workspaceDir);
       assertNotProtectedContainer(targetPath, "trash");
       await lstat(targetPath);
       await moveToTrash(targetPath);
@@ -681,18 +739,19 @@ function createTrashFileTool(moveToTrash: (targetPath: string) => Promise<void>)
 function createSinglePathGuard(
   operation: "read" | "write",
   pathPolicy: PathPolicyConfig,
+  workspaceDir?: string,
 ): PreToolUseHook {
   return ({ call, args }) => {
     const rawPath = args["path"];
     if (typeof rawPath !== "string") {
       return { decision: "deny", reason: `Tool "${call.name}" requires a string "path" argument.` };
     }
-    const decision = evaluatePathAccess(rawPath, operation, pathPolicy);
+    const decision = evaluatePathAccess(resolveToolPath(rawPath, workspaceDir), operation, pathPolicy);
     return decision.decision === "allow" ? undefined : decision;
   };
 }
 
-function createMovePathGuard(pathPolicy: PathPolicyConfig): PreToolUseHook {
+function createMovePathGuard(pathPolicy: PathPolicyConfig, workspaceDir?: string): PreToolUseHook {
   return ({ args }) => {
     const source = args["source"];
     const destination = args["destination"];
@@ -702,8 +761,16 @@ function createMovePathGuard(pathPolicy: PathPolicyConfig): PreToolUseHook {
         reason: 'Tool "move_file" requires string "source" and "destination" arguments.',
       };
     }
-    const sourceDecision = evaluatePathAccess(source, "write", pathPolicy);
-    const destDecision = evaluatePathAccess(destination, "write", pathPolicy);
+    const sourceDecision = evaluatePathAccess(
+      resolveToolPath(source, workspaceDir),
+      "write",
+      pathPolicy,
+    );
+    const destDecision = evaluatePathAccess(
+      resolveToolPath(destination, workspaceDir),
+      "write",
+      pathPolicy,
+    );
     if (
       sourceDecision.decision === "ask" &&
       destDecision.decision === "ask" &&
@@ -721,9 +788,10 @@ function createMovePathGuard(pathPolicy: PathPolicyConfig): PreToolUseHook {
 
 function createDefaultToolGuards(
   pathPolicy: PathPolicyConfig,
+  workspaceDir?: string,
 ): Readonly<Record<BuiltinToolName, PreToolUseHook | null>> {
-  const readGuard = createSinglePathGuard("read", pathPolicy);
-  const writeGuard = createSinglePathGuard("write", pathPolicy);
+  const readGuard = createSinglePathGuard("read", pathPolicy, workspaceDir);
+  const writeGuard = createSinglePathGuard("write", pathPolicy, workspaceDir);
   return {
     get_current_time: null,
     read_file: readGuard,
@@ -732,7 +800,7 @@ function createDefaultToolGuards(
     search_files: readGuard,
     write_file: writeGuard,
     edit_file: writeGuard,
-    move_file: createMovePathGuard(pathPolicy),
+    move_file: createMovePathGuard(pathPolicy, workspaceDir),
     trash_file: writeGuard,
   };
 }
@@ -743,6 +811,7 @@ export interface BuiltinToolsBundle {
 }
 
 export function createBuiltinTools(options: BuiltinToolsOptions = {}): BuiltinToolsBundle {
+  const workspaceDir = options.workspaceDir ? path.resolve(options.workspaceDir) : undefined;
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   const maxImageBytes = options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
   const maxReadLines = options.maxReadLines ?? DEFAULT_MAX_READ_LINES;
@@ -755,7 +824,7 @@ export function createBuiltinTools(options: BuiltinToolsOptions = {}): BuiltinTo
   const moveToTrash = options.moveToTrash ?? defaultMoveToWindowsRecycleBin;
   const riskLevels = options.riskLevels ?? {};
   const customHooks = options.preToolUseHooks ?? {};
-  const defaultGuards = createDefaultToolGuards(pathPolicy);
+  const defaultGuards = createDefaultToolGuards(pathPolicy, workspaceDir);
 
   const effectiveGuards = new Map<string, PreToolUseHook>();
   const toolNames: readonly BuiltinToolName[] = [
@@ -783,9 +852,9 @@ export function createBuiltinTools(options: BuiltinToolsOptions = {}): BuiltinTo
 
   const tools: readonly ToolDefinition[] = [
     withRiskOverride(createGetCurrentTimeTool(now)),
-    withRiskOverride(createReadFileTool(maxFileBytes, maxReadLines)),
-    withRiskOverride(createReadImageTool(maxImageBytes)),
-    withRiskOverride(createListDirTool()),
+    withRiskOverride(createReadFileTool(maxFileBytes, maxReadLines, workspaceDir)),
+    withRiskOverride(createReadImageTool(maxImageBytes, workspaceDir)),
+    withRiskOverride(createListDirTool(workspaceDir)),
     withRiskOverride(
       createSearchFilesTool(
         maxFileBytes,
@@ -793,12 +862,13 @@ export function createBuiltinTools(options: BuiltinToolsOptions = {}): BuiltinTo
         maxSearchVisitedEntries,
         maxSearchDurationMs,
         pathPolicy,
+        workspaceDir,
       ),
     ),
-    withRiskOverride(createWriteFileTool(maxFileBytes)),
-    withRiskOverride(createEditFileTool(maxFileBytes)),
-    withRiskOverride(createMoveFileTool()),
-    withRiskOverride(createTrashFileTool(moveToTrash)),
+    withRiskOverride(createWriteFileTool(maxFileBytes, workspaceDir)),
+    withRiskOverride(createEditFileTool(maxFileBytes, workspaceDir)),
+    withRiskOverride(createMoveFileTool(workspaceDir)),
+    withRiskOverride(createTrashFileTool(moveToTrash, workspaceDir)),
   ];
 
   const preToolUseHook: PreToolUseHook | undefined =

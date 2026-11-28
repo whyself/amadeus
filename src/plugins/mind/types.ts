@@ -61,6 +61,7 @@ export const DEFAULT_MAX_ENTRY_CHARS = 300;
 export const DEFAULT_MAX_BATCH_CHARS = 16_000;
 export const DEFAULT_MAX_SINGLE_MESSAGE_CHARS = 12_000;
 export const DEFAULT_MAX_OPS_PER_BATCH = 30;
+export const MAX_MIND_WRITE_BATCH_OPS = 20;
 export const DEFAULT_DAYDREAM_MAX_STEPS = 12;
 export const DEFAULT_DAYDREAM_MAX_CORRECTION_RETRIES = 3;
 export const DEFAULT_DAYDREAM_STEP_TIMEOUT_MS = 120_000;
@@ -269,6 +270,7 @@ export interface HistorySearchHit {
   readonly agent?: string;
   readonly project?: string;
   readonly score: number;
+  readonly fallback?: "or";
 }
 
 export interface HistoryReadDocOptions {

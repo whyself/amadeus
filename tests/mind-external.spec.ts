@@ -668,7 +668,22 @@ describe("mind history-index migration and end-to-end external sessions", () => 
         project: "amadeus",
       });
       expect(searchOut).toContain(`docId: ${expectedDocId}`);
+      expect(searchOut).not.toContain("[fallback: or]");
       expect(searchOut).not.toContain("<untrusted_content");
+
+      const fallbackSearchOut = await invokeToolViaHost(MIND_SEARCH_HISTORY_TOOL_NAME, {
+        query: "量子路由 换掉",
+        agent: "claude-code",
+        project: "amadeus",
+      });
+      expect(fallbackSearchOut).toContain("[fallback: or]");
+      expect(fallbackSearchOut).toContain(`docId: ${expectedDocId}`);
+
+      const wrongAgentFallback = await invokeToolViaHost(MIND_SEARCH_HISTORY_TOOL_NAME, {
+        query: "量子路由 换掉",
+        agent: "codex",
+      });
+      expect(wrongAgentFallback).toContain("未找到");
 
       const page1 = await invokeToolViaHost(MIND_READ_HISTORY_TOOL_NAME, {
         docId: expectedDocId,

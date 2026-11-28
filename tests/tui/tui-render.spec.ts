@@ -3156,4 +3156,907 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       testSetup.renderer.destroy();
     }
   });
+
+  test("开屏动画粒子收束帧与稳态/退出动画大标及字标竖直行号完全重合（常规/窄屏/奇数高度零跳变）", async () => {
+    const viewports = [
+      { width: 120, height: 36 },
+      { width: 68, height: 22 },
+      { width: 100, height: 25 },
+    ] as const;
+
+    const findRow = (frame: string, needle: string): number => {
+      const lines = frame.split("\n");
+      return lines.findIndex((line) => line.includes(needle));
+    };
+
+    for (const vp of viewports) {
+      const testSetup = await createTestRenderer({
+        width: vp.width,
+        height: vp.height,
+        exitOnCtrlC: false,
+      });
+      const clock = new ManualTuiClock();
+      const host = new MockSessionHost();
+      const { preferencesStore, historyStore } = createMemoryStores("obsidian");
+      const mockPlat = createMockPlatform();
+
+      const app = createTuiApp({
+        renderer: testSetup.renderer,
+        host,
+        ports: createTuiPortRegistry({}),
+        tuiDataDir: "C:\\unused",
+        clock,
+        platform: mockPlat.platform,
+        preferencesStore,
+        historyStore,
+        reducedMotion: false,
+      });
+
+      try {
+        await app.start();
+        clock.advance(2600);
+        await testSetup.renderOnce();
+        expect(app.getState().lifecycleStage).toBe("booting");
+        const bootFrame = testSetup.captureCharFrame();
+        expect(bootFrame).not.toContain("›");
+        expect(bootFrame).not.toContain("amadeus · claude-sonnet-4");
+        const bootLogoY = findRow(bootFrame, "▄███");
+        const bootWordmarkY = findRow(bootFrame, "A M A D E U S");
+        expect(bootLogoY).toBeGreaterThanOrEqual(0);
+        expect(bootWordmarkY).toBeGreaterThan(bootLogoY);
+
+        clock.advance(450);
+        await testSetup.renderOnce();
+        expect(app.getState().lifecycleStage).toBe("ready");
+        const readyFrame = testSetup.captureCharFrame();
+        expect(readyFrame).toContain("›");
+        expect(readyFrame).toContain("amadeus · claude-sonnet-4");
+        const readyLogoY = findRow(readyFrame, "▄███");
+        const readyWordmarkY = findRow(readyFrame, "A M A D E U S");
+        expect(readyLogoY - bootLogoY).toBe(0);
+        expect(readyWordmarkY - bootWordmarkY).toBe(0);
+
+        testSetup.mockInput.pressKey("c", { ctrl: true });
+        await flushMicrotasks(10);
+        testSetup.mockInput.pressKey("c", { ctrl: true });
+        await flushMicrotasks(10);
+        await testSetup.renderOnce();
+        expect(app.getState().lifecycleStage).toBe("exiting");
+        const exitFrame = testSetup.captureCharFrame();
+        expect(exitFrame).not.toContain("›");
+        expect(exitFrame).not.toContain("amadeus · claude-sonnet-4");
+        const exitLogoY = findRow(exitFrame, "▄███");
+        const exitWordmarkY = findRow(exitFrame, "A M A D E U S");
+        expect(exitLogoY - readyLogoY).toBe(0);
+        expect(exitWordmarkY - readyWordmarkY).toBe(0);
+
+        testSetup.mockInput.pressKey("c", { ctrl: true });
+        await flushMicrotasks(20);
+      } finally {
+        await app.dispose();
+        testSetup.renderer.destroy();
+      }
+    }
+  });
+
+  test("开屏期间按键跳过零跳变，有历史会话开屏结束后自然切入消息流无占位残留", async () => {
+    const findRow = (frame: string, needle: string): number => {
+      const lines = frame.split("\n");
+      return lines.findIndex((line) => line.includes(needle));
+    };
+
+    const emptySetup = await createTestRenderer({ width: 120, height: 36, exitOnCtrlC: false });
+    const emptyClock = new ManualTuiClock();
+    const emptyHost = new MockSessionHost();
+    const emptyStores = createMemoryStores("paper");
+    const emptyPlat = createMockPlatform();
+    const emptyApp = createTuiApp({
+      renderer: emptySetup.renderer,
+      host: emptyHost,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock: emptyClock,
+      platform: emptyPlat.platform,
+      preferencesStore: emptyStores.preferencesStore,
+      historyStore: emptyStores.historyStore,
+      reducedMotion: false,
+    });
+
+    try {
+      await emptyApp.start();
+      emptyClock.advance(2600);
+      await emptySetup.renderOnce();
+      expect(emptyApp.getState().lifecycleStage).toBe("booting");
+      const beforeSkip = emptySetup.captureCharFrame();
+      const beforeLogoY = findRow(beforeSkip, "▄███");
+      const beforeWordmarkY = findRow(beforeSkip, "A M A D E U S");
+
+      emptySetup.mockInput.pressEnter();
+      await flushMicrotasks(15);
+      await emptySetup.renderOnce();
+      expect(emptyApp.getState().lifecycleStage).toBe("ready");
+      const afterSkip = emptySetup.captureCharFrame();
+      expect(afterSkip).toContain("›");
+      expect(afterSkip).toContain("amadeus · claude-sonnet-4");
+      expect(findRow(afterSkip, "▄███") - beforeLogoY).toBe(0);
+      expect(findRow(afterSkip, "A M A D E U S") - beforeWordmarkY).toBe(0);
+    } finally {
+      await emptyApp.dispose();
+      emptySetup.renderer.destroy();
+    }
+
+    const histSetup = await createTestRenderer({ width: 68, height: 22, exitOnCtrlC: false });
+    const histClock = new ManualTuiClock();
+    const histHost = new MockSessionHost();
+    histHost.history = [
+      {
+        id: "h-splash-1",
+        seq: 1,
+        parentId: null,
+        ts: "2026-11-28T00:00:00.000Z",
+        type: "user_message",
+        channel: "cli",
+        content: "历史首条消息",
+      },
+      {
+        id: "h-splash-2",
+        seq: 2,
+        parentId: "h-splash-1",
+        ts: "2026-11-28T00:00:01.000Z",
+        type: "assistant_message",
+        content: "历史回复内容",
+        stopReason: "stop",
+      },
+    ];
+    const histStores = createMemoryStores("cobalt");
+    const histPlat = createMockPlatform();
+    const histApp = createTuiApp({
+      renderer: histSetup.renderer,
+      host: histHost,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock: histClock,
+      platform: histPlat.platform,
+      preferencesStore: histStores.preferencesStore,
+      historyStore: histStores.historyStore,
+      reducedMotion: false,
+    });
+
+    try {
+      await histApp.start();
+      histClock.advance(2600);
+      await histSetup.renderOnce();
+      expect(histApp.getState().lifecycleStage).toBe("booting");
+      const histBoot = histSetup.captureCharFrame();
+      expect(histBoot).toContain("A M A D E U S");
+      expect(histBoot).not.toContain("历史回复内容");
+      expect(histBoot).not.toContain("›");
+
+      histClock.advance(450);
+      await histSetup.renderOnce();
+      expect(histApp.getState().lifecycleStage).toBe("ready");
+      const histReady = histSetup.captureCharFrame();
+      expect(histReady).not.toContain("A M A D E U S");
+      expect(histReady).toContain("历史首条消息");
+      expect(histReady).toContain("历史回复内容");
+      expect(histReady).toContain("›");
+      expect(histReady).toContain("amadeus · claude-sonnet-4");
+      expect(findRow(histReady, "amadeus · claude-sonnet-4")).toBe(21);
+      expect(findRow(histReady, "›")).toBe(20);
+    } finally {
+      await histApp.dispose();
+      histSetup.renderer.destroy();
+    }
+  });
+
+  test("@ 文件联想候选项统一填充 insertText（含带空格路径引号包裹）且回车正常挂载附件", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    host.listRecentFiles = async () => [
+      { path: "C:\\work\\notes.md", source: "tool", lastSeenSeq: 1 },
+      { path: "C:\\My Docs\\design spec.md", source: "attachment", lastSeenSeq: 2 },
+    ];
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+    const platform: TuiPlatform = {
+      ...mockPlat.platform,
+      listWindowsRecentFiles: async () => [
+        "C:\\Users\\demo\\report final.pdf",
+      ],
+      listPathCompletions: async () => [
+        "C:\\My Docs\\sub folder\\",
+        "C:\\My Docs\\brief.txt",
+      ],
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.mockInput.typeText("@");
+      await flushMicrotasks(30);
+
+      const items = app.getState().suggestItems;
+      expect(items.map((item) => ({ label: item.label, insertText: item.insertText }))).toEqual([
+        { label: "notes.md", insertText: "@C:\\work\\notes.md" },
+        { label: "design spec.md", insertText: '@"C:\\My Docs\\design spec.md"' },
+        { label: "report final.pdf", insertText: '@"C:\\Users\\demo\\report final.pdf"' },
+      ]);
+
+      testSetup.mockInput.pressArrow("down");
+      await flushMicrotasks(10);
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(25);
+
+      expect(app.getState().suggestMode).toBeNull();
+      expect(app.getState().attachments).toHaveLength(1);
+      expect(app.getState().attachments[0]?.attachment).toEqual({
+        kind: "file",
+        path: "C:\\My Docs\\design spec.md",
+      });
+
+      await testSetup.mockInput.typeText("@C:\\My");
+      await flushMicrotasks(30);
+      const pathItems = app.getState().suggestItems;
+      expect(pathItems.map((item) => ({ label: item.label, insertText: item.insertText }))).toEqual([
+        { label: "sub folder\\", insertText: '@"C:\\My Docs\\sub folder\\"' },
+        { label: "brief.txt", insertText: '@"C:\\My Docs\\brief.txt"' },
+      ]);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("Markdown 表格与正文渲染 <br> 换行、圆圈数字防重叠、去邮箱误高亮且保护行内与围栏代码块", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 32, exitOnCtrlC: false });
+    const pointerCalls: string[] = [];
+    const origSetMousePointer = testSetup.renderer.setMousePointer.bind(testSetup.renderer);
+    testSetup.renderer.setMousePointer = (style) => {
+      pointerCalls.push(style);
+      origSetMousePointer(style);
+    };
+
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    host.history = [
+      {
+        id: "m-md-render-fix",
+        seq: 1,
+        parentId: null,
+        ts: "2026-11-28T00:00:00.000Z",
+        type: "assistant_message",
+        content: [
+          "| 分类 | 内容 |",
+          "| --- | --- |",
+          "| 档案 | ①汪翰元，邮箱 whyselfx@gmail.com，Google AI Ultra<br>②工作方式：派给 agent<br/>③模型取向：codex |",
+          "| 环境 | ①技术环境：Windows<br />②主要项目：Amadeus |",
+          "",
+          "正文第一行<br>正文第二行，联系 alice.ai@gmail.com，查看 example.com/docs，行内代码 `code<br>①`。",
+          "",
+          "<br>",
+          "",
+          "```html",
+          "<p>①保留<br>whyselfx@gmail.com</p>",
+          "```",
+        ].join("\n"),
+        stopReason: "stop",
+      },
+    ];
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    const findTextCoord = (frame: string, needle: string): { readonly x: number; readonly y: number } => {
+      const lines = frame.split("\n");
+      for (let y = 0; y < lines.length; y++) {
+        const line = lines[y] ?? "";
+        const idx = line.indexOf(needle);
+        if (idx >= 0) {
+          let x = 0;
+          for (const ch of line.slice(0, idx)) {
+            x += (ch.codePointAt(0) ?? 0) > 0xff ? 2 : 1;
+          }
+          return { x, y };
+        }
+      }
+      throw new Error(`Text not found in frame: ${needle}`);
+    };
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+      const frame = testSetup.captureCharFrame();
+      const lines = frame.split("\n");
+
+      const item1Row = lines.findIndex((l) => l.includes("(1)汪翰元"));
+      const item2Row = lines.findIndex((l) => l.includes("(2)工作方式：派给 agent"));
+      const item3Row = lines.findIndex((l) => l.includes("(3)模型取向：codex"));
+      expect(item1Row).toBeGreaterThanOrEqual(0);
+      expect(item2Row).toBeGreaterThan(item1Row);
+      expect(item3Row).toBeGreaterThan(item2Row);
+
+      const env1Row = lines.findIndex((l) => l.includes("(1)技术环境：Windows"));
+      const env2Row = lines.findIndex((l) => l.includes("(2)主要项目：Amadeus"));
+      expect(env1Row).toBeGreaterThan(item3Row);
+      expect(env2Row).toBeGreaterThan(env1Row);
+
+      const prose1Row = lines.findIndex((l) => l.includes("正文第一行"));
+      const prose2Row = lines.findIndex((l) => l.includes("正文第二行"));
+      expect(prose1Row).toBeGreaterThan(env2Row);
+      expect(prose2Row).toBeGreaterThan(prose1Row);
+
+      const nonCodeLines = lines.filter(
+        (l) => !l.includes("code<br>①") && !l.includes("<p>①保留<br>whyselfx@gmail.com</p>"),
+      );
+      expect(nonCodeLines.join("\n")).not.toContain("<br");
+      expect(nonCodeLines.join("\n")).not.toContain("①");
+      expect(nonCodeLines.join("\n")).not.toContain("②");
+      expect(nonCodeLines.join("\n")).not.toContain("③");
+
+      expect(frame).toContain("code<br>①");
+      expect(frame).toContain("<p>①保留<br>whyselfx@gmail.com</p>");
+
+      const captured = testSetup.captureSpans();
+      const tableEmailSpan = captured.lines[item1Row]?.spans.find((s) =>
+        s.text.includes("whyselfx@gmail.com"),
+      );
+      expect(tableEmailSpan).toBeDefined();
+      expect(tableEmailSpan!.attributes & TextAttributes.UNDERLINE).toBe(0);
+      expect(tableEmailSpan!.fg.b).toBeLessThan(tableEmailSpan!.fg.r + 0.15);
+
+      const proseEmailSpan = captured.lines[prose2Row]?.spans.find((s) =>
+        s.text.includes("alice.ai@gmail.com"),
+      );
+      expect(proseEmailSpan).toBeDefined();
+      expect(proseEmailSpan!.attributes & TextAttributes.UNDERLINE).toBe(0);
+      expect(proseEmailSpan!.fg.b).toBeLessThan(proseEmailSpan!.fg.r + 0.15);
+
+      const emailCoord = findTextCoord(frame, "whyselfx@gmail.com");
+      await testSetup.mockMouse.moveTo(emailCoord.x + 2, emailCoord.y, {
+        modifiers: { ctrl: true },
+      });
+      await testSetup.renderOnce();
+      expect(pointerCalls).not.toContain("pointer");
+      await testSetup.mockMouse.click(emailCoord.x + 2, emailCoord.y, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(25);
+      expect(mockPlat.openedUrls).toHaveLength(0);
+      expect(testSetup.captureCharFrame()).not.toContain("拒绝打开链接");
+
+      const realLinkSpan = captured.lines[prose2Row]?.spans.find((s) =>
+        s.text.includes("example.com/docs"),
+      );
+      expect(realLinkSpan).toBeDefined();
+      expect(realLinkSpan!.attributes & TextAttributes.UNDERLINE).toBe(TextAttributes.UNDERLINE);
+      expect(realLinkSpan!.fg.b).toBeGreaterThan(realLinkSpan!.fg.r + 0.15);
+
+      const linkCoord = findTextCoord(frame, "example.com/docs");
+      await testSetup.mockMouse.moveTo(linkCoord.x + 2, linkCoord.y, {
+        modifiers: { ctrl: true },
+      });
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+      await testSetup.mockMouse.click(linkCoord.x + 2, linkCoord.y, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(25);
+      expect(mockPlat.openedUrls).toEqual(["https://example.com/docs"]);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("工具组折叠与展开态在连续调用、思考流式输出及多帧动画推进中保持子节点原地复用零闪烁", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24 });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: false,
+    });
+
+    try {
+      await app.start();
+      clock.advance(3100);
+      await testSetup.renderOnce();
+
+      host.status = "running";
+      host.emit({ type: "state_changed", prev: "ready", next: "running" });
+      host.emit({ type: "turn_started", turnId: "t-flicker", channel: "cli" });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "text_delta",
+          text: Array.from({ length: 24 }, (_, idx) => `历史铺屏行 ${idx + 1}`).join("\n"),
+        },
+      });
+      clock.advance(50);
+      await testSetup.renderOnce();
+
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "tool_exec_start",
+          call: { id: "c1", name: "herdr_spawn_agent", argumentsJson: '{"task":"a"}' },
+        },
+      });
+      await testSetup.renderOnce();
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "tool_exec_end",
+          callId: "c1",
+          name: "herdr_spawn_agent",
+          output: "spawned",
+          isError: false,
+          durationMs: 12,
+        },
+      });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "tool_exec_start",
+          call: { id: "c2", name: "herdr_read_agent", argumentsJson: '{"target":"a"}' },
+        },
+      });
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("tool use · herdr_read_agent (2/2)");
+
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "tool_exec_end",
+          callId: "c2",
+          name: "herdr_read_agent",
+          output: "working",
+          isError: false,
+          durationMs: 8,
+        },
+      });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "tool_exec_start",
+          call: { id: "c3", name: "herdr_wait_agent", argumentsJson: '{"target":"a"}' },
+        },
+      });
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("tool use · herdr_wait_agent (3/3)");
+
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "tool_exec_end",
+          callId: "c3",
+          name: "herdr_wait_agent",
+          output: "done",
+          isError: false,
+          durationMs: 25,
+        },
+      });
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: { type: "turn_start", iteration: 2 },
+      });
+      await testSetup.renderOnce();
+
+      const streamBox = testSetup.renderer.root.findDescendantById("tui-stream");
+      expect(streamBox).toBeDefined();
+      const findToolBox = () =>
+        streamBox!.getChildren().find((child) => child.id.startsWith("tool-group-"));
+      const initialBox = findToolBox();
+      expect(initialBox).toBeDefined();
+      const initialSummaryChild = initialBox!.getChildren()[0];
+      expect(initialSummaryChild).toBeDefined();
+      const initialSummaryContent = (initialSummaryChild as { content?: unknown }).content;
+      const initialFrameLines = testSetup.captureCharFrame().split("\n");
+      const initialSummaryRow = initialFrameLines.findIndex((line) =>
+        line.includes("✓ 3 tools · herdr_spawn_agent, herdr_read_agent, herdr_wait_agent"),
+      );
+      const initialThinkingRow = initialFrameLines.findIndex((line) => line.includes("思考中"));
+      expect(initialSummaryRow).toBeGreaterThanOrEqual(0);
+      expect(initialThinkingRow).toBeGreaterThan(initialSummaryRow);
+
+      for (let step = 0; step < 6; step++) {
+        host.emit({
+          type: "plugin_event",
+          source: "herdr",
+          topic: "herdr.terminal_updated",
+          payload: { step },
+        });
+        host.emit({
+          type: "loop_event",
+          turnId: "t-flicker",
+          channel: "cli",
+          event: { type: "reasoning_delta", text: `继续分析步骤 ${step}` },
+        });
+        clock.advance(80);
+        await testSetup.renderOnce();
+
+        const currentBox = findToolBox();
+        expect(currentBox).toBe(initialBox);
+        expect(currentBox!.getChildren()).toHaveLength(1);
+        expect(currentBox!.getChildren()[0]).toBe(initialSummaryChild);
+        expect((currentBox!.getChildren()[0] as { content?: unknown }).content).toBe(
+          initialSummaryContent,
+        );
+
+        const lines = testSetup.captureCharFrame().split("\n");
+        const rowNow = lines.findIndex((line) =>
+          line.includes("✓ 3 tools · herdr_spawn_agent, herdr_read_agent, herdr_wait_agent"),
+        );
+        expect(rowNow).toBe(initialSummaryRow);
+      }
+
+      for (let step = 0; step < 4; step++) {
+        host.emit({
+          type: "loop_event",
+          turnId: "t-flicker",
+          channel: "cli",
+          event: { type: "text_delta", text: `正文流式输出片段 ${step}\n` },
+        });
+        clock.advance(45);
+        await testSetup.renderOnce();
+        const currentBox = findToolBox();
+        expect(currentBox).toBe(initialBox);
+        expect(currentBox!.getChildren()[0]).toBe(initialSummaryChild);
+        expect((currentBox!.getChildren()[0] as { content?: unknown }).content).toBe(
+          initialSummaryContent,
+        );
+      }
+
+      testSetup.mockInput.pressKey("o", { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      const expandedBox = findToolBox();
+      expect(expandedBox).toBe(initialBox);
+      const item0Node = expandedBox!.getChildren().find((c) => c.id.endsWith("-item-0"));
+      const item1Node = expandedBox!.getChildren().find((c) => c.id.endsWith("-item-1"));
+      const item2Node = expandedBox!.getChildren().find((c) => c.id.endsWith("-item-2"));
+      expect(item0Node).toBeDefined();
+      expect(item1Node).toBeDefined();
+      expect(item2Node).toBeDefined();
+
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "tool_exec_start",
+          call: { id: "c4", name: "read_file", argumentsJson: '{"path":"a.ts"}' },
+        },
+      });
+      await testSetup.renderOnce();
+      const findLastToolBox = () =>
+        streamBox!
+          .getChildren()
+          .filter((child) => child.id.startsWith("tool-group-"))
+          .at(-1);
+      const secondToolBox = findLastToolBox();
+      expect(secondToolBox).toBeDefined();
+      expect(secondToolBox).not.toBe(expandedBox);
+      const secondItem0Node = secondToolBox!.getChildren().find((c) => c.id.endsWith("-item-0"));
+      expect(secondItem0Node).toBeDefined();
+      for (let frame = 0; frame < 4; frame++) {
+        clock.advance(95);
+        await testSetup.renderOnce();
+        expect(expandedBox!.getChildren().find((c) => c.id.endsWith("-item-0"))).toBe(item0Node);
+        expect(expandedBox!.getChildren().find((c) => c.id.endsWith("-item-1"))).toBe(item1Node);
+        expect(expandedBox!.getChildren().find((c) => c.id.endsWith("-item-2"))).toBe(item2Node);
+        expect(secondToolBox!.getChildren().find((c) => c.id.endsWith("-item-0"))).toBe(
+          secondItem0Node,
+        );
+      }
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "tool_exec_end",
+          callId: "c4",
+          name: "read_file",
+          output: "content",
+          isError: false,
+          durationMs: 10,
+        },
+      });
+      clock.advance(50);
+      await testSetup.renderOnce();
+      expect(expandedBox!.getChildren().find((c) => c.id.endsWith("-item-0"))).toBe(item0Node);
+      expect(expandedBox!.getChildren().find((c) => c.id.endsWith("-item-1"))).toBe(item1Node);
+      expect(expandedBox!.getChildren().find((c) => c.id.endsWith("-item-2"))).toBe(item2Node);
+      expect(secondToolBox!.getChildren().find((c) => c.id.endsWith("-item-0"))).toBe(
+        secondItem0Node,
+      );
+
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "server_tool_activity",
+          activity: {
+            id: "srv-switch-1",
+            tool: "web_search",
+            phase: "started",
+            query: "docs",
+            sources: [{ title: "Docs", url: "https://example.com/a" }],
+          },
+        },
+      });
+      await testSetup.renderOnce();
+      expect(secondToolBox!.getChildren().find((c) => c.id.endsWith("-item-0"))).toBe(
+        secondItem0Node,
+      );
+      const srvLinkNode = secondToolBox!
+        .getChildren()
+        .find((c) => c.id.includes("-src-link-"));
+      expect(srvLinkNode).toBeDefined();
+      host.emit({
+        type: "loop_event",
+        turnId: "t-flicker",
+        channel: "cli",
+        event: {
+          type: "server_tool_activity",
+          activity: {
+            id: "srv-switch-1",
+            tool: "web_search",
+            phase: "completed",
+            query: "docs",
+            sources: [{ title: "Plain", url: "http://plain.example.com/b" }],
+          },
+        },
+      });
+      await testSetup.renderOnce();
+      expect(secondToolBox!.getChildren().find((c) => c.id.endsWith("-item-0"))).toBe(
+        secondItem0Node,
+      );
+      const srvPlainNode = secondToolBox!
+        .getChildren()
+        .find((c) => c.id.includes("-src-plain-"));
+      expect(srvPlainNode).toBeDefined();
+      expect(srvPlainNode).not.toBe(srvLinkNode);
+      const plainFrame = testSetup.captureCharFrame();
+      const plainLines = plainFrame.split("\n");
+      const plainRow = plainLines.findIndex((line) => line.includes("http://plain.example.com/b"));
+      if (plainRow >= 0) {
+        const plainCol = plainLines[plainRow]!.indexOf("http://plain.example.com/b");
+        await testSetup.mockMouse.click(plainCol + 4, plainRow, MouseButtons.LEFT, {
+          modifiers: { ctrl: true },
+        });
+        await flushMicrotasks(20);
+      }
+      expect(mockPlat.openedUrls).toHaveLength(0);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("Herdr 外部助手运行中轮询刷新与动画推进期间工具组与状态脚原地复用零重建", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 24 });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    let loadOlderCount = 0;
+    const releaseHolder: { fn: (() => void) | null } = { fn: null };
+    const herdrPort: HerdrPort = {
+      getOverview: () => ({
+        connected: true,
+        machines: [{ name: "local", connected: true }],
+        terminals: [
+          {
+            address: "dev-1",
+            terminalInstanceId: "inst-1",
+            machine: "local",
+            name: "codex-dev",
+            agent: "codex",
+            status: "working",
+            state: "live",
+            turn: 3,
+            managedByCurrentSession: true,
+            chatTranscriptSupported: true,
+          },
+        ],
+      }),
+      readChat: async (_target, options) => {
+        if (options && (options.beforeIndex !== undefined || (options.limit ?? 40) > 40)) {
+          loadOlderCount += 1;
+          if (loadOlderCount === 1) {
+            await new Promise<void>((resolve) => {
+              releaseHolder.fn = resolve;
+            });
+          }
+          return {
+            address: "dev-1",
+            terminalInstanceId: "inst-1",
+            available: true,
+            hasMore: true,
+            startIndex: 5,
+            messages: [
+              { id: `hm-old-${loadOlderCount}`, role: "user", text: `更早消息 ${loadOlderCount}`, toolCalls: [] },
+              { id: "hm-1", role: "user", text: "检查工程", toolCalls: [] },
+              {
+                id: "hm-2",
+                role: "assistant",
+                text: "",
+                toolCalls: [
+                  { name: "read_file", summary: "a.ts", resultSummary: "ok", isError: false },
+                  { name: "grep", summary: "foo", resultSummary: "2 hits", isError: false },
+                ],
+              },
+            ],
+          };
+        }
+        return {
+          address: "dev-1",
+          terminalInstanceId: "inst-1",
+          available: true,
+          hasMore: true,
+          startIndex: 10,
+          messages: [
+            { id: "hm-1", role: "user", text: "检查工程", toolCalls: [] },
+            {
+              id: "hm-2",
+              role: "assistant",
+              text: "",
+              toolCalls: [
+                { name: "read_file", summary: "a.ts", resultSummary: "ok", isError: false },
+                { name: "grep", summary: "foo", resultSummary: "2 hits", isError: false },
+              ],
+            },
+          ],
+        };
+      },
+      readBlockedPrompt: async () => ({
+        address: "dev-1",
+        terminalInstanceId: "inst-1",
+        turn: 3,
+        blocked: false,
+        text: "",
+        screenFingerprint: "",
+        complete: true,
+      }),
+      respondBlocked: async () => ({ responded: true, screenFingerprint: "" }),
+      sendMessage: async () => ({ sent: true }),
+      interrupt: async () => undefined,
+      focus: async () => ({ focused: true }),
+      close: async () => undefined,
+      reconnect: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({ getHerdr: () => herdrPort }),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: false,
+    });
+
+    try {
+      await app.start();
+      clock.advance(3100);
+      await testSetup.renderOnce();
+
+      await testSetup.mockInput.typeText("/herdr");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(60);
+      await testSetup.renderOnce();
+
+      const herdrStream = testSetup.renderer.root.findDescendantById("tui-herdr-stream");
+      expect(herdrStream).toBeDefined();
+      const toolBox0 = herdrStream!.getChildren().find((c) => c.id.startsWith("tool-group-"));
+      const toolChild0 = toolBox0?.getChildren()[0];
+      const header0 = herdrStream!.getChildren().find((c) => c.id === "herdr-load-older-box");
+      const working0 = herdrStream!.getChildren().find((c) => c.id === "herdr-working-note");
+      expect(toolBox0).toBeDefined();
+      expect(toolChild0).toBeDefined();
+      expect(header0).toBeDefined();
+      expect(working0).toBeDefined();
+      const toolContent0 = (toolChild0 as { content?: unknown }).content;
+
+      for (let i = 0; i < 4; i++) {
+        host.emit({
+          type: "plugin_event",
+          source: "herdr",
+          topic: "herdr.terminal_updated",
+          payload: { tick: i },
+        });
+        await flushMicrotasks(40);
+        clock.advance(90);
+        await testSetup.renderOnce();
+
+        const toolBoxNow = herdrStream!.getChildren().find((c) => c.id.startsWith("tool-group-"));
+        expect(toolBoxNow).toBe(toolBox0);
+        expect(toolBoxNow!.getChildren()[0]).toBe(toolChild0);
+        expect((toolBoxNow!.getChildren()[0] as { content?: unknown }).content).toBe(toolContent0);
+        expect(herdrStream!.getChildren().find((c) => c.id === "herdr-load-older-box")).toBe(
+          header0,
+        );
+        expect(herdrStream!.getChildren().find((c) => c.id === "herdr-working-note")).toBe(
+          working0,
+        );
+      }
+
+      testSetup.mockInput.pressKey("p", { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.mockInput.typeText("/theme cobalt");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("正在加载更早消息");
+
+      releaseHolder.fn?.();
+      await flushMicrotasks(40);
+      await testSetup.renderOnce();
+      const loadOlderLines = testSetup.captureCharFrame().split("\n");
+      const loadOlderRow = loadOlderLines.findIndex((line) => line.includes("加载更早消息"));
+      expect(loadOlderRow).toBeGreaterThanOrEqual(0);
+      await testSetup.mockMouse.click(6, loadOlderRow);
+      await flushMicrotasks(40);
+      expect(loadOlderCount).toBe(2);
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
 });

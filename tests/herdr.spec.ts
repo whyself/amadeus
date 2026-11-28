@@ -18,6 +18,7 @@ import {
   HERDR_RESPOND_BLOCKED_TOOL_NAME,
   HERDR_SEND_AGENT_TOOL_NAME,
   HERDR_SPAWN_AGENT_TOOL_NAME,
+  HERDR_STATIC_GUIDANCE_TEXT,
   HERDR_TOPOLOGY_CHANGED_TOPIC,
   HERDR_WAIT_AGENT_TOOL_NAME,
   HerdrTranscriptMapper,
@@ -4181,6 +4182,423 @@ describe("Herdr HostPlugin、审批快照与 Scheduler 端到端联动", () => {
       expect(preservedRes.terminals[0]?.turn).toBe(5);
 
       await host2.stop();
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Herdr 静态规程加固、herdr_list 脱敏程序默认参数摘要、herdr_interrupt_agent 空闲幂等与底栏指纹降噪", async () => {
+    expect(HERDR_STATIC_GUIDANCE_TEXT).toContain("严禁向已有其他任务或非空会话的外部 Agent 复派无关任务");
+    expect(HERDR_STATIC_GUIDANCE_TEXT).toContain("说明角色分工、模型与工作目录并获同意");
+    expect(HERDR_STATIC_GUIDANCE_TEXT).toContain("严禁尝试修改用户的 `programs.json` / `templates.json`");
+    expect(HERDR_STATIC_GUIDANCE_TEXT).toContain("独立发送 `/new`");
+
+    const promptHeader = [
+      "Allow tool execution?",
+      "Command: bun test tests/herdr.spec.ts",
+      "1. Allow once  2. Deny",
+    ].join("\n");
+    const screenTick1 = `${promptHeader}\n思考中 · 12s · TPS 61.9t/s · 配额 82%`;
+    const screenTick2 = `${promptHeader}\n思考中 · 13s · TPS 58.4t/s · 配额 81%`;
+    expect(computeScreenFingerprint(screenTick1)).toBe(computeScreenFingerprint(screenTick2));
+
+    const screenTwoBar1 = [
+      "Approve running command?",
+      "git status",
+      "[y/N]",
+      "⠋ Working · 00:12 · ↑ 1.2k ↓ 450 tokens",
+      "Quota: 82% · 61.9 t/s",
+    ].join("\n");
+    const screenTwoBar2 = [
+      "Approve running command?",
+      "git status",
+      "[y/N]",
+      "⠙ Working · 00:15 · ↑ 1.5k ↓ 520 tokens",
+      "Quota: 80% · 54.3 t/s",
+    ].join("\n");
+    expect(computeScreenFingerprint(screenTwoBar1)).toBe(computeScreenFingerprint(screenTwoBar2));
+
+    const screenCmdChanged1Char = [
+      "Allow tool execution?",
+      "Command: bun test tests/herdr.spec.tx",
+      "1. Allow once  2. Deny",
+      "思考中 · 12s · TPS 61.9t/s · 配额 82%",
+    ].join("\n");
+    expect(computeScreenFingerprint(screenCmdChanged1Char)).not.toBe(
+      computeScreenFingerprint(screenTick1),
+    );
+
+    const screenOptChanged1 = [
+      "Approve command?",
+      "Command: echo hi",
+      "1. Allow once (12s)",
+      "2. Deny",
+    ].join("\n");
+    const screenOptChanged2 = [
+      "Approve command?",
+      "Command: echo hi",
+      "1. Allow once (13s)",
+      "2. Deny",
+    ].join("\n");
+    expect(computeScreenFingerprint(screenOptChanged1)).not.toBe(
+      computeScreenFingerprint(screenOptChanged2),
+    );
+
+    const screenBareCmd1 = ["Confirm execution", "Target worker", "sleep 12s"].join("\n");
+    const screenBareCmd2 = ["Confirm execution", "Target worker", "sleep 13s"].join("\n");
+    expect(computeScreenFingerprint(screenBareCmd1)).not.toBe(
+      computeScreenFingerprint(screenBareCmd2),
+    );
+
+    const screenPathLastLine1 = ["Confirm execution", "Target worker", "ctx · ./tmp/12s"].join("\n");
+    const screenPathLastLine2 = ["Confirm execution", "Target worker", "ctx · ./tmp/13s"].join("\n");
+    expect(computeScreenFingerprint(screenPathLastLine1)).not.toBe(
+      computeScreenFingerprint(screenPathLastLine2),
+    );
+
+    const screenStatusTextChanged = `${promptHeader}\n思考终 · 12s · TPS 61.9t/s · 配额 82%`;
+    expect(computeScreenFingerprint(screenStatusTextChanged)).not.toBe(
+      computeScreenFingerprint(screenTick1),
+    );
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-herdr-p14-"));
+    try {
+      const programsJsonPath = path.join(tmpDir, "programs.json");
+      const longArg = `prompt-${"x".repeat(120)}`;
+      await writeFile(
+        programsJsonPath,
+        JSON.stringify({
+          programs: {
+            agy: {
+              name: "Antigravity CLI",
+              run: [
+                "agy",
+                "--continue",
+                "--model",
+                "gemini-2.5-pro",
+                "--api-key",
+                "sk-super-secret-value-123456",
+                "--token=ghp_1234567890abcdef",
+                "-k",
+                "short-flag-secret",
+                "MY_SECRET=top-secret-env",
+                "https://alice:pass123@proxy.example.com/v1?mode=fast",
+                "https://ghp_userinfo999@git.example.com/org/repo",
+                "--proxy=https://bob:pw456@proxy.example.com/?a=1",
+                longArg,
+              ],
+            },
+            claude: {
+              name: "Claude Code",
+              run: ["claude", "--dangerously-skip-permissions", "--profile", "dev"],
+            },
+          },
+        }),
+        "utf8",
+      );
+
+      const core = new MockHerdrCoreBackend();
+      core.terminals.set("t-working", {
+        address: "t-working",
+        machine: "local",
+        agent: "claude",
+        cwd: tmpDir,
+        argv: ["claude"],
+        state: "live",
+        status: "working",
+        turn: 2,
+        createdMs: 10_000,
+        labels: { "amadeus.managed": "true" },
+        foreground: { program: "claude", pid: 3001 },
+      });
+      core.terminals.set("t-idle", {
+        address: "t-idle",
+        machine: "local",
+        agent: "codex",
+        cwd: tmpDir,
+        argv: ["codex", "--no-daemon"],
+        state: "live",
+        status: "idle",
+        turn: 2,
+        createdMs: 10_001,
+        labels: { "amadeus.managed": "true" },
+        foreground: { program: "codex", pid: 3002 },
+      });
+      core.terminals.set("t-done", {
+        address: "t-done",
+        machine: "local",
+        agent: "claude",
+        cwd: tmpDir,
+        argv: ["claude"],
+        state: "live",
+        status: "done",
+        turn: 3,
+        createdMs: 10_002,
+        labels: { "amadeus.managed": "true" },
+        foreground: { program: "claude", pid: 3003 },
+      });
+      core.terminals.set("t-shell", {
+        address: "t-shell",
+        machine: "local",
+        agent: "claude",
+        cwd: tmpDir,
+        argv: ["powershell.exe", "-NoExit"],
+        state: "live",
+        status: "idle",
+        turn: 1,
+        createdMs: 10_003,
+        labels: {},
+        foreground: { program: "pwsh.exe", pid: 3004 },
+      });
+      core.terminals.set("t-finished", {
+        address: "t-finished",
+        machine: "local",
+        agent: "claude",
+        cwd: tmpDir,
+        argv: ["claude"],
+        state: "finished",
+        status: "idle",
+        turn: 1,
+        createdMs: 10_004,
+        labels: {},
+        foreground: { program: "claude", pid: 3005 },
+      });
+      core.terminals.set("t-blocked", {
+        address: "t-blocked",
+        machine: "local",
+        agent: "claude",
+        cwd: tmpDir,
+        argv: ["claude"],
+        state: "live",
+        status: "blocked",
+        turn: 4,
+        createdMs: 10_005,
+        labels: { "amadeus.managed": "true" },
+        foreground: { program: "claude", pid: 3006 },
+      });
+      core.screens.set("t-blocked", screenTick1);
+      const blockedFp = computeScreenFingerprint(screenTick1);
+
+      const { plugin } = createHerdrPluginWithHandle({
+        backend: core,
+        enableAppBridge: false,
+        programsJsonPath,
+      });
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("list-1", HERDR_LIST_TOOL_NAME, {})) yield c;
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("int-working", HERDR_INTERRUPT_AGENT_TOOL_NAME, {
+              target: "t-working",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("int-idle", HERDR_INTERRUPT_AGENT_TOOL_NAME, {
+              target: "t-idle",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("int-done", HERDR_INTERRUPT_AGENT_TOOL_NAME, {
+              target: "t-done",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("int-shell", HERDR_INTERRUPT_AGENT_TOOL_NAME, {
+              target: "t-shell",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("int-finished", HERDR_INTERRUPT_AGENT_TOOL_NAME, {
+              target: "t-finished",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of toolCallChunks("int-blocked", HERDR_INTERRUPT_AGENT_TOOL_NAME, {
+              target: "t-blocked",
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            core.screens.set("t-blocked", screenTick2);
+            for (const c of toolCallChunks("resp-ok", HERDR_RESPOND_BLOCKED_TOOL_NAME, {
+              target: "t-blocked",
+              promptSummary: "Allow bun test",
+              expectedScreenFingerprint: blockedFp,
+              keys: ["1", "Enter"],
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            core.screens.set("t-blocked", screenCmdChanged1Char);
+            for (const c of toolCallChunks("resp-mismatch", HERDR_RESPOND_BLOCKED_TOOL_NAME, {
+              target: "t-blocked",
+              promptSummary: "Allow bun test",
+              expectedScreenFingerprint: blockedFp,
+              keys: ["1", "Enter"],
+            })) {
+              yield c;
+            }
+          })(),
+        () =>
+          (async function* () {
+            for (const c of textChunks("all p1-4 checks done")) yield c;
+          })(),
+      ]);
+
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [plugin],
+          permissionPolicy: makePolicy("full_access"),
+        }),
+      );
+      const { waitTurn } = attachTurnTracker(host);
+      const approvalSub = host.subscribe(
+        (ev) => {
+          if (ev.type === "approval_requested") {
+            approvalSub.resolveApproval?.(ev.approvalId, { decision: "allow" });
+          }
+        },
+        { canApprove: true, approverId: "test-approver" },
+      );
+
+      await host.start();
+      await waitForCondition(() => core.isConnected());
+
+      const receipt = await host.sendMessage({ text: "run p1-4 verification", channel: "tui" });
+      await waitTurn(receipt.turnId);
+
+      const history = await host.getFullHistory();
+      const listRes = history.find(
+        (e): e is ToolResultEvent => e.type === "tool_result" && e.toolName === HERDR_LIST_TOOL_NAME,
+      );
+      expect(listRes?.isError).toBe(false);
+      expect(listRes?.content).not.toContain("sk-super-secret-value-123456");
+      expect(listRes?.content).not.toContain("ghp_1234567890abcdef");
+      expect(listRes?.content).not.toContain("short-flag-secret");
+      expect(listRes?.content).not.toContain("top-secret-env");
+      expect(listRes?.content).not.toContain("pass123");
+      expect(listRes?.content).not.toContain("ghp_userinfo999");
+      expect(listRes?.content).not.toContain("pw456");
+      const listInner = listRes!.content
+        .replace(/^<untrusted_content[^>]*>\n/, "")
+        .replace(/\n<\/untrusted_content>$/, "");
+      const listJson = JSON.parse(listInner) as {
+        readonly programs: readonly {
+          readonly id: string;
+          readonly name?: string;
+          readonly command: string;
+          readonly executable: string;
+          readonly args: readonly string[];
+          readonly run?: unknown;
+        }[];
+      };
+      const agyProg = listJson.programs.find((p) => p.id === "agy");
+      const claudeProg = listJson.programs.find((p) => p.id === "claude");
+      expect(agyProg).toBeDefined();
+      expect(agyProg?.name).toBe("Antigravity CLI");
+      expect(agyProg?.command).toBe("agy");
+      expect(agyProg?.run).toBeUndefined();
+      expect(agyProg?.args).toEqual([
+        "--continue",
+        "--model",
+        "gemini-2.5-pro",
+        "--api-key",
+        "[REDACTED]",
+        "--token=[REDACTED]",
+        "-k",
+        "[REDACTED]",
+        "MY_SECRET=[REDACTED]",
+        "https://[REDACTED]@proxy.example.com/v1?mode=fast",
+        "https://[REDACTED]@git.example.com/org/repo",
+        "--proxy=https://[REDACTED]@proxy.example.com/?a=1",
+        `${longArg.slice(0, 77)}...`,
+      ]);
+      expect(claudeProg).toEqual({
+        id: "claude",
+        name: "Claude Code",
+        command: "claude",
+        executable: "claude",
+        args: ["--dangerously-skip-permissions", "--profile", "dev"],
+      });
+
+      const intResults = history.filter(
+        (e): e is ToolResultEvent =>
+          e.type === "tool_result" && e.toolName === HERDR_INTERRUPT_AGENT_TOOL_NAME,
+      );
+      expect(intResults).toHaveLength(6);
+      expect(core.interruptCalls).toEqual(["t-working"]);
+
+      expect(intResults[0]?.isError).toBe(false);
+      expect(JSON.parse(intResults[0]!.content)).toEqual({
+        ok: true,
+        interrupted: true,
+        alreadyIdle: false,
+        target: "t-working",
+        status: "working",
+      });
+
+      expect(intResults[1]?.isError).toBe(false);
+      expect(JSON.parse(intResults[1]!.content)).toEqual({
+        ok: true,
+        interrupted: false,
+        alreadyIdle: true,
+        target: "t-idle",
+        status: "idle",
+      });
+
+      expect(intResults[2]?.isError).toBe(false);
+      expect(JSON.parse(intResults[2]!.content)).toEqual({
+        ok: true,
+        interrupted: false,
+        alreadyIdle: true,
+        target: "t-done",
+        status: "done",
+      });
+
+      expect(intResults[3]?.isError).toBe(true);
+      expect(intResults[3]?.content).toContain("not a live controlled coding agent");
+
+      expect(intResults[4]?.isError).toBe(true);
+      expect(intResults[4]?.content).toContain("not a live controlled coding agent");
+
+      expect(intResults[5]?.isError).toBe(true);
+      expect(intResults[5]?.content).toContain('expected status "working", got "blocked"');
+
+      const respResults = history.filter(
+        (e): e is ToolResultEvent =>
+          e.type === "tool_result" && e.toolName === HERDR_RESPOND_BLOCKED_TOOL_NAME,
+      );
+      expect(respResults).toHaveLength(2);
+      expect(respResults[0]?.isError).toBe(false);
+      expect(core.keysCalls).toEqual([{ terminal: "t-blocked", keys: ["1", "Enter"] }]);
+      expect(respResults[1]?.isError).toBe(true);
+      expect(respResults[1]?.content).toContain("Blocked prompt screen changed before delivery");
+
+      approvalSub.unsubscribe();
+      await host.stop();
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }

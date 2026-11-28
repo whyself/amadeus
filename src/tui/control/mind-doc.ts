@@ -203,6 +203,12 @@ export class MindDocController {
       this.dispatchDoc({ type: "arm_discard_confirm", armed: true });
       return;
     }
+    if (dirty) {
+      const discardNote = "已放弃修改，回到阅读模式（再按 Esc 返回对话）";
+      this.dispatchDoc({ type: "cancel_edit", statusMessage: discardNote });
+      this.deps.setTransientNote(discardNote, 2600);
+      return;
+    }
     this.dispatchDoc({ type: "cancel_edit" });
   }
 

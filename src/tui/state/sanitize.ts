@@ -388,7 +388,7 @@ function extractAllHostsFromDisplayText(displayText: string): readonly string[] 
   }
 
   const embeddedDomainRe =
-    /(?:^|[^a-z0-9_.\-/@:\\])(?:www\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?=$|[^a-z0-9_-])/gi;
+    /(?:^|[^a-z0-9_.\-/@:\\])(?:www\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?=$|[^a-z0-9_\-@])/gi;
   while ((match = embeddedDomainRe.exec(trimmed)) !== null) {
     const candidate = match[1];
     if (!candidate) continue;

@@ -241,6 +241,15 @@ function resolveBatchDefaultDate(batch: CleanedBatch, fallbackDate: string): str
   return latestDate ?? fallbackDate;
 }
 
+function extractTopicSlugFromTarget(rawTarget: string): string | null {
+  const trimmed = rawTarget.trim();
+  if (!trimmed.toLowerCase().startsWith("topic:")) {
+    return null;
+  }
+  const slug = trimmed.slice(6).trim().toLowerCase();
+  return slug.length > 0 ? slug : null;
+}
+
 export interface DaydreamRunnerConfig {
   readonly dataDir: string;
   readonly modelProvider: ModelProvider;
@@ -398,6 +407,42 @@ export class MindDaydreamRunner {
     ].join("\n");
   }
 
+  private async assertExistingTopicsRead(
+    ops: readonly MindWriteOp[],
+    readTopics: ReadonlySet<string>,
+  ): Promise<void> {
+    const candidateSlugs: string[] = [];
+    const seen = new Set<string>();
+    for (const op of ops) {
+      const slug = extractTopicSlugFromTarget(op.target);
+      if (!slug || seen.has(slug)) {
+        continue;
+      }
+      seen.add(slug);
+      candidateSlugs.push(slug);
+    }
+    if (candidateSlugs.length === 0) {
+      return;
+    }
+
+    const today = formatIsoDate(this.now());
+    const diskTopics = await listAllTopics(this.config.dataDir, today);
+    const existingSlugs = new Set<string>(diskTopics.map((t) => t.slug.toLowerCase()));
+
+    const unreadTopics: string[] = [];
+    for (const slug of candidateSlugs) {
+      if (existingSlugs.has(slug) && !readTopics.has(slug)) {
+        unreadTopics.push(`topic:${slug}`);
+      }
+    }
+
+    if (unreadTopics.length > 0) {
+      throw new MindValidationError(
+        `提交被拒：操作涉及已有专题 ${unreadTopics.join("、")}，请先调用 ${DAYDREAM_READ_TOPIC_TOOL_NAME} 读取其完整原文核对重复与旧文后再重新输出变更 JSON。`,
+      );
+    }
+  }
+
   private async processAndCommitSingleBatch(
     batch: CleanedBatch,
     signal: AbortSignal,
@@ -410,6 +455,7 @@ export class MindDaydreamRunner {
     const userPrompt = await this.buildUserPrompt(batch);
     const messages: LlmMessage[] = [{ role: "user", content: userPrompt }];
     const batchDefaultDate = resolveBatchDefaultDate(batch, formatIsoDate(this.now()));
+    const readTopics = new Set<string>();
     let totalUsage: LlmUsage = emptyUsage();
     let correctionRetries = 0;
 
@@ -458,6 +504,10 @@ export class MindDaydreamRunner {
               changed: false,
               usage: totalUsage,
             };
+          }
+          await this.assertExistingTopicsRead(parsed.ops, readTopics);
+          if (signal.aborted) {
+            throw new DOMException("Aborted", "AbortError");
           }
           const writeOutcome = await this.config.writer.applyOperations({
             ops: parsed.ops,
@@ -542,16 +592,18 @@ export class MindDaydreamRunner {
               isError: true,
             };
           }
-          const topic = await readTopicFile(this.config.dataDir, slugVal.trim(), today);
+          const slug = slugVal.trim();
+          const topic = await readTopicFile(this.config.dataDir, slug, today);
           if (!topic) {
             return {
               role: "tool",
               callId: call.id,
               toolName: call.name,
-              content: `专题 "${slugVal.trim()}" 不存在。`,
+              content: `专题 "${slug}" 不存在。`,
               isError: true,
             };
           }
+          readTopics.add(topic.slug.toLowerCase());
           return {
             role: "tool",
             callId: call.id,

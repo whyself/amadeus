@@ -121,6 +121,10 @@ class ModelSwitchingMockHost implements SessionHost {
     }
   }
 
+  emitForTest(event: HostEvent): void {
+    this.emit(event);
+  }
+
   async start(): Promise<void> {
     this.status = "ready";
   }
@@ -409,6 +413,108 @@ describe("TUI 模型与思考档位热切换浮层、底注与偏好串行合并
       expect(savedPrefs.themeId).toBe("cobalt");
       expect(savedPrefs.lastModelProfileId).toBe("deepseek-r");
       expect(savedPrefs.lastReasoningEffort).toBe("off");
+    } finally {
+      testSetup.renderer.destroy();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("切换至更小窗口模型时面板醒目标出预警且切换提示提醒 /compact，压缩后预警消失", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-tui-model-warn-"));
+    const testSetup = await createTestRenderer({ width: 110, height: 32 });
+    const host = new ModelSwitchingMockHost();
+    const preferencesStore = createFilePreferencesStore(tmpDir);
+    const historyStore: TuiHistoryStore = {
+      load: async () => [],
+      save: async () => {
+        void 0;
+      },
+    };
+    const platform: TuiPlatform = {
+      openUrl: async () => true,
+      listWindowsRecentFiles: async () => [],
+      listPathCompletions: async () => [],
+      extractDroppedPaths: async () => [],
+      readClipboard: async () => ({}),
+      writeClipboardText: async () => true,
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: tmpDir,
+      clock: new ManualClock(),
+      platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      host.emitForTest({
+        type: "loop_event",
+        turnId: "t-usage",
+        channel: "cli",
+        event: {
+          type: "usage",
+          iteration: 1,
+          usage: {
+            uncachedInputTokens: 20_000,
+            cacheReadTokens: 130_000,
+            cacheWriteTokens: 0,
+            outputTokens: 1_500,
+          },
+        },
+      });
+      expect(app.getState().lastInputTokens).toBe(150_000);
+
+      await app.openOverlay("models");
+      await flush(20);
+      await testSetup.renderOnce();
+      const onLargeFrame = testSetup.captureCharFrame();
+      expect(onLargeFrame).toContain("⚠ 窗口偏小");
+      expect(onLargeFrame).not.toContain("切换后需先 /compact");
+
+      testSetup.mockInput.pressArrow("down");
+      await flush(15);
+      await testSetup.renderOnce();
+      const onSmallFrame = testSetup.captureCharFrame();
+      expect(onSmallFrame).toContain("⚠ 当前上下文约 150K");
+      expect(onSmallFrame).toContain("切换后需先 /compact");
+
+      testSetup.mockInput.pressEnter();
+      await flush(30);
+      await testSetup.renderOnce();
+      expect(host.switchCalls).toHaveLength(1);
+      expect(host.switchCalls[0]?.profileId).toBe("deepseek-r");
+      expect(app.getState().overlay).toBeNull();
+      expect(app.getState().transientFooterNote).toContain("DeepSeek Reasoner");
+      expect(app.getState().transientFooterNote).toContain("/compact");
+
+      host.emitForTest({
+        type: "context_relieved",
+        result: {
+          action: "compacted",
+          coveredUpToSeq: 1,
+          summaryTokens: 8_000,
+          usage: emptyUsage(),
+          previousSegment: 1,
+          nextSegment: 2,
+          nextFile: "seg-0002.jsonl",
+        },
+      });
+      expect(app.getState().lastInputTokens).toBe(8_000);
+
+      await app.openOverlay("models");
+      await flush(20);
+      await testSetup.renderOnce();
+      const afterCompactFrame = testSetup.captureCharFrame();
+      expect(afterCompactFrame).not.toContain("⚠ 窗口偏小");
+      expect(afterCompactFrame).not.toContain("切换后需先 /compact");
+
+      await app.dispose();
     } finally {
       testSetup.renderer.destroy();
       await rm(tmpDir, { recursive: true, force: true });

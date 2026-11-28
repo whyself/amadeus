@@ -5,6 +5,25 @@ import type { ModelProfileSummary } from "../../../providers/models-config.ts";
 import type { TuiThemeTokens } from "../../design/tokens.ts";
 import { styledLine } from "../../ui/primitives.ts";
 
+export interface ModelWindowOverflowInfo {
+  readonly overflows: boolean;
+  readonly currentTokens: number;
+  readonly targetInputBudget: number;
+}
+
+export function getModelWindowOverflowInfo(
+  currentContextTokens: number,
+  target: { readonly contextWindow: number; readonly maxOutputTokens: number },
+): ModelWindowOverflowInfo {
+  const currentTokens = Math.max(0, Math.floor(currentContextTokens));
+  const targetInputBudget = Math.max(0, target.contextWindow - target.maxOutputTokens);
+  return {
+    overflows: currentTokens > 0 && currentTokens >= targetInputBudget,
+    currentTokens,
+    targetInputBudget,
+  };
+}
+
 export interface ModelPanelRenderParams {
   readonly ctx: RenderContext;
   readonly body: BoxRenderable;
@@ -13,6 +32,7 @@ export interface ModelPanelRenderParams {
   readonly profiles: readonly ModelProfileSummary[];
   readonly selectedIndex: number;
   readonly selectedEffort: string | null;
+  readonly currentContextTokens?: number;
 }
 
 function formatContextWindowShort(tokens: number): string {
@@ -41,6 +61,7 @@ function formatProtocolShort(protocol: string | undefined): string {
 
 export function renderModelPanelBody(params: ModelPanelRenderParams): void {
   const { ctx, body, theme, activeModel, profiles, selectedIndex, selectedEffort } = params;
+  const currentContextTokens = params.currentContextTokens ?? 0;
   const activeInList = profiles.some((p) => p.id === activeModel.profileId);
 
   if (!activeInList) {
@@ -119,20 +140,29 @@ export function renderModelPanelBody(params: ModelPanelRenderParams): void {
       }),
     );
 
+    const rowOverflow = getModelWindowOverflowInfo(currentContextTokens, profile);
     const rightText = !profile.apiKeyConfigured
       ? "未配置密钥"
-      : isActive
-        ? activeModel.reasoningEffort
-          ? `当前 · ${activeModel.reasoningEffort}`
-          : "当前"
-        : profile.defaultEffort
-          ? `默认 ${profile.defaultEffort}`
-          : "";
+      : rowOverflow.overflows
+        ? isActive
+          ? activeModel.reasoningEffort
+            ? `当前 · ${activeModel.reasoningEffort} · ⚠ 窗口偏小`
+            : "当前 · ⚠ 窗口偏小"
+          : "⚠ 窗口偏小"
+        : isActive
+          ? activeModel.reasoningEffort
+            ? `当前 · ${activeModel.reasoningEffort}`
+            : "当前"
+          : profile.defaultEffort
+            ? `默认 ${profile.defaultEffort}`
+            : "";
     const rightColor = !profile.apiKeyConfigured
       ? theme.danger
-      : isActive
-        ? theme.success
-        : theme.inkMuted;
+      : rowOverflow.overflows
+        ? theme.warning
+        : isActive
+          ? theme.success
+          : theme.inkMuted;
 
     row.add(
       new TextRenderable(ctx, {
@@ -192,6 +222,20 @@ export function renderModelPanelBody(params: ModelPanelRenderParams): void {
           id: "ov-model-missing-env",
           content: styledLine([
             fg(theme.danger)(`缺少环境变量：${highlighted.missingEnvVars.join(", ")}`),
+          ]),
+          wrapMode: "word",
+        }),
+      );
+    }
+    const selectedOverflow = getModelWindowOverflowInfo(currentContextTokens, highlighted);
+    if (selectedOverflow.overflows) {
+      bar.add(
+        new TextRenderable(ctx, {
+          id: "ov-model-window-warn",
+          content: styledLine([
+            fg(theme.warning)(
+              `⚠ 当前上下文约 ${formatContextWindowShort(selectedOverflow.currentTokens)}，超出可用窗口 ${formatContextWindowShort(selectedOverflow.targetInputBudget)}，切换后需先 /compact`,
+            ),
           ]),
           wrapMode: "word",
         }),

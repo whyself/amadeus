@@ -64,6 +64,8 @@ import {
   paintEditorImeForeground,
   plainChunk,
   styledLine,
+  updateTextNodeChunksIfChanged,
+  updateThinkingDetailBlock,
   updateToolGroupBlock,
 } from "../ui/primitives.ts";
 import type { RenderableMessageBlock, TuiHoveredLink } from "../ui/primitives.ts";
@@ -150,6 +152,11 @@ function formatHoveredLinkFooterPreview(link: TuiHoveredLink): {
   };
 }
 
+const COMPOSER_MARGIN_TOP = 1;
+const COMPOSER_MIN_HEIGHT = 1;
+const FOOTER_HEIGHT = 1;
+const SPLASH_BOTTOM_CHROME_HEIGHT = COMPOSER_MARGIN_TOP + COMPOSER_MIN_HEIGHT + FOOTER_HEIGHT;
+
 export class TuiMainView {
   readonly renderer: CliRenderer;
   readonly ctx: RenderContext;
@@ -160,6 +167,7 @@ export class TuiMainView {
   readonly splashContainer: BoxRenderable;
   readonly splashLogoText: TextRenderable;
   readonly splashWordmarkText: TextRenderable;
+  readonly splashBottomSpacer: BoxRenderable;
   readonly unreadHintText: TextRenderable;
   readonly queuePreviewText: TextRenderable;
   readonly attachmentsRow: BoxRenderable;
@@ -207,6 +215,12 @@ export class TuiMainView {
   private liveThinkingDetailNode: BoxRenderable | null = null;
   private lastLiveThinkingDetailSig = "";
   private approvalNode: BoxRenderable | null = null;
+  private lastApprovalSignature = "";
+  private lastQueuePreviewSig = "";
+  private lastAttachmentsSig = "";
+  private lastSuggestSig = "";
+  private lastFooterRightSig = "";
+  private lastFooterLeftSig = "";
   private hoveredLink: TuiHoveredLink | null = null;
   private hoveredLinkTouchedThisMove = false;
   private activeMousePointer: "default" | "pointer" = "default";
@@ -436,9 +450,9 @@ export class TuiMainView {
       id: "tui-composer-row",
       width: "100%",
       flexShrink: 0,
-      minHeight: 1,
+      minHeight: COMPOSER_MIN_HEIGHT,
       maxHeight: 6,
-      marginTop: 1,
+      marginTop: COMPOSER_MARGIN_TOP,
       flexDirection: "row",
       alignItems: "flex-start",
       gap: 1,
@@ -490,13 +504,21 @@ export class TuiMainView {
     this.footerRow = new BoxRenderable(this.ctx, {
       id: "tui-footer",
       width: "100%",
-      height: 1,
+      height: FOOTER_HEIGHT,
       flexShrink: 0,
       flexDirection: "row",
       justifyContent: "space-between",
       alignItems: "center",
       gap: 1,
       backgroundColor: theme.canvas,
+    });
+
+    this.splashBottomSpacer = new BoxRenderable(this.ctx, {
+      id: "tui-splash-bottom-spacer",
+      width: "100%",
+      height: SPLASH_BOTTOM_CHROME_HEIGHT,
+      flexShrink: 0,
+      visible: false,
     });
 
     this.footerLeftText = new TextRenderable(this.ctx, {
@@ -534,6 +556,7 @@ export class TuiMainView {
     this.rootContainer.add(this.suggestBox);
     this.rootContainer.add(this.composerRow);
     this.rootContainer.add(this.footerRow);
+    this.rootContainer.add(this.splashBottomSpacer);
 
     this.scrollBox.visible = false;
     this.renderer.root.add(this.rootContainer);
@@ -756,10 +779,25 @@ export class TuiMainView {
     const prevStyle = this.syntaxStyle;
     this.syntaxStyle = createTuiMarkdownSyntaxStyle(theme, this.renderer.nativeScene);
     prevStyle.destroy();
+    this.removeApprovalNode();
+    this.lastQueuePreviewSig = "";
+    this.lastAttachmentsSig = "";
+    this.lastSuggestSig = "";
+    this.lastFooterRightSig = "";
+    this.lastFooterLeftSig = "";
     this.clearMessageNodes();
     this.herdrView.applyTheme(theme, this.syntaxStyle);
     this.mindDocView.applyTheme(theme, this.syntaxStyle);
     return theme;
+  }
+
+  private removeApprovalNode(): void {
+    if (this.approvalNode) {
+      this.scrollBox.remove(this.approvalNode);
+      this.approvalNode.destroyRecursively();
+      this.approvalNode = null;
+      this.lastApprovalSignature = "";
+    }
   }
 
   private releasePrependAnchor(): void {
@@ -1191,6 +1229,7 @@ export class TuiMainView {
       this.suggestBox.visible = false;
       this.composerRow.visible = false;
       this.footerRow.visible = false;
+      this.splashBottomSpacer.visible = true;
       if (this.overlayNode) {
         this.renderer.root.remove(this.overlayNode);
         this.overlayNode.destroyRecursively();
@@ -1209,6 +1248,7 @@ export class TuiMainView {
       return;
     }
 
+    this.splashBottomSpacer.visible = false;
     this.footerRow.visible = true;
 
     const inMindDoc = state.mindDoc !== null;
@@ -1343,12 +1383,18 @@ export class TuiMainView {
           : latestText.length > 0
             ? latestText
             : attachmentTag;
-      this.queuePreviewText.visible = true;
-      this.queuePreviewText.content = styledLine([
-        fg(theme.inkMuted)(`${TUI_GLYPHS.queued} 排队 · ${preview}${countSuffix}`),
-      ]);
-    } else {
+      const queueLabel = `${TUI_GLYPHS.queued} 排队 · ${preview}${countSuffix}`;
+      const queueSig = `${theme.id}|${queueLabel}`;
+      if (!this.queuePreviewText.visible) {
+        this.queuePreviewText.visible = true;
+      }
+      if (this.lastQueuePreviewSig !== queueSig) {
+        this.queuePreviewText.content = styledLine([fg(theme.inkMuted)(queueLabel)]);
+        this.lastQueuePreviewSig = queueSig;
+      }
+    } else if (this.queuePreviewText.visible) {
       this.queuePreviewText.visible = false;
+      this.lastQueuePreviewSig = "";
     }
 
     this.syncAttachments(state, theme);
@@ -1520,35 +1566,46 @@ export class TuiMainView {
     } else if (state.herdrSession === null) {
       const spinnerGlyph = computeSpinnerGlyph(elapsedMs, state.reducedMotion);
       const maxWidth = this.getProseWidth();
-      for (const block of this.runningToolBlocks) {
-        const existing = this.messageNodeMap.get(block.id);
-        if (!existing || existing.kind !== "tool_group") continue;
-        const structureSig = buildToolGroupStructureSignature(
-          block.items,
-          state.toolDetailsExpanded,
-          maxWidth,
-        );
-        const signature = buildToolGroupSignature(
-          block.items,
-          state.toolDetailsExpanded,
-          spinnerGlyph,
-          maxWidth,
-        );
-        if (existing.toolSignature !== signature) {
-          updateToolGroupBlock(existing.node as BoxRenderable, {
-            ctx: this.ctx,
-            id: block.id,
-            theme,
-            items: block.items,
-            expanded: state.toolDetailsExpanded,
+      if (this.runningToolBlocks.length > 0) {
+        const liveRunningToolIds = new Set<string>();
+        for (const msg of state.messages) {
+          if (msg.kind === "tool" && msg.status === "running") {
+            liveRunningToolIds.add(msg.id);
+          }
+        }
+        for (const block of this.runningToolBlocks) {
+          if (!block.items.some((item) => item.status === "running" && liveRunningToolIds.has(item.id))) {
+            continue;
+          }
+          const existing = this.messageNodeMap.get(block.id);
+          if (!existing || existing.kind !== "tool_group") continue;
+          const structureSig = `${theme.id}|${buildToolGroupStructureSignature(
+            block.items,
+            state.toolDetailsExpanded,
+            maxWidth,
+          )}`;
+          const signature = `${theme.id}|${buildToolGroupSignature(
+            block.items,
+            state.toolDetailsExpanded,
             spinnerGlyph,
             maxWidth,
-            spinnerOnly: existing.toolStructureSignature === structureSig,
-            onCtrlClickLink: this.callbacks.onCtrlClickLink,
-            onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
-          });
-          existing.toolSignature = signature;
-          existing.toolStructureSignature = structureSig;
+          )}`;
+          if (existing.toolSignature !== signature) {
+            updateToolGroupBlock(existing.node as BoxRenderable, {
+              ctx: this.ctx,
+              id: block.id,
+              theme,
+              items: block.items,
+              expanded: state.toolDetailsExpanded,
+              spinnerGlyph,
+              maxWidth,
+              spinnerOnly: existing.toolStructureSignature === structureSig,
+              onCtrlClickLink: this.callbacks.onCtrlClickLink,
+              onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
+            });
+            existing.toolSignature = signature;
+            existing.toolStructureSignature = structureSig;
+          }
         }
       }
       if (state.thinkingLine !== null && this.thinkingNode) {
@@ -1651,12 +1708,6 @@ export class TuiMainView {
     elapsedMs: number,
     maxWidth: number,
   ): void {
-    if (this.approvalNode) {
-      this.scrollBox.remove(this.approvalNode);
-      this.approvalNode.destroyRecursively();
-      this.approvalNode = null;
-    }
-
     const toggledToolDetails = this.lastToolDetailsExpanded !== state.toolDetailsExpanded;
     const allBlocks = buildRenderableMessageBlocks(state.messages, state.toolDetailsExpanded);
     if (
@@ -1772,17 +1823,17 @@ export class TuiMainView {
         expandSignature?: string;
       } = { kind: block.kind, node };
       if (block.kind === "tool_group") {
-        entry.toolSignature = buildToolGroupSignature(
+        entry.toolSignature = `${theme.id}|${buildToolGroupSignature(
           block.items,
           state.toolDetailsExpanded,
           spinnerGlyph,
           maxWidth,
-        );
-        entry.toolStructureSignature = buildToolGroupStructureSignature(
+        )}`;
+        entry.toolStructureSignature = `${theme.id}|${buildToolGroupStructureSignature(
           block.items,
           state.toolDetailsExpanded,
           maxWidth,
-        );
+        )}`;
       } else if (block.kind === "mind_sync") {
         entry.mindSyncSignature = this.getMindSyncSignature(
           block,
@@ -1829,17 +1880,17 @@ export class TuiMainView {
         if (existing.node.marginTop !== topGap) {
           existing.node.marginTop = topGap;
         }
-        const structureSig = buildToolGroupStructureSignature(
+        const structureSig = `${theme.id}|${buildToolGroupStructureSignature(
           block.items,
           state.toolDetailsExpanded,
           maxWidth,
-        );
-        const signature = buildToolGroupSignature(
+        )}`;
+        const signature = `${theme.id}|${buildToolGroupSignature(
           block.items,
           state.toolDetailsExpanded,
           spinnerGlyph,
           maxWidth,
-        );
+        )}`;
         if (existing.toolSignature !== signature) {
           updateToolGroupBlock(existing.node as BoxRenderable, {
             ctx: this.ctx,
@@ -1918,8 +1969,8 @@ export class TuiMainView {
           break;
         }
       }
-      if (!insertBeforeNode && this.thinkingNode) {
-        insertBeforeNode = this.thinkingNode;
+      if (!insertBeforeNode) {
+        insertBeforeNode = this.thinkingNode ?? this.liveThinkingDetailNode ?? this.approvalNode;
       }
       if (insertBeforeNode) {
         this.scrollBox.insertBefore(node, insertBeforeNode);
@@ -1932,30 +1983,44 @@ export class TuiMainView {
     this.runningMindSyncBlocks = nextRunningMindSyncs;
 
     if (state.thinkingLine !== null) {
-      const thinkingContent = this.buildThinkingStyledText(state, theme, nowMs, elapsedMs, maxWidth);
       const thinkingSig = this.getThinkingSignature(state, nowMs, elapsedMs, maxWidth);
       const thinkingTopGap = blocks.length > 0 ? 1 : 0;
       if (this.thinkingNode) {
-        this.thinkingNode.marginTop = thinkingTopGap;
-        this.thinkingNode.content = thinkingContent;
+        if (this.thinkingNode.marginTop !== thinkingTopGap) {
+          this.thinkingNode.marginTop = thinkingTopGap;
+        }
+        if (this.lastThinkingSignature !== thinkingSig) {
+          this.thinkingNode.content = this.buildThinkingStyledText(
+            state,
+            theme,
+            nowMs,
+            elapsedMs,
+            maxWidth,
+          );
+          this.lastThinkingSignature = thinkingSig;
+        }
       } else {
         this.thinkingNode = createThinkingLineNode(
           this.ctx,
           "tui-thinking-live",
           theme,
-          thinkingContent,
+          this.buildThinkingStyledText(state, theme, nowMs, elapsedMs, maxWidth),
           "none",
         );
         this.thinkingNode.marginTop = thinkingTopGap;
-        this.scrollBox.add(this.thinkingNode);
+        const thinkingAnchor = this.liveThinkingDetailNode ?? this.approvalNode;
+        if (thinkingAnchor) {
+          this.scrollBox.insertBefore(this.thinkingNode, thinkingAnchor);
+        } else {
+          this.scrollBox.add(this.thinkingNode);
+        }
+        this.lastThinkingSignature = thinkingSig;
       }
-      this.lastThinkingSignature = thinkingSig;
 
       const liveThinkingText = state.toolDetailsExpanded ? state.thinkingBuffer.trim() : "";
       if (liveThinkingText.length > 0) {
         const detailSig = `${state.themeId}|${maxWidth}|${liveThinkingText}`;
-        if (!this.liveThinkingDetailNode || this.lastLiveThinkingDetailSig !== detailSig) {
-          this.removeLiveThinkingDetailNode();
+        if (!this.liveThinkingDetailNode) {
           this.liveThinkingDetailNode = createThinkingDetailBlock({
             ctx: this.ctx,
             id: "tui-thinking-live-detail",
@@ -1964,7 +2029,20 @@ export class TuiMainView {
             maxWidth,
           });
           this.liveThinkingDetailNode.marginTop = 1;
-          this.scrollBox.add(this.liveThinkingDetailNode);
+          if (this.approvalNode) {
+            this.scrollBox.insertBefore(this.liveThinkingDetailNode, this.approvalNode);
+          } else {
+            this.scrollBox.add(this.liveThinkingDetailNode);
+          }
+          this.lastLiveThinkingDetailSig = detailSig;
+        } else if (this.lastLiveThinkingDetailSig !== detailSig) {
+          updateThinkingDetailBlock(this.liveThinkingDetailNode, {
+            ctx: this.ctx,
+            id: "tui-thinking-live-detail",
+            theme,
+            content: liveThinkingText,
+            maxWidth,
+          });
           this.lastLiveThinkingDetailSig = detailSig;
         }
       } else {
@@ -1984,27 +2062,61 @@ export class TuiMainView {
     if (firstApproval) {
       const req = firstApproval.request;
       const toolLabel = req.targetToolName ?? req.toolName;
-      this.approvalNode = createApprovalCardBlock({
-        ctx: this.ctx,
-        id: "tui-approval-card",
-        theme,
+      const enteringReason = state.focusLayer === "approval_reason";
+      const allowSessionMemory = req.sessionMemoryAllowed && !req.forced;
+      const approvalSig = [
+        theme.id,
+        firstApproval.approvalId,
         toolLabel,
-        riskLevel: req.riskLevel,
-        queueIndex: 1,
-        queueTotal: state.pendingApprovals.length,
-        reasons: req.reasons,
-        argumentsJson: req.argumentsJson,
-        allowSessionMemory: req.sessionMemoryAllowed && !req.forced,
-        expanded: state.approvalExpanded,
-        enteringReason: state.focusLayer === "approval_reason",
-        reasonDraft: state.approvalReasonDraft,
+        req.riskLevel,
+        state.pendingApprovals.length,
+        req.reasons.join("\u001f"),
+        req.argumentsJson,
+        allowSessionMemory ? "1" : "0",
+        state.approvalExpanded ? "1" : "0",
+        enteringReason ? "1" : "0",
+        enteringReason ? state.approvalReasonDraft : "",
         maxWidth,
-      });
-      this.scrollBox.add(this.approvalNode);
+      ].join("|");
+      if (!this.approvalNode || this.lastApprovalSignature !== approvalSig) {
+        this.removeApprovalNode();
+        this.approvalNode = createApprovalCardBlock({
+          ctx: this.ctx,
+          id: "tui-approval-card",
+          theme,
+          toolLabel,
+          riskLevel: req.riskLevel,
+          queueIndex: 1,
+          queueTotal: state.pendingApprovals.length,
+          reasons: req.reasons,
+          argumentsJson: req.argumentsJson,
+          allowSessionMemory,
+          expanded: state.approvalExpanded,
+          enteringReason,
+          reasonDraft: state.approvalReasonDraft,
+          maxWidth,
+        });
+        this.scrollBox.add(this.approvalNode);
+        this.lastApprovalSignature = approvalSig;
+      }
+    } else {
+      this.removeApprovalNode();
     }
   }
 
   private syncAttachments(state: TuiState, theme: TuiThemeTokens): void {
+    const nextSig =
+      state.attachments.length === 0
+        ? ""
+        : `${theme.id}|${state.attachments.map((att) => `${att.id}:${att.label}`).join("\u001f")}`;
+    if (this.lastAttachmentsSig === nextSig) {
+      const shouldBeVisible = state.attachments.length > 0;
+      if (this.attachmentsRow.visible !== shouldBeVisible) {
+        this.attachmentsRow.visible = shouldBeVisible;
+      }
+      return;
+    }
+    this.lastAttachmentsSig = nextSig;
     const children = [...this.attachmentsRow.getChildren()];
     for (const child of children) {
       this.attachmentsRow.remove(child);
@@ -2036,17 +2148,19 @@ export class TuiMainView {
   }
 
   private syncSuggest(state: TuiState, theme: TuiThemeTokens): void {
-    const children = [...this.suggestBox.getChildren()];
-    for (const child of children) {
-      this.suggestBox.remove(child);
-      child.destroyRecursively();
-    }
     if (!state.suggestMode || state.suggestItems.length === 0) {
-      this.suggestBox.visible = false;
-      this.suggestScrollOffset = 0;
+      if (this.lastSuggestSig !== "" || this.suggestBox.visible) {
+        const children = [...this.suggestBox.getChildren()];
+        for (const child of children) {
+          this.suggestBox.remove(child);
+          child.destroyRecursively();
+        }
+        this.suggestBox.visible = false;
+        this.suggestScrollOffset = 0;
+        this.lastSuggestSig = "";
+      }
       return;
     }
-    this.suggestBox.visible = true;
     const maxVisible = 8;
     const total = state.suggestItems.length;
     const clampedIdx = Math.max(0, Math.min(state.suggestSelectedIndex, total - 1));
@@ -2064,6 +2178,23 @@ export class TuiMainView {
     const startIdx = this.suggestScrollOffset;
     const endIdx = Math.min(total, startIdx + maxVisible);
     const rowInnerWidth = Math.max(12, this.renderer.terminalWidth - TUI_LAYOUT.leftGutter * 2 - 6);
+    const visibleSigParts: string[] = [];
+    for (let i = startIdx; i < endIdx; i++) {
+      const item = state.suggestItems[i];
+      if (!item) continue;
+      visibleSigParts.push(`${i === state.suggestSelectedIndex ? "1" : "0"}:${item.id}:${item.label}:${item.detail ?? ""}`);
+    }
+    const nextSuggestSig = `${theme.id}|${state.suggestMode}|${rowInnerWidth}|${startIdx}|${visibleSigParts.join("\u001f")}`;
+    if (this.lastSuggestSig === nextSuggestSig && this.suggestBox.visible) {
+      return;
+    }
+    this.lastSuggestSig = nextSuggestSig;
+    const children = [...this.suggestBox.getChildren()];
+    for (const child of children) {
+      this.suggestBox.remove(child);
+      child.destroyRecursively();
+    }
+    this.suggestBox.visible = true;
 
     for (let i = startIdx; i < endIdx; i++) {
       const item = state.suggestItems[i];
@@ -2168,16 +2299,24 @@ export class TuiMainView {
       fg(vm.permissionTone === "warning" ? theme.warning : theme.inkMuted)(vm.permissionLabel),
     );
     rightPlainText += vm.permissionLabel;
-    this.footerRightText.content = styledLine(rightChunks);
+    const nextFooterRightSig = `${theme.id}|${rightPlainText}|${vm.permissionTone}|${vm.alertItems.map((a) => `${a.tone}:${a.text}`).join(",")}`;
+    if (this.lastFooterRightSig !== nextFooterRightSig) {
+      updateTextNodeChunksIfChanged(this.footerRightText, rightChunks);
+      this.lastFooterRightSig = nextFooterRightSig;
+    }
 
     const rightWidth = estimateDisplayWidth(rightPlainText);
     const leftBudget = Math.max(8, footerInnerWidth - rightWidth - 2);
     if (!vm.transientText && this.hoveredLink !== null && leftBudget > 0) {
       const preview = formatHoveredLinkFooterPreview(this.hoveredLink);
       const clippedPreview = truncateToDisplayColumns(preview.text, leftBudget);
-      this.footerLeftText.content = styledLine([
-        fg(preview.tone === "warning" ? theme.warning : theme.accent)(clippedPreview),
-      ]);
+      const previewSig = `${theme.id}|hover|${preview.tone}|${clippedPreview}`;
+      if (this.lastFooterLeftSig !== previewSig) {
+        updateTextNodeChunksIfChanged(this.footerLeftText, [
+          fg(preview.tone === "warning" ? theme.warning : theme.accent)(clippedPreview),
+        ]);
+        this.lastFooterLeftSig = previewSig;
+      }
       return;
     }
 
@@ -2228,7 +2367,11 @@ export class TuiMainView {
       }
     }
 
-    this.footerLeftText.content = styledLine(leftChunks);
+    const nextFooterLeftSig = `${theme.id}|${leftBudget}|${vm.brandTone}|${vm.transientText ?? ""}|${baseLeftLabel}|${statusSuffix ?? ""}`;
+    if (this.lastFooterLeftSig !== nextFooterLeftSig) {
+      updateTextNodeChunksIfChanged(this.footerLeftText, leftChunks);
+      this.lastFooterLeftSig = nextFooterLeftSig;
+    }
   }
 
   private syncOverlay(state: TuiState, theme: TuiThemeTokens, nowMs: number): void {
@@ -2301,11 +2444,7 @@ export class TuiMainView {
       this.overlayNode.destroyRecursively();
       this.overlayNode = null;
     }
-    if (this.approvalNode) {
-      this.scrollBox.remove(this.approvalNode);
-      this.approvalNode.destroyRecursively();
-      this.approvalNode = null;
-    }
+    this.removeApprovalNode();
     this.clearMessageNodes();
     this.herdrView.destroy();
     this.mindDocView.destroy();

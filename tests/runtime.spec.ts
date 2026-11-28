@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -867,5 +867,427 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
       abortErr = error;
     }
     expect(abortErr instanceof Error ? abortErr.message : "").toContain("Search aborted");
+  });
+
+  test("Herdr 全局配置目录受只读硬保护：full_access 与 default 下写入/删除/移动与符号链接穿透均恒定 deny，允许只读判定", async () => {
+    const root = await makeTempDir();
+    const home = os.homedir();
+    const herdrConfigPrograms = path.join(home, ".config", "herdr-app", "programs.json");
+    const herdrRoamingPrograms = path.join(home, "AppData", "Roaming", "herdr-app", "programs.json");
+    const herdrLocalTerminals = path.join(home, "AppData", "Local", "herdr-core", "default", "terminals.json");
+    const herdrMixedCasePosix = `${home.replaceAll("\\", "/")}/.CONFIG/Herdr-App/programs.json`;
+    const herdrAncestor = path.join(home, ".config");
+    const herdrExtendedTargets =
+      process.platform === "win32"
+        ? [`\\\\?\\${herdrConfigPrograms}`, `\\\\.\\${herdrLocalTerminals}`]
+        : [];
+
+    expect(evaluatePathAccess(herdrConfigPrograms, "read").decision).toBe("allow");
+    expect(evaluatePathAccess(herdrLocalTerminals, "read").decision).toBe("allow");
+    expect(evaluatePathAccess(herdrConfigPrograms, "read", { allowedRoots: [root] }).decision).toBe("ask");
+
+    for (const target of [
+      herdrConfigPrograms,
+      herdrRoamingPrograms,
+      herdrLocalTerminals,
+      herdrMixedCasePosix,
+      herdrAncestor,
+      ...herdrExtendedTargets,
+    ]) {
+      expect(evaluatePathAccess(target, "write").decision).toBe("deny");
+      expect(evaluatePathAccess(target, "write", { allowedRoots: [home] }).decision).toBe("deny");
+    }
+
+    const tools = new ToolRegistry();
+    const hooks = new HookRunner();
+    const fullAccessPermissions = new PermissionGate({
+      mode: "full_access",
+      deny: [],
+      ask: [],
+      allow: [],
+    });
+    const defaultPermissions = new PermissionGate({
+      mode: "default",
+      deny: [],
+      ask: [],
+      allow: [],
+    });
+    installBuiltinTools(tools, hooks, {
+      workspaceDir: root,
+      pathPolicy: { allowedRoots: [root, home] },
+      moveToTrash: async () => {},
+    });
+    const fullBridge = createRuntimeBridge({ tools, hooks, permissions: fullAccessPermissions });
+    const defaultBridge = createRuntimeBridge({
+      tools,
+      hooks,
+      permissions: defaultPermissions,
+      requestApproval: () => Promise.resolve({ decision: "allow" }),
+    });
+    const signal = new AbortController().signal;
+
+    for (const bridge of [fullBridge, defaultBridge]) {
+      const writeHerdrApp = await bridge.executeTool(
+        {
+          id: "wh1",
+          name: "write_file",
+          argumentsJson: JSON.stringify({ path: herdrConfigPrograms, content: "{}" }),
+        },
+        { path: herdrConfigPrograms, content: "{}" },
+        signal,
+      );
+      expect(writeHerdrApp.isError).toBe(true);
+      expect(writeHerdrApp.output).toContain("permission denied");
+
+      const writeHerdrCore = await bridge.executeTool(
+        {
+          id: "wh2",
+          name: "write_file",
+          argumentsJson: JSON.stringify({ path: herdrLocalTerminals, content: "{}" }),
+        },
+        { path: herdrLocalTerminals, content: "{}" },
+        signal,
+      );
+      expect(writeHerdrCore.isError).toBe(true);
+      expect(writeHerdrCore.output).toContain("permission denied");
+
+      const trashHerdr = await bridge.executeTool(
+        {
+          id: "th1",
+          name: "trash_file",
+          argumentsJson: JSON.stringify({ path: herdrLocalTerminals }),
+        },
+        { path: herdrLocalTerminals },
+        signal,
+      );
+      expect(trashHerdr.isError).toBe(true);
+      expect(trashHerdr.output).toContain("permission denied");
+
+      const moveIntoHerdr = await bridge.executeTool(
+        {
+          id: "mh1",
+          name: "move_file",
+          argumentsJson: JSON.stringify({
+            source: path.join(root, "tmp.json"),
+            destination: herdrConfigPrograms,
+          }),
+        },
+        { source: path.join(root, "tmp.json"), destination: herdrConfigPrograms },
+        signal,
+      );
+      expect(moveIntoHerdr.isError).toBe(true);
+      expect(moveIntoHerdr.output).toContain("permission denied");
+
+      for (const extendedTarget of herdrExtendedTargets) {
+        const writeExtended = await bridge.executeTool(
+          {
+            id: "whe1",
+            name: "write_file",
+            argumentsJson: JSON.stringify({ path: extendedTarget, content: "{}" }),
+          },
+          { path: extendedTarget, content: "{}" },
+          signal,
+        );
+        expect(writeExtended.isError).toBe(true);
+        expect(writeExtended.output).toContain("permission denied");
+      }
+    }
+
+    const linkPath = path.join(root, "home-link");
+    await symlink(home, linkPath, process.platform === "win32" ? "junction" : "dir");
+    try {
+      const linkedPrograms = path.join(linkPath, ".config", "herdr-app", "programs.json");
+      const linkedTerminals = path.join(linkPath, "AppData", "Local", "herdr-core", "default", "terminals.json");
+
+      const symlinkWritePrograms = await fullBridge.executeTool(
+        {
+          id: "sl1",
+          name: "write_file",
+          argumentsJson: JSON.stringify({ path: linkedPrograms, content: "{}" }),
+        },
+        { path: linkedPrograms, content: "{}" },
+        signal,
+      );
+      expect(symlinkWritePrograms.isError).toBe(true);
+      expect(symlinkWritePrograms.output).toContain("permission denied");
+
+      const symlinkWriteTerminals = await fullBridge.executeTool(
+        {
+          id: "sl2",
+          name: "write_file",
+          argumentsJson: JSON.stringify({ path: linkedTerminals, content: "{}" }),
+        },
+        { path: linkedTerminals, content: "{}" },
+        signal,
+      );
+      expect(symlinkWriteTerminals.isError).toBe(true);
+      expect(symlinkWriteTerminals.output).toContain("permission denied");
+    } finally {
+      await unlink(linkPath);
+    }
+  });
+
+  test("search_files 支持直接传入单个普通文件精准命中，并拒绝二进制单文件、超大单文件与敏感单文件", async () => {
+    const root = await makeTempDir();
+    const configPath = path.join(root, "config.toml");
+    const binPath = path.join(root, "blob.bin");
+    const envPath = path.join(root, ".env");
+    const largePath = path.join(root, "large.txt");
+
+    await writeFile(configPath, 'model = "gpt-5"\nbase_url = "https://example.local"\nMODE = "fast"\n', "utf8");
+    await writeFile(binPath, new Uint8Array([0x89, 0x50, 0x00, 0x47, 0x61, 0x62, 0x63]));
+    await writeFile(envPath, "SECRET_TOKEN=needle\n", "utf8");
+    await writeFile(largePath, "needle\n".repeat(128), "utf8");
+
+    const tools = new ToolRegistry();
+    const hooks = new HookRunner();
+    const permissions = new PermissionGate({ mode: "full_access", deny: [], ask: [], allow: [] });
+    installBuiltinTools(tools, hooks, {
+      workspaceDir: root,
+      pathPolicy: { allowedRoots: [root] },
+      maxFileBytes: 256,
+    });
+    const bridge = createRuntimeBridge({ tools, hooks, permissions });
+    const signal = new AbortController().signal;
+
+    const searchTool = tools.get("search_files")!;
+    expect(searchTool.description.toLowerCase()).toContain("single");
+    expect(searchTool.description).toContain("Prefer a specific subdirectory");
+    expect(tools.get("read_image")?.description).toContain("not shown to the user");
+
+    const singleHit = await bridge.executeTool(
+      {
+        id: "sf1",
+        name: "search_files",
+        argumentsJson: JSON.stringify({ path: configPath, query: "mode" }),
+      },
+      { path: configPath, query: "mode" },
+      signal,
+    );
+    expect(singleHit.isError).toBe(false);
+    expect(singleHit.output).toBe(
+      `${configPath}:1: model = "gpt-5"\n${configPath}:3: MODE = "fast"`,
+    );
+
+    const singleMiss = await bridge.executeTool(
+      {
+        id: "sf2",
+        name: "search_files",
+        argumentsJson: JSON.stringify({ path: configPath, query: "absent" }),
+      },
+      { path: configPath, query: "absent" },
+      signal,
+    );
+    expect(singleMiss.isError).toBe(false);
+    expect(singleMiss.output).toBe("No matches found.");
+
+    const binaryReject = await bridge.executeTool(
+      {
+        id: "sf3",
+        name: "search_files",
+        argumentsJson: JSON.stringify({ path: binPath, query: "abc" }),
+      },
+      { path: binPath, query: "abc" },
+      signal,
+    );
+    expect(binaryReject.isError).toBe(true);
+    expect(binaryReject.output).toContain("binary");
+
+    const sensitiveReject = await bridge.executeTool(
+      {
+        id: "sf4",
+        name: "search_files",
+        argumentsJson: JSON.stringify({ path: envPath, query: "needle" }),
+      },
+      { path: envPath, query: "needle" },
+      signal,
+    );
+    expect(sensitiveReject.isError).toBe(true);
+    expect(sensitiveReject.output).toContain("permission denied");
+
+    let directSensitiveErr = "";
+    try {
+      await searchTool.execute({ path: envPath, query: "needle" }, { signal });
+    } catch (error) {
+      directSensitiveErr = error instanceof Error ? error.message : String(error);
+    }
+    expect(directSensitiveErr).toContain("Access denied");
+
+    const largeReject = await bridge.executeTool(
+      {
+        id: "sf5",
+        name: "search_files",
+        argumentsJson: JSON.stringify({ path: largePath, query: "needle" }),
+      },
+      { path: largePath, query: "needle" },
+      signal,
+    );
+    expect(largeReject.isError).toBe(true);
+    expect(largeReject.output).toContain("exceeds max text size");
+  });
+
+  test("workspaceDir 与 process.cwd() 不一致时所有内置文件工具相对路径均基于 workspaceDir 解析，且 .amadeus 记忆路径拒审附带 mind_* 导向提示", async () => {
+    const workspaceDir = await makeTempDir();
+    expect(path.resolve(workspaceDir)).not.toBe(path.resolve(process.cwd()));
+
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    await writeFile(path.join(workspaceDir, "pixel.png"), pngBytes);
+
+    const fakeAmadeusDir = path.join(workspaceDir, ".amadeus");
+    const memoryPath = path.join(fakeAmadeusDir, "MEMORY.md");
+    const soulPath = path.join(fakeAmadeusDir, "SOUL.md");
+    const topicsDir = path.join(fakeAmadeusDir, "topics");
+    const runtimeDir = path.join(fakeAmadeusDir, "runtime");
+    const sessionsDir = path.join(fakeAmadeusDir, "sessions");
+
+    const denyReadPolicy = {
+      allowedRoots: [workspaceDir],
+      extraDenyPaths: [memoryPath, soulPath, topicsDir, runtimeDir, sessionsDir],
+    };
+    const protectWritePolicy = {
+      allowedRoots: [workspaceDir],
+      protectedWritePaths: [memoryPath, soulPath, topicsDir, runtimeDir, sessionsDir],
+    };
+
+    for (const target of [
+      memoryPath,
+      soulPath,
+      path.join(topicsDir, "work.md"),
+      path.join(runtimeDir, "state.json"),
+    ]) {
+      const readDeny = evaluatePathAccess(target, "read", denyReadPolicy);
+      expect(readDeny.decision).toBe("deny");
+      expect(readDeny.reason).toContain("mind_*");
+      expect(readDeny.reason).toContain("mind_read_topic");
+      expect(readDeny.reason).not.toContain("mind_read,");
+
+      const writeDeny = evaluatePathAccess(target, "write", protectWritePolicy);
+      expect(writeDeny.decision).toBe("deny");
+      expect(writeDeny.reason).toContain("mind_*");
+      expect(writeDeny.reason).toContain("mind_read_topic");
+      expect(writeDeny.reason).not.toContain("mind_read,");
+    }
+
+    const sessionDeny = evaluatePathAccess(path.join(sessionsDir, "main"), "read", denyReadPolicy);
+    expect(sessionDeny.decision).toBe("deny");
+    expect(sessionDeny.reason).not.toContain("mind_*");
+
+    const trashed: string[] = [];
+    const tools = new ToolRegistry();
+    const hooks = new HookRunner();
+    const permissions = new PermissionGate({ mode: "default", deny: [], ask: [], allow: [] });
+    installBuiltinTools(tools, hooks, {
+      workspaceDir,
+      pathPolicy: { allowedRoots: [workspaceDir] },
+      moveToTrash: async (target) => {
+        trashed.push(target);
+        await rm(target, { recursive: true, force: true });
+      },
+    });
+    const bridge = createRuntimeBridge({
+      tools,
+      hooks,
+      permissions,
+      requestApproval: () => Promise.resolve({ decision: "allow" }),
+    });
+    const signal = new AbortController().signal;
+
+    const writeRes = await bridge.executeTool(
+      {
+        id: "w1",
+        name: "write_file",
+        argumentsJson: JSON.stringify({ path: "sub/note.txt", content: "alpha\nbeta\n" }),
+      },
+      { path: "sub/note.txt", content: "alpha\nbeta\n" },
+      signal,
+    );
+    expect(writeRes.isError).toBe(false);
+    expect(await readFile(path.join(workspaceDir, "sub", "note.txt"), "utf8")).toBe("alpha\nbeta\n");
+
+    const editRes = await bridge.executeTool(
+      {
+        id: "e1",
+        name: "edit_file",
+        argumentsJson: JSON.stringify({
+          path: "sub/note.txt",
+          target: "beta",
+          replacement: "gamma",
+        }),
+      },
+      { path: "sub/note.txt", target: "beta", replacement: "gamma" },
+      signal,
+    );
+    expect(editRes.isError).toBe(false);
+
+    const readRes = await bridge.executeTool(
+      { id: "r1", name: "read_file", argumentsJson: JSON.stringify({ path: "sub/note.txt" }) },
+      { path: "sub/note.txt" },
+      signal,
+    );
+    expect(readRes.isError).toBe(false);
+    expect(readRes.output).toContain("2: gamma");
+
+    const listRes = await bridge.executeTool(
+      { id: "l1", name: "list_dir", argumentsJson: JSON.stringify({ path: "sub" }) },
+      { path: "sub" },
+      signal,
+    );
+    expect(listRes.isError).toBe(false);
+    expect(listRes.output).toContain("note.txt");
+
+    const searchFileRes = await bridge.executeTool(
+      {
+        id: "s1",
+        name: "search_files",
+        argumentsJson: JSON.stringify({ path: "sub/note.txt", query: "gamma" }),
+      },
+      { path: "sub/note.txt", query: "gamma" },
+      signal,
+    );
+    expect(searchFileRes.isError).toBe(false);
+    expect(searchFileRes.output).toContain(`${path.join(workspaceDir, "sub", "note.txt")}:2: gamma`);
+
+    const searchDirRes = await bridge.executeTool(
+      {
+        id: "s2",
+        name: "search_files",
+        argumentsJson: JSON.stringify({ path: ".", query: "gamma" }),
+      },
+      { path: ".", query: "gamma" },
+      signal,
+    );
+    expect(searchDirRes.isError).toBe(false);
+    expect(searchDirRes.output).toContain("note.txt:2: gamma");
+
+    const imgRes = await bridge.executeTool(
+      { id: "i1", name: "read_image", argumentsJson: JSON.stringify({ path: "pixel.png" }) },
+      { path: "pixel.png" },
+      signal,
+    );
+    expect(imgRes.isError).toBe(false);
+    expect(imgRes.images).toHaveLength(1);
+
+    const moveRes = await bridge.executeTool(
+      {
+        id: "m1",
+        name: "move_file",
+        argumentsJson: JSON.stringify({ source: "sub/note.txt", destination: "moved.txt" }),
+      },
+      { source: "sub/note.txt", destination: "moved.txt" },
+      signal,
+    );
+    expect(moveRes.isError).toBe(false);
+    expect(await readFile(path.join(workspaceDir, "moved.txt"), "utf8")).toBe("alpha\ngamma\n");
+
+    const trashRes = await bridge.executeTool(
+      { id: "tr1", name: "trash_file", argumentsJson: JSON.stringify({ path: "moved.txt" }) },
+      { path: "moved.txt" },
+      signal,
+    );
+    expect(trashRes.isError).toBe(false);
+    expect(trashed).toEqual([path.join(workspaceDir, "moved.txt")]);
   });
 });

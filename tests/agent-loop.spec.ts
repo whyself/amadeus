@@ -3,6 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  CACHE_READ_BUDGET_WEIGHT,
+  calculateTurnBudgetTokens,
+} from "../src/core/agent-loop.ts";
+import {
   JsonlSessionStore,
   parseToolArguments,
   partitionToolCalls,
@@ -779,6 +783,140 @@ describe("runAgentLoop", () => {
       phase: "failed",
       url: "https://example.com/doc",
       error: "timeout",
+    });
+  });
+
+  test("高缓存长回合对 cacheReadTokens 按折算权重计入预算不误杀，超出折算预算或未命中累计仍正常熔断", async () => {
+    expect(CACHE_READ_BUDGET_WEIGHT).toBe(0.1);
+    expect(
+      calculateTurnBudgetTokens({
+        uncachedInputTokens: 1_000,
+        cacheReadTokens: 100_000,
+        cacheWriteTokens: 500,
+        outputTokens: 500,
+      }),
+    ).toBe(12_000);
+
+    const highCacheTurns = Array.from({ length: 20 }, (_, i): readonly LlmStreamChunk[] => [
+      {
+        type: "tool_call_delta",
+        index: 0,
+        id: `hc_${i}`,
+        name: "read_file",
+        argumentsDelta: JSON.stringify({ step: i }),
+      },
+      {
+        type: "usage",
+        usage: {
+          uncachedInputTokens: 1_000,
+          cacheReadTokens: 100_000,
+          cacheWriteTokens: 500,
+          outputTokens: 500,
+        },
+      },
+      { type: "finish", stopReason: "tool_use" },
+    ]);
+    highCacheTurns.push([
+      { type: "text_delta", text: "20 steps with high cache finished" },
+      {
+        type: "usage",
+        usage: {
+          uncachedInputTokens: 1_000,
+          cacheReadTokens: 100_000,
+          cacheWriteTokens: 0,
+          outputTokens: 400,
+        },
+      },
+      { type: "finish", stopReason: "stop" },
+    ]);
+
+    const highCacheEvents: AgentLoopEvent[] = [];
+    await runAgentLoop({
+      provider: createScriptedProvider(highCacheTurns),
+      getContext: () => Promise.resolve({ system: [], tools: [], messages: [] }),
+      executeTool: (call) => Promise.resolve({ output: `ok:${call.id}`, isError: false }),
+      onEvent: (event) => {
+        highCacheEvents.push(event);
+      },
+      appendTurn: () => Promise.resolve(),
+      guard: { maxTotalTokens: 512_000, maxConsecutiveDuplicates: 3 },
+      signal: new AbortController().signal,
+    });
+    expect(highCacheEvents.at(-1)).toEqual({
+      type: "turn_end",
+      totalIterations: 21,
+      stopReason: "stop",
+      truncated: false,
+    });
+
+    const excessiveCacheTurns = Array.from({ length: 12 }, (_, i): readonly LlmStreamChunk[] => [
+      {
+        type: "tool_call_delta",
+        index: 0,
+        id: `ec_${i}`,
+        name: "read_file",
+        argumentsDelta: JSON.stringify({ step: i }),
+      },
+      {
+        type: "usage",
+        usage: {
+          uncachedInputTokens: 1_000,
+          cacheReadTokens: 90_000,
+          cacheWriteTokens: 0,
+          outputTokens: 1_000,
+        },
+      },
+      { type: "finish", stopReason: "tool_use" },
+    ]);
+    const excessiveCacheEvents: AgentLoopEvent[] = [];
+    await runAgentLoop({
+      provider: createScriptedProvider(excessiveCacheTurns),
+      getContext: () => Promise.resolve({ system: [], tools: [], messages: [] }),
+      executeTool: (call) => Promise.resolve({ output: `ok:${call.id}`, isError: false }),
+      onEvent: (event) => {
+        excessiveCacheEvents.push(event);
+      },
+      appendTurn: () => Promise.resolve(),
+      guard: { maxTotalTokens: 110_000, maxConsecutiveDuplicates: 3 },
+      signal: new AbortController().signal,
+    });
+    expect(excessiveCacheEvents.at(-1)).toMatchObject({
+      type: "loop_aborted",
+      reason: "token_budget",
+    });
+
+    const uncachedMultiTurnEvents: AgentLoopEvent[] = [];
+    await runAgentLoop({
+      provider: createScriptedProvider([
+        [
+          { type: "tool_call_delta", index: 0, id: "u1", name: "step_a", argumentsDelta: "{}" },
+          {
+            type: "usage",
+            usage: { uncachedInputTokens: 400, cacheReadTokens: 0, cacheWriteTokens: 100, outputTokens: 200 },
+          },
+          { type: "finish", stopReason: "tool_use" },
+        ],
+        [
+          { type: "tool_call_delta", index: 0, id: "u2", name: "step_b", argumentsDelta: "{}" },
+          {
+            type: "usage",
+            usage: { uncachedInputTokens: 300, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100 },
+          },
+          { type: "finish", stopReason: "tool_use" },
+        ],
+      ]),
+      getContext: () => Promise.resolve({ system: [], tools: [], messages: [] }),
+      executeTool: () => Promise.resolve({ output: "ok", isError: false }),
+      onEvent: (event) => {
+        uncachedMultiTurnEvents.push(event);
+      },
+      appendTurn: () => Promise.resolve(),
+      guard: { maxIterations: 5, maxTotalTokens: 1_000, maxConsecutiveDuplicates: 3 },
+      signal: new AbortController().signal,
+    });
+    expect(uncachedMultiTurnEvents.at(-1)).toMatchObject({
+      type: "loop_aborted",
+      reason: "token_budget",
     });
   });
 });

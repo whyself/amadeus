@@ -45,7 +45,7 @@ export type MindDocAction =
   | { readonly type: "enter_edit" }
   | { readonly type: "set_dirty"; readonly dirty: boolean }
   | { readonly type: "arm_discard_confirm"; readonly armed: boolean }
-  | { readonly type: "cancel_edit" }
+  | { readonly type: "cancel_edit"; readonly statusMessage?: string }
   | { readonly type: "save_start" }
   | {
       readonly type: "save_success";
@@ -165,7 +165,7 @@ export function reduceMindDocState(
         dirty: false,
         discardConfirmArmed: false,
         error: null,
-        statusMessage: null,
+        statusMessage: action.statusMessage ? sanitizeSingleLine(action.statusMessage, 120) : null,
       };
 
     case "save_start":
@@ -219,16 +219,16 @@ export function reduceMindDocState(
 export function selectMindDocFooterLabel(doc: MindDocViewState): string {
   const dirtyMark = doc.mode === "editing" && doc.dirty ? "*" : "";
   if (doc.loading) {
-    return `mind · ${doc.docId} · 加载中… · Esc 返回`;
+    return `mind · ${doc.docId} · 加载中… · Esc 返回对话`;
   }
   if (doc.saving) {
     return `mind · ${doc.docId} · 保存中…`;
   }
   if (doc.mode === "editing") {
     if (doc.discardConfirmArmed) {
-      return `mind · ${doc.docId}${dirtyMark} · 再按 Esc 放弃修改 · Ctrl+S 保存`;
+      return `mind · ${doc.docId}${dirtyMark} · 再按 Esc 放弃修改并返回阅读 · Ctrl+S 保存`;
     }
-    return `mind · ${doc.docId}${dirtyMark} · 编辑中 · Ctrl+S 保存 · Esc 退出`;
+    return `mind · ${doc.docId}${dirtyMark} · 编辑中 · Ctrl+S 保存 · Esc 返回阅读`;
   }
-  return `mind · ${doc.docId} · E 编辑 · Esc 返回`;
+  return `mind · ${doc.docId} · E 编辑 · Esc 返回对话`;
 }

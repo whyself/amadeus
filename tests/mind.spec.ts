@@ -21,6 +21,7 @@ import {
   MIND_REMOVE_SESSIONS_EVENT,
   MIND_SEARCH_HISTORY_TOOL_NAME,
   MIND_SEARCH_TOPICS_TOOL_NAME,
+  MIND_STATIC_GUIDANCE_TEXT,
   MIND_SYNC_PROGRESS_EVENT,
   MIND_WRITE_TOOL_NAME,
   MindDaydreamRunner,
@@ -558,9 +559,72 @@ describe("FTS5 历史会话冷检索与分词排序", () => {
       expect(hits).toHaveLength(2);
       expect(hits[0]?.docId).toBe("session:seg2");
       expect(hits[0]?.anchor).toBe("amadeus:seg2#1");
+      expect(hits[0]?.fallback).toBeUndefined();
       expect(parseAnchor(hits[0]!.anchor!)).toEqual({ segment: 2, seq: 1 });
       expect(hits.every((h) => h.docId !== "session:seg3")).toBe(true);
       expect(idx.search({ query: '京都 "OR" NOT *:', nowMs })).toHaveLength(0);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("多词默认 AND 命中不降级，带非原文词 AND 为空时自动有界 OR 降级并保持过滤与排序，显式 FTS 操作符不降级", async () => {
+    const mindDir = await makeTempDir();
+    await ensureMindLayout(mindDir);
+    const idx = await MindHistoryIndex.open(mindDir);
+    try {
+      const nowMs = Date.parse("2026-11-28T00:00:00Z");
+      const twoDaysAgo = nowMs - 2 * 24 * 60 * 60 * 1000;
+      const threeDaysAgo = nowMs - 3 * 24 * 60 * 60 * 1000;
+
+      idx.upsertDocuments([
+        {
+          docId: "session:seg1",
+          sourceType: "session",
+          sourcePlugin: "mind",
+          validFromMs: twoDaysAgo,
+          sourceRef: "amadeus:seg1",
+          title: "消息队列技术选型",
+          body: "[2026-11-26 10:00 | seg1#1] User: 评估用 NATS JetStream 替代 Redis Streams 的吞吐表现。",
+        },
+        {
+          docId: "session:seg2",
+          sourceType: "session",
+          sourcePlugin: "mind",
+          validFromMs: threeDaysAgo,
+          sourceRef: "amadeus:seg2",
+          title: "缓存配置",
+          body: "[2026-11-25 10:00 | seg2#1] User: 检查 Redis 连接池超时参数。",
+        },
+      ]);
+
+      const exactHits = idx.search({ query: "NATS JetStream", nowMs });
+      expect(exactHits).toHaveLength(1);
+      expect(exactHits[0]?.docId).toBe("session:seg1");
+      expect(exactHits[0]?.fallback).toBeUndefined();
+
+      const orHits = idx.search({ query: "NATS JetStream Redis Streams 换掉", nowMs });
+      expect(orHits.length).toBeGreaterThanOrEqual(1);
+      expect(orHits[0]?.docId).toBe("session:seg1");
+      expect(orHits[0]?.fallback).toBe("or");
+      expect(orHits.every((h) => h.fallback === "or")).toBe(true);
+
+      const filteredEmpty = idx.search({
+        query: "NATS JetStream 换掉",
+        sourceTypes: ["external_harness"],
+        nowMs,
+      });
+      expect(filteredEmpty).toHaveLength(0);
+
+      expect(idx.search({ query: '"NATS" 换掉', nowMs })).toHaveLength(0);
+      expect(idx.search({ query: "NATS NOT JetStream", nowMs })).toHaveLength(0);
+      expect(idx.search({ query: "NATS OR 换掉", nowMs })).toHaveLength(0);
+
+      const boundedExceed = idx.search({
+        query: "alpha1 alpha2 alpha3 alpha4 alpha5 alpha6 alpha7 alpha8 NATS",
+        nowMs,
+      });
+      expect(boundedExceed).toHaveLength(0);
     } finally {
       idx.close();
     }
@@ -2166,5 +2230,553 @@ describe("Codex 代码审核回归防线（P0 / P1 / P2）", () => {
       sub.unsubscribe();
       await host.stop();
     }
+  });
+
+  test("mind_write 批量 operations 原子提交与失败整批回滚、参数互斥、单条兼容、静态规程与历史搜索 OR 降级", async () => {
+    expect(MIND_STATIC_GUIDANCE_TEXT).toContain("~/.amadeus");
+    expect(MIND_STATIC_GUIDANCE_TEXT).toContain("read_file");
+    expect(MIND_STATIC_GUIDANCE_TEXT).toContain("list_dir");
+    expect(MIND_STATIC_GUIDANCE_TEXT).toContain("SOUL.md");
+    expect(MIND_STATIC_GUIDANCE_TEXT).toContain("MEMORY.md");
+    expect(MIND_STATIC_GUIDANCE_TEXT).toContain("operations");
+
+    const root = await makeTempDir();
+    const workspaceDir = path.join(root, "workspace");
+    const sessionDir = path.join(root, "session");
+    const mindDir = path.join(root, "mind");
+    await ensureMindLayout(mindDir);
+
+    const preIdx = await MindHistoryIndex.open(mindDir);
+    try {
+      preIdx.upsertDocuments([
+        {
+          docId: "session:seg1",
+          sourceType: "session",
+          sourcePlugin: "mind",
+          validFromMs: Date.parse("2026-11-26T10:00:00Z"),
+          sourceRef: "amadeus:seg1",
+          title: "架构讨论",
+          body: "[2026-11-26 10:00 | seg1#1] User: 我们打算评估 NATS JetStream 和 Redis Streams。",
+        },
+      ]);
+    } finally {
+      preIdx.close();
+    }
+
+    const tooManyOps = Array.from({ length: 21 }, (_, idx) => ({
+      op: "add",
+      target: "MEMORY",
+      section: "用户画像与偏好",
+      text: `超限条目 ${idx + 1}`,
+    }));
+
+    const provider = createScriptedProvider([
+      () => [
+        {
+          type: "tool_call_delta",
+          index: 0,
+          id: "c_batch_ok",
+          name: MIND_WRITE_TOOL_NAME,
+          argumentsDelta: JSON.stringify({
+            operations: [
+              {
+                op: "add",
+                target: "MEMORY",
+                section: "用户画像与偏好",
+                text: "开发主力系统为 Windows 11",
+              },
+              {
+                op: "add",
+                target: "topic:tech-stack",
+                section: "运行时",
+                title: "常用技术栈",
+                summary: "主力语言与运行时",
+                text: "后端默认采用 TypeScript 与 Bun",
+              },
+              {
+                op: "add",
+                target: "topic:tech-stack",
+                section: "运行时",
+                text: "本地检索优先使用 SQLite FTS5",
+              },
+            ],
+            summaryNote: "批量初始化记忆",
+          }),
+        },
+        { type: "finish", stopReason: "tool_use" },
+      ],
+      () => [
+        {
+          type: "tool_call_delta",
+          index: 0,
+          id: "c_batch_rollback",
+          name: MIND_WRITE_TOOL_NAME,
+          argumentsDelta: JSON.stringify({
+            operations: [
+              {
+                op: "add",
+                target: "MEMORY",
+                section: "长期背景与关系",
+                text: "此条合法但应随整批回滚不落盘",
+              },
+              {
+                op: "edit",
+                target: "MEMORY",
+                match: "绝对找不到的条目",
+                text: "失败项",
+              },
+            ],
+          }),
+        },
+        { type: "finish", stopReason: "tool_use" },
+      ],
+      () => [
+        {
+          type: "tool_call_delta",
+          index: 0,
+          id: "c_conflict",
+          name: MIND_WRITE_TOOL_NAME,
+          argumentsDelta: JSON.stringify({
+            op: "add",
+            target: "MEMORY",
+            section: "用户画像与偏好",
+            text: "冲突测试",
+            operations: [
+              {
+                op: "add",
+                target: "MEMORY",
+                section: "用户画像与偏好",
+                text: "另一条",
+              },
+            ],
+          }),
+        },
+        {
+          type: "tool_call_delta",
+          index: 1,
+          id: "c_missing",
+          name: MIND_WRITE_TOOL_NAME,
+          argumentsDelta: JSON.stringify({}),
+        },
+        {
+          type: "tool_call_delta",
+          index: 2,
+          id: "c_too_many",
+          name: MIND_WRITE_TOOL_NAME,
+          argumentsDelta: JSON.stringify({ operations: tooManyOps }),
+        },
+        { type: "finish", stopReason: "tool_use" },
+      ],
+      () => [
+        {
+          type: "tool_call_delta",
+          index: 0,
+          id: "c_single_compat",
+          name: MIND_WRITE_TOOL_NAME,
+          argumentsDelta: JSON.stringify({
+            op: "add",
+            target: "MEMORY",
+            section: "近期动态与待跟进",
+            text: "本周完成记忆写入批量化优化",
+          }),
+        },
+        { type: "finish", stopReason: "tool_use" },
+      ],
+      () => [
+        {
+          type: "tool_call_delta",
+          index: 0,
+          id: "c_hist_exact",
+          name: MIND_SEARCH_HISTORY_TOOL_NAME,
+          argumentsDelta: JSON.stringify({ query: "NATS JetStream" }),
+        },
+        {
+          type: "tool_call_delta",
+          index: 1,
+          id: "c_hist_fallback",
+          name: MIND_SEARCH_HISTORY_TOOL_NAME,
+          argumentsDelta: JSON.stringify({ query: "NATS JetStream Redis Streams 换掉" }),
+        },
+        { type: "finish", stopReason: "tool_use" },
+      ],
+      () => [
+        { type: "text_delta", text: "全部验证完成。" },
+        { type: "finish", stopReason: "stop" },
+      ],
+    ]);
+
+    const mindHandle = createMindPluginWithHandle({
+      dataDir: mindDir,
+      modelProvider: provider.provider,
+      trustedChannels: ["cli"],
+      initialToggles: {
+        injectSoul: true,
+        injectMemory: true,
+        autoDaydream: false,
+        indexExternalSessions: false,
+      },
+      now: () => new Date("2026-11-28T10:00:00Z"),
+    });
+
+    const host = createDefaultSessionHost({
+      sessionId: "mind-batch-test",
+      sessionDir,
+      workspaceDir,
+      provider: provider.provider,
+      prefixProvider: () => [{ text: "base-sys", cacheControl: "ephemeral" }],
+      permissionPolicy: { mode: "full_access", deny: [], ask: [], allow: [] },
+      pathPolicy: { protectedWritePaths: [mindDir] },
+      trustedChannels: ["cli"],
+      contextPressure: { contextWindow: 128_000, maxOutputTokens: 4_096 },
+      loopGuard: {
+        maxIterations: 10,
+        maxTotalTokens: 100_000,
+        maxConsecutiveDuplicates: 3,
+        turnTimeoutMs: 30_000,
+      },
+      plugins: [mindHandle.plugin],
+    });
+
+    const events: HostEvent[] = [];
+    const sub = host.subscribe((ev) => {
+      events.push(ev);
+    });
+
+    try {
+      await host.start();
+      const receipt = await host.sendMessage({ text: "执行记忆写入与检索测试", channel: "cli" });
+      await waitUntil(() =>
+        events.some((ev) => ev.type === "turn_finished" && ev.turnId === receipt.turnId),
+      );
+
+      const finalMessages = provider.calls[provider.calls.length - 1]?.messages ?? [];
+      const toolMsg = (callId: string) =>
+        finalMessages.find((m) => m.role === "tool" && m.callId === callId);
+
+      const batchOk = toolMsg("c_batch_ok");
+      expect(batchOk?.role === "tool" && batchOk.isError).toBe(false);
+      expect(batchOk?.role === "tool" && batchOk.content).toContain("共 3 项，应用 3 项");
+      expect(batchOk?.role === "tool" && batchOk.content).toContain("topic:tech-stack");
+
+      const batchRollback = toolMsg("c_batch_rollback");
+      expect(batchRollback?.role === "tool" && batchRollback.isError).toBe(true);
+      expect(batchRollback?.role === "tool" && batchRollback.content).toContain("未找到匹配条目");
+
+      const conflict = toolMsg("c_conflict");
+      expect(conflict?.role === "tool" && conflict.isError).toBe(true);
+      expect(conflict?.role === "tool" && conflict.content).toContain("不能同时传入");
+
+      const missing = toolMsg("c_missing");
+      expect(missing?.role === "tool" && missing.isError).toBe(true);
+      expect(missing?.role === "tool" && missing.content).toContain("参数缺失");
+
+      const tooMany = toolMsg("c_too_many");
+      expect(tooMany?.role === "tool" && tooMany.isError).toBe(true);
+      expect(tooMany?.role === "tool" && tooMany.content).toContain("最多允许 20 项");
+
+      const singleCompat = toolMsg("c_single_compat");
+      expect(singleCompat?.role === "tool" && singleCompat.isError).toBe(false);
+      expect(singleCompat?.role === "tool" && singleCompat.content).toContain("已更新长期记忆：add -> MEMORY");
+
+      const histExact = toolMsg("c_hist_exact");
+      expect(histExact?.role === "tool" && histExact.isError).toBe(false);
+      expect(histExact?.role === "tool" && histExact.content).toContain("NATS JetStream");
+      expect(histExact?.role === "tool" && histExact.content).not.toContain("[fallback: or]");
+
+      const histFallback = toolMsg("c_hist_fallback");
+      expect(histFallback?.role === "tool" && histFallback.isError).toBe(false);
+      expect(histFallback?.role === "tool" && histFallback.content).toContain("[fallback: or]");
+      expect(histFallback?.role === "tool" && histFallback.content).toContain("NATS JetStream");
+
+      const mem = await readMemoryFile(mindDir);
+      expect(mem.rawText).toContain("开发主力系统为 Windows 11");
+      expect(mem.rawText).toContain("本周完成记忆写入批量化优化");
+      expect(mem.rawText).not.toContain("此条合法但应随整批回滚不落盘");
+      expect(existsSync(getTopicPath(mindDir, "tech-stack"))).toBe(true);
+      const topicRaw = await readFile(getTopicPath(mindDir, "tech-stack"), "utf8");
+      expect(topicRaw).toContain("后端默认采用 TypeScript 与 Bun");
+      expect(topicRaw).toContain("本地检索优先使用 SQLite FTS5");
+
+      const journalLines = (await readFile(getJournalPath(mindDir), "utf8")).trim().split("\n");
+      expect(journalLines).toHaveLength(4);
+    } finally {
+      sub.unsubscribe();
+      await host.stop();
+    }
+  });
+
+  test("Daydream 写前必读硬门禁：未读已有专题 add/edit/remove 退回纠错零脏写，读后提交成功，新专题与 MEMORY 直接放行", async () => {
+    const root = await makeTempDir("amadeus-mind-daydream-guard-");
+    const mindDir = path.join(root, "mind");
+    await ensureMindLayout(mindDir);
+    const budgets = resolveMindBudgets();
+    const writer = new MindWriter(mindDir, budgets);
+
+    await writer.applyOperations({
+      ops: [
+        {
+          op: "add",
+          target: "topic:projects",
+          section: "核心进展",
+          title: "项目追踪",
+          summary: "正在推进的个人与开源项目",
+          text: "正在推进 Amadeus 架构收敛",
+        },
+      ],
+      actor: "user_explicit",
+      defaultDate: "2026-11-20",
+    });
+
+    const seg1 = makeSegment(1, true, [
+      makeSessionEvent(1, "2026-11-26T09:00:00Z", {
+        type: "user_message",
+        channel: "cli",
+        content: "Amadeus 架构已经完成收敛并进入稳定期，另外新增了插件市场计划；我习惯每天早上先看清单。",
+      }),
+      makeSessionEvent(2, "2026-11-26T09:00:10Z", {
+        type: "assistant_message",
+        content: "好的，已了解项目进展和你的习惯。",
+        stopReason: "stop",
+      }),
+    ]);
+
+    const guardRecoverProvider = createScriptedProvider([
+      () => [
+        {
+          type: "text_delta",
+          text: JSON.stringify({
+            ops: [
+              {
+                op: "add",
+                target: "MEMORY",
+                section: "用户画像与偏好",
+                text: "习惯每天早上先看清单",
+              },
+              {
+                op: "edit",
+                target: "topic:Projects",
+                match: "Amadeus 架构收敛",
+                text: "Amadeus 架构已完成收敛并进入稳定期",
+              },
+              {
+                op: "add",
+                target: "topic:Projects",
+                section: "核心进展",
+                text: "启动插件市场计划",
+              },
+            ],
+            summary: "未先读专题直接写入",
+          }),
+        },
+        { type: "finish", stopReason: "stop" },
+      ],
+      (params) => {
+        const lastUser = params.messages[params.messages.length - 1];
+        expect(lastUser?.role === "user" && lastUser.content).toContain("自动纠错重试 1/3");
+        expect(lastUser?.role === "user" && lastUser.content).toContain("topic:projects");
+        expect(lastUser?.role === "user" && lastUser.content).toContain("read_topic");
+        return [
+          {
+            type: "tool_call_delta",
+            index: 0,
+            id: "dd_read_missing",
+            name: "read_topic",
+            argumentsDelta: JSON.stringify({ slug: "missing-topic" }),
+          },
+          {
+            type: "tool_call_delta",
+            index: 1,
+            id: "dd_read_projects",
+            name: "read_topic",
+            argumentsDelta: JSON.stringify({ slug: "projects" }),
+          },
+          { type: "finish", stopReason: "tool_use" },
+        ];
+      },
+      (params) => {
+        const missingMsg = params.messages.find(
+          (m) => m.role === "tool" && m.callId === "dd_read_missing",
+        );
+        const projectsMsg = params.messages.find(
+          (m) => m.role === "tool" && m.callId === "dd_read_projects",
+        );
+        expect(missingMsg?.role === "tool" && missingMsg.isError).toBe(true);
+        expect(projectsMsg?.role === "tool" && projectsMsg.isError).toBe(false);
+        expect(projectsMsg?.role === "tool" && projectsMsg.content).toContain(
+          "正在推进 Amadeus 架构收敛",
+        );
+        return [
+          {
+            type: "text_delta",
+            text: JSON.stringify({
+              ops: [
+                {
+                  op: "add",
+                  target: "MEMORY",
+                  section: "用户画像与偏好",
+                  text: "习惯每天早上先看清单",
+                },
+                {
+                  op: "edit",
+                  target: "topic:projects",
+                  match: "Amadeus 架构收敛",
+                  text: "Amadeus 架构已完成收敛并进入稳定期",
+                },
+                {
+                  op: "add",
+                  target: "topic:projects",
+                  section: "核心进展",
+                  text: "启动插件市场计划",
+                },
+              ],
+              summary: "通读专题核重后更新",
+            }),
+          },
+          { type: "finish", stopReason: "stop" },
+        ];
+      },
+    ]);
+
+    const recoverRunner = new MindDaydreamRunner({
+      dataDir: mindDir,
+      modelProvider: guardRecoverProvider.provider,
+      writer,
+      budgets,
+      trustedChannels: new Set(["cli"]),
+      now: () => new Date("2026-11-26T10:00:00Z"),
+    });
+    const recoverOutcome = await recoverRunner.runOnSegments([seg1], new AbortController().signal);
+    expect(recoverOutcome.processedBatches).toBe(1);
+    expect(recoverOutcome.appliedOps).toBe(3);
+    expect(guardRecoverProvider.calls).toHaveLength(3);
+
+    const projectsAfterRecover = await readFile(getTopicPath(mindDir, "projects"), "utf8");
+    expect(projectsAfterRecover).toContain("Amadeus 架构已完成收敛并进入稳定期");
+    expect(projectsAfterRecover).toContain("启动插件市场计划");
+    const memAfterRecover = await readMemoryFile(mindDir);
+    expect(memAfterRecover.rawText).toContain("习惯每天早上先看清单");
+    expect(await readCursor(mindDir)).toMatchObject({ segment: 1, lastSeq: 2 });
+
+    const journalLinesBeforeReject = (await readFile(getJournalPath(mindDir), "utf8"))
+      .trim()
+      .split("\n").length;
+
+    const seg2 = makeSegment(2, true, [
+      makeSessionEvent(1, "2026-11-27T09:00:00Z", {
+        type: "user_message",
+        channel: "cli",
+        content: "我最近开始学习手冲咖啡和胶片摄影，另外我平时偏爱早起散步。",
+      }),
+      makeSessionEvent(2, "2026-11-27T09:00:10Z", {
+        type: "assistant_message",
+        content: "很棒的新爱好。",
+        stopReason: "stop",
+      }),
+    ]);
+
+    const alwaysUnreadRemoveProvider = createScriptedProvider([
+      () => [
+        {
+          type: "text_delta",
+          text: JSON.stringify({
+            ops: [
+              {
+                op: "add",
+                target: "MEMORY",
+                section: "长期背景与关系",
+                text: "拒绝未读删专题时不应落盘的脏条目",
+              },
+              {
+                op: "remove",
+                target: "topic:projects",
+                match: "启动插件市场计划",
+              },
+            ],
+            summary: "未读直接删除已有专题条目",
+          }),
+        },
+        { type: "finish", stopReason: "stop" },
+      ],
+    ]);
+
+    const rejectRunner = new MindDaydreamRunner({
+      dataDir: mindDir,
+      modelProvider: alwaysUnreadRemoveProvider.provider,
+      writer,
+      budgets,
+      trustedChannels: new Set(["cli"]),
+      maxCorrectionRetries: 1,
+      now: () => new Date("2026-11-27T10:00:00Z"),
+    });
+    await expectRejected(
+      rejectRunner.runOnSegments([seg1, seg2], new AbortController().signal),
+      MindValidationError,
+    );
+    expect(alwaysUnreadRemoveProvider.calls).toHaveLength(2);
+    const projectsAfterReject = await readFile(getTopicPath(mindDir, "projects"), "utf8");
+    expect(projectsAfterReject).toContain("启动插件市场计划");
+    const memAfterReject = await readMemoryFile(mindDir);
+    expect(memAfterReject.rawText).not.toContain("拒绝未读删专题时不应落盘的脏条目");
+    expect(await readCursor(mindDir)).toMatchObject({ segment: 1, lastSeq: 2 });
+    const journalLinesAfterReject = (await readFile(getJournalPath(mindDir), "utf8"))
+      .trim()
+      .split("\n").length;
+    expect(journalLinesAfterReject).toBe(journalLinesBeforeReject);
+
+    const freshTopicProvider = createScriptedProvider([
+      () => [
+        {
+          type: "text_delta",
+          text: JSON.stringify({
+            ops: [
+              {
+                op: "add",
+                target: "MEMORY",
+                section: "用户画像与偏好",
+                text: "平时偏爱早起散步",
+              },
+              {
+                op: "add",
+                target: "topic:new-hobbies",
+                section: "正在探索",
+                title: "生活新爱好",
+                summary: "咖啡与摄影相关尝试",
+                text: "开始学习手冲咖啡",
+              },
+              {
+                op: "add",
+                target: "topic:new-hobbies",
+                section: "正在探索",
+                text: "开始接触胶片摄影",
+              },
+            ],
+            summary: "直接新建全新专题并更新 MEMORY",
+          }),
+        },
+        { type: "finish", stopReason: "stop" },
+      ],
+    ]);
+
+    const freshRunner = new MindDaydreamRunner({
+      dataDir: mindDir,
+      modelProvider: freshTopicProvider.provider,
+      writer,
+      budgets,
+      trustedChannels: new Set(["cli"]),
+      now: () => new Date("2026-11-27T10:00:00Z"),
+    });
+    const freshOutcome = await freshRunner.runOnSegments([seg1, seg2], new AbortController().signal);
+    expect(freshOutcome.processedBatches).toBe(1);
+    expect(freshOutcome.appliedOps).toBe(3);
+    expect(freshTopicProvider.calls).toHaveLength(1);
+
+    expect(existsSync(getTopicPath(mindDir, "new-hobbies"))).toBe(true);
+    const newHobbyRaw = await readFile(getTopicPath(mindDir, "new-hobbies"), "utf8");
+    expect(newHobbyRaw).toContain("开始学习手冲咖啡");
+    expect(newHobbyRaw).toContain("开始接触胶片摄影");
+    const memAfterFresh = await readMemoryFile(mindDir);
+    expect(memAfterFresh.rawText).toContain("平时偏爱早起散步");
+    expect(memAfterFresh.rawText).toContain("[new-hobbies](topics/new-hobbies.md)");
+    expect(await readCursor(mindDir)).toMatchObject({ segment: 2, lastSeq: 2 });
   });
 });

@@ -9,6 +9,7 @@ import { MAX_PUT_FILE_BYTES } from "./types.ts";
 import type {
   HerdrPolicyConfig,
   HerdrProgramEntry,
+  HerdrProgramSummary,
   HerdrTemplateInfo,
   HerdrTerminalInfo,
 } from "./types.ts";
@@ -536,8 +537,206 @@ export function stripAnsiAndControlChars(raw: string): string {
   return out;
 }
 
+const MAX_PROGRAM_ARG_SUMMARY_LEN = 80;
+const MAX_PROGRAM_COMMAND_SUMMARY_LEN = 120;
+const MAX_PROGRAM_SUMMARY_ARGS = 16;
+
+const SENSITIVE_ARG_NAME_RE =
+  /^(?:k|key|apikey|secret|token|password|passwd|pwd|auth|credential|credentials|cookie|bearer|private)$/i;
+const SENSITIVE_ARG_SEGMENT_RE =
+  /(?:^|[-_])(key|apikey|secret|token|password|passwd|pwd|auth|credential|credentials|cookie|bearer|private)(?:$|[-_])|api[-_]?key/i;
+const SENSITIVE_VALUE_TOKEN_RE =
+  /^(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|bearer\s+\S+)/i;
+const URL_CREDENTIALS_RE = /^([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+@)(.*)$/i;
+
+function sanitizeInlineProgramToken(raw: string): string {
+  return stripAnsiAndControlChars(raw).replace(/[\r\n\t]+/g, " ").trim();
+}
+
+function truncateProgramToken(raw: string, maxLen: number): string {
+  if (raw.length <= maxLen) return raw;
+  return `${raw.slice(0, Math.max(1, maxLen - 3))}...`;
+}
+
+function redactUrlCredentials(raw: string): string {
+  const match = URL_CREDENTIALS_RE.exec(raw);
+  if (!match) return raw;
+  return `${match[1]}[REDACTED]@${match[3]}`;
+}
+
+function isSensitiveArgName(rawName: string): boolean {
+  const normalized = rawName.replace(/^-+/, "");
+  if (normalized.length === 0) return false;
+  return SENSITIVE_ARG_NAME_RE.test(normalized) || SENSITIVE_ARG_SEGMENT_RE.test(normalized);
+}
+
+export function sanitizeProgramArgsForSummary(rawArgs: readonly string[]): readonly string[] {
+  const cleanedArgs = rawArgs
+    .map((raw) => sanitizeInlineProgramToken(raw))
+    .filter((arg) => arg.length > 0);
+  const summarized: string[] = [];
+  let redactNext = false;
+  for (let i = 0; i < cleanedArgs.length; i++) {
+    if (summarized.length >= MAX_PROGRAM_SUMMARY_ARGS) {
+      const remaining = cleanedArgs.length - i;
+      summarized.push(`... (+${remaining} more)`);
+      break;
+    }
+    const cleaned = cleanedArgs[i]!;
+    if (redactNext) {
+      redactNext = false;
+      summarized.push("[REDACTED]");
+      continue;
+    }
+    if (URL_CREDENTIALS_RE.test(cleaned)) {
+      summarized.push(
+        truncateProgramToken(redactUrlCredentials(cleaned), MAX_PROGRAM_ARG_SUMMARY_LEN),
+      );
+      continue;
+    }
+    const eqIdx = cleaned.indexOf("=");
+    if (eqIdx > 0) {
+      const left = cleaned.slice(0, eqIdx);
+      const right = cleaned.slice(eqIdx + 1);
+      if (isSensitiveArgName(left) || SENSITIVE_VALUE_TOKEN_RE.test(right)) {
+        summarized.push(`${truncateProgramToken(left, 40)}=[REDACTED]`);
+      } else if (URL_CREDENTIALS_RE.test(right)) {
+        summarized.push(
+          truncateProgramToken(
+            `${left}=${redactUrlCredentials(right)}`,
+            MAX_PROGRAM_ARG_SUMMARY_LEN,
+          ),
+        );
+      } else {
+        summarized.push(
+          truncateProgramToken(redactUrlCredentials(cleaned), MAX_PROGRAM_ARG_SUMMARY_LEN),
+        );
+      }
+      continue;
+    }
+    if (cleaned.startsWith("-") && isSensitiveArgName(cleaned)) {
+      redactNext = true;
+      summarized.push(truncateProgramToken(cleaned, MAX_PROGRAM_ARG_SUMMARY_LEN));
+      continue;
+    }
+    if (SENSITIVE_VALUE_TOKEN_RE.test(cleaned)) {
+      summarized.push("[REDACTED]");
+      continue;
+    }
+    summarized.push(
+      truncateProgramToken(redactUrlCredentials(cleaned), MAX_PROGRAM_ARG_SUMMARY_LEN),
+    );
+  }
+  return summarized;
+}
+
+export function summarizeProgramEntry(entry: HerdrProgramEntry): HerdrProgramSummary {
+  const rawCommand = entry.run[0] ?? entry.executable;
+  const cleanCommand = truncateProgramToken(
+    redactUrlCredentials(sanitizeInlineProgramToken(rawCommand)),
+    MAX_PROGRAM_COMMAND_SUMMARY_LEN,
+  );
+  const cleanName = entry.displayName
+    ? truncateProgramToken(sanitizeInlineProgramToken(entry.displayName), MAX_PROGRAM_ARG_SUMMARY_LEN)
+    : undefined;
+  return {
+    id: entry.id,
+    ...(cleanName ? { name: cleanName } : {}),
+    command: cleanCommand,
+    executable: entry.executable,
+    args: sanitizeProgramArgsForSummary(entry.run.slice(1)),
+  };
+}
+
+const STATUS_BAR_FORBIDDEN_EN_RE =
+  /\b(?:allow|deny|yes|no|trust|approve|reject|confirm|accept|decline|cancel|permit|forbid|block|run|execute|exec|command|cmd|shell|bash|powershell|pwsh|sudo|rm|del|delete|remove|write|edit|patch|install|push|pull|commit|chmod|chown|curl|wget|git|npm|bun|yarn|pnpm|pip|docker|kubectl|ssh|scp|http|https)\b/i;
+const STATUS_BAR_FORBIDDEN_ZH_RE =
+  /(?:允许|拒绝|同意|确认|信任|执行|运行|命令|删除|修改|写入|提交|安装|是否|批准|授权|跳过|继续)/;
+const STATUS_BAR_OPTION_OR_PROMPT_RE =
+  /(?:^|\s)\d+[.)]\s|\[(?:y\/n|n\/y|yes\/no|y|n)\]|\b(?:y\/n|n\/y)\b|[?？`"'$;<>~]|&&|\|\||[A-Za-z]:\\|\\|(?:^|\s)\.{1,2}\/|(?:^|\s)\/[A-Za-z0-9._-]/i;
+const STATUS_BAR_DURATION_COLON_RE = /\b\d{1,2}:\d{2}(?::\d{2})?\b/;
+const STATUS_BAR_DURATION_UNIT_RE =
+  /(?:^|[\s·•|│([,:]|[\u4e00-\u9fff])(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s(?=$|[\s·•|│)\],]|[\u4e00-\u9fff])/i;
+const STATUS_BAR_TPS_RE =
+  /\bTPS\s*:?\s*\d+(?:\.\d+)?(?:\s*(?:t\/s|tok\/s|toks\/s|tokens\/s))?|(?:^|[\s·•|│([,:]|[\u4e00-\u9fff])\d+(?:\.\d+)?\s*(?:t\/s|tok\/s|toks\/s|tokens\/s)(?=$|[\s·•|│)\],]|[\u4e00-\u9fff])/i;
+const STATUS_BAR_TOKENS_RE =
+  /\b\d[\d,]*(?:\.\d+)?[kKmM]?(?:\s*\/\s*\d[\d,]*(?:\.\d+)?[kKmM]?)?\s*(?:tokens?|toks?)\b|\b(?:tokens?|toks?)\s*:?\s*\d[\d,]*(?:\.\d+)?[kKmM]?\b|[↑↓]\s*\d[\d,]*(?:\.\d+)?[kKmM]?\b/i;
+const STATUS_BAR_PERCENT_RE = /(?:^|[\s·•|│([,:]|[\u4e00-\u9fff])\d{1,3}(?:\.\d+)?%/;
+const STATUS_BAR_CONTEXT_HINT_RE =
+  /[·•|│⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⏱⏳↑↓]|\b(?:tps|tok\/s|toks\/s|tokens?\/s|tokens?|toks?|ctx|context|quota|thinking|working|elapsed|spent|cost|usage|used|left|esc|ctrl\+|model)\b|(?:思考中|运行中|处理中|生成中|配额|上下文|耗时|剩余|已用)/i;
+
+function isDynamicStatusBarLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length === 0 || trimmed.length > 160) return false;
+  if (
+    STATUS_BAR_FORBIDDEN_EN_RE.test(trimmed) ||
+    STATUS_BAR_FORBIDDEN_ZH_RE.test(trimmed) ||
+    STATUS_BAR_OPTION_OR_PROMPT_RE.test(trimmed)
+  ) {
+    return false;
+  }
+  const hasDynamicMetric =
+    STATUS_BAR_DURATION_COLON_RE.test(trimmed) ||
+    STATUS_BAR_DURATION_UNIT_RE.test(trimmed) ||
+    STATUS_BAR_TPS_RE.test(trimmed) ||
+    STATUS_BAR_TOKENS_RE.test(trimmed) ||
+    STATUS_BAR_PERCENT_RE.test(trimmed);
+  if (!hasDynamicMetric) return false;
+  return STATUS_BAR_CONTEXT_HINT_RE.test(trimmed);
+}
+
+function normalizeDynamicStatusBarLine(line: string): string {
+  return line
+    .replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g, "<SPIN>")
+    .replace(
+      /\bTPS\s*:?\s*\d+(?:\.\d+)?(?:\s*(?:t\/s|tok\/s|toks\/s|tokens\/s))?/gi,
+      "TPS <TPS>",
+    )
+    .replace(
+      /(^|[\s·•|│([,:]|[\u4e00-\u9fff])\d+(?:\.\d+)?\s*(?:t\/s|tok\/s|toks\/s|tokens\/s)(?=$|[\s·•|│)\],]|[\u4e00-\u9fff])/gi,
+      "$1<TPS>",
+    )
+    .replace(
+      /\b\d[\d,]*(?:\.\d+)?[kKmM]?\s*\/\s*\d[\d,]*(?:\.\d+)?[kKmM]?(?=\s*(?:tokens?|toks?|ctx|context|\(|$|[·•|│]))/gi,
+      "<TOKENS>",
+    )
+    .replace(/\b\d[\d,]*(?:\.\d+)?[kKmM]?\s*(tokens?|toks?)\b/gi, "<TOKENS> $1")
+    .replace(/\b(tokens?|toks?)\s*:?\s*\d[\d,]*(?:\.\d+)?[kKmM]?\b/gi, "$1 <TOKENS>")
+    .replace(/([↑↓])\s*\d[\d,]*(?:\.\d+)?[kKmM]?\b/g, "$1 <TOKENS>")
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "<TIME>")
+    .replace(
+      /(^|[\s·•|│([,:]|[\u4e00-\u9fff])(?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s(?=$|[\s·•|│)\],]|[\u4e00-\u9fff])/gi,
+      "$1<TIME>",
+    )
+    .replace(/(^|[\s·•|│([,:]|[\u4e00-\u9fff])\d{1,3}(?:\.\d+)?%/g, "$1<PCT>");
+}
+
+function normalizeScreenForFingerprint(cleanedScreen: string): string {
+  const trimmed = cleanedScreen.trim();
+  if (trimmed.length === 0) return "";
+  const lines = trimmed.split("\n");
+  if (lines.length < 3) return trimmed;
+  const startIdx = lines.length - 2;
+  let changed = false;
+  for (let i = startIdx; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (isDynamicStatusBarLine(line)) {
+      const normalized = normalizeDynamicStatusBarLine(line);
+      if (normalized !== line) {
+        lines[i] = normalized;
+        changed = true;
+      }
+    }
+  }
+  return changed ? lines.join("\n") : trimmed;
+}
+
 export function computeScreenFingerprint(cleanedScreen: string): string {
-  return crypto.createHash("sha256").update(cleanedScreen.trim()).digest("hex").slice(0, 24);
+  return crypto
+    .createHash("sha256")
+    .update(normalizeScreenForFingerprint(cleanedScreen))
+    .digest("hex")
+    .slice(0, 24);
 }
 
 export function wrapUntrustedHerdrOutput(content: string, meta: { readonly address: string; readonly view: string }): string {

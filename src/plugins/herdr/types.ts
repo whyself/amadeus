@@ -89,6 +89,22 @@ export interface HerdrProgramEntry {
   readonly executable: string;
 }
 
+export interface HerdrProgramSummary {
+  readonly id: string;
+  readonly name?: string;
+  readonly command: string;
+  readonly executable: string;
+  readonly args: readonly string[];
+}
+
+export interface HerdrInterruptResult {
+  readonly ok: true;
+  readonly interrupted: boolean;
+  readonly alreadyIdle: boolean;
+  readonly target: string;
+  readonly status: HerdrAgentStatus;
+}
+
 export interface HerdrSpaceTabInfo {
   readonly id: string;
   readonly title?: string;

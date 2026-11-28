@@ -188,6 +188,7 @@ export interface TuiState {
   readonly reducedMotion: boolean;
   readonly modelId: string;
   readonly activeModel: ActiveModelSnapshot;
+  readonly lastInputTokens: number;
   readonly hostStatus: HostLifecycleStatus;
   readonly hostQueuedTurns: number;
   readonly permissionMode: PermissionMode;

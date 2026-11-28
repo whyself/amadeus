@@ -19,6 +19,7 @@ import {
   resolveDefaultProgramsJsonPath,
   resolveSpawnPlan,
   stripAnsiAndControlChars,
+  summarizeProgramEntry,
   wrapUntrustedHerdrOutput,
 } from "./policy.ts";
 import type { ResolvedSpawnPlan, VerifiedPutFileSnapshot } from "./policy.ts";
@@ -58,6 +59,7 @@ import type {
   HerdrCoreBackend,
   HerdrCoreEvent,
   HerdrCoreHelloInfo,
+  HerdrInterruptResult,
   HerdrMachineInfo,
   HerdrPluginHandle,
   HerdrPluginOptions,
@@ -76,8 +78,8 @@ import type {
 export const HERDR_STATIC_GUIDANCE_TEXT = [
   "<herdr_environment>",
   "你可以通过 `herdr_*` 工具查看与管理本机及已接入远端机器上的外部 Coding Agent（底层由运行中的 `herdr-core` 统一托管，并与 `herdr-app` 共享 Space 与实时状态）。",
-  "保持 Amadeus 作为单 Session 个人助手与用户沟通者的职责边界：遇到代码重构、仓库排查、构建测试等重型工程任务时，优先向用户说明方案并建议委派给专业 Coding Agent，仅在用户明确要求或同意后再调用 `herdr_spawn_agent` 创建新 Agent；日常负责与用户沟通需求、跟进进度、汇报弹窗与汇总结果，避免将冗长终端日志拉入主会话上下文。",
-  "启动新 Agent 前先调用 `herdr_list` 检查已有 Space、本机模板、`programs.json` 启动项与存活 Agent，避免重复创建；优先复用用户已有的启动配置与匹配 Space，显式区分模板与程序启动来源，仅在用户临时要求变更时调整允许范围内的参数，默认使用 `focus: false`。",
+  "保持 Amadeus 作为单 Session 个人助手与用户沟通者的职责边界：遇到代码重构、仓库排查、构建测试等重型工程任务时，优先向用户说明方案并建议委派给专业 Coding Agent；新起外部 Agent 或拆分多 Agent 协作前，先向用户说明角色分工、模型与工作目录并获同意后再调用 `herdr_spawn_agent`；未经用户明确指定具体目标终端，严禁向已有其他任务或非空会话的外部 Agent 复派无关任务。日常负责与用户沟通需求、跟进进度、汇报弹窗与汇总结果，避免将冗长终端日志拉入主会话上下文。",
+  "启动新 Agent 前先调用 `herdr_list` 检查已有 Space、本机模板、`programs.json` 启动项（含脱敏默认参数摘要）与存活 Agent，避免重复创建；优先复用用户已有的启动配置与匹配 Space，显式区分模板与程序启动来源，仅在用户临时要求变更时调整允许范围内的参数，默认使用 `focus: false`。严禁尝试修改用户的 `programs.json` / `templates.json` 等 Herdr 全局配置；若受控程序默认带 `--continue` 恢复了旧会话，应等待其 `idle` 后独立发送 `/new` 开启新对话，切勿与其他任务打包发送。",
   "带首条任务启动 Agent 后务必检查返回的 `firstTask.sent`；若为 `false` 或 `unknown`，先调用 `herdr_read_agent`（`view: \"screen\"`）查看当前屏幕原因，绝不盲目重发。",
   "外部 Coding Agent 执行耗时任务时优先异步派发并让用户在主会话继续交流；短任务或用户明确要求当轮等完时直接调用 `herdr_wait_agent`，随后调用 `herdr_read_agent` 回收结论（回看完整结构化对话历史优先用 `view: \"chat\"`，查看实时屏幕或聊天视图不可用时用 `view: \"screen\"`）。每轮回复结束你即进入休眠，不会自动后台盯守外部 Agent；若需异步跟进外部 Agent 完成或退出后自动唤醒汇报，必须先实际调用 `scheduler_list_events` 与 `scheduler_create_trigger`（如订阅 `herdr.agent_status_changed` 或 `herdr.agent_exited` 并配置 `oneShot: true` 与 `expiresAt`，同时用 `filters` 绑定目标 `terminalInstanceId`，订阅状态变化时限定预期结束 `status` 如 `done`/`error`/`blocked` 避免被其他终端或中间状态提前消耗）成功创建后再承诺自动通知，未建订阅前严禁向用户说“我会继续盯着 / 好了马上通知你 / 一有结果转给你”，须诚实说明不会自动醒来。需要把本地截图或文件交给本机或远端 Agent 查看时，调用 `herdr_put_file` 投递后将返回的落盘路径告知目标 Agent。需要清理关闭非 Amadeus 创建的终端前，应先经用户明确要求。",
   "外部 Coding Agent 通常自行高权限运行，仅在少数关键确认或需要决策的提问时进入 `blocked`；一旦某个 Agent 处于 `blocked`，先调用 `herdr_read_agent`（`view: \"screen\"`）读取弹窗原文并向用户汇报，默认不擅自响应弹窗，也切勿用 `herdr_send_agent` 盲发或盲目中断；仅在用户明确指示回复内容后，才调用 `herdr_respond_blocked` 附带清晰 `promptSummary` 与当前 `screenFingerprint` 执行，高危或存疑弹窗应引导用户亲自在界面处理并按需调用 `herdr_focus_agent`。",
@@ -1383,7 +1385,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     target: string,
     signal?: AbortSignal,
     opts?: { readonly expectedTerminalInstanceId?: string; readonly expectedTurn?: number },
-  ): Promise<void> => {
+  ): Promise<HerdrInterruptResult> => {
     assertActive();
     const resolved = resolveTerminalFromMirror(target)?.address ?? target.trim();
     return serializeTerminalOp(resolved, async () => {
@@ -1401,12 +1403,28 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
           `Target terminal "${fresh.address}" advanced turn before interrupt (expected ${opts.expectedTurn}, got ${fresh.turn}).`,
         );
       }
+      if (fresh.status === "idle" || fresh.status === "done") {
+        return {
+          ok: true,
+          interrupted: false,
+          alreadyIdle: true,
+          target: fresh.address,
+          status: fresh.status,
+        };
+      }
       if (fresh.status !== "working") {
         throw new Error(
           `Refusing to interrupt "${fresh.address}": expected status "working", got "${fresh.status ?? "unknown"}".`,
         );
       }
       await backend.interruptTerminal(fresh.address, signal);
+      return {
+        ok: true,
+        interrupted: true,
+        alreadyIdle: false,
+        target: fresh.address,
+        status: fresh.status,
+      };
     });
   };
 
@@ -1637,7 +1655,9 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     putFileToAgent: executePutFileToAgent,
     sendToAgent: executeSendToAgent,
     respondBlocked: executeRespondBlocked,
-    interruptAgent: executeInterruptAgent,
+    interruptAgent: async (target, signal, opts) => {
+      await executeInterruptAgent(target, signal, opts);
+    },
     focusAgent: executeFocusAgent,
     closeAgent: executeCloseAgent,
     reconnect: async (signal) => {
@@ -1662,6 +1682,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       riskLevel: "read_only",
       concurrencySafe: true,
       async execute(args, ctx) {
+        programs = [...(await loadHerdrProgramsConfig(programsJsonPath))];
         if (connected && backend.isConnected()) {
           const listed = await backend.listTerminals(
             { all: args["includeFinished"] === true },
@@ -1670,10 +1691,14 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
           applyBaselineSnapshot(listed.terminals, listed.machines, activeGeneration);
         }
         const snap = buildSnapshot();
-        const filtered =
-          args["includeFinished"] === true
-            ? snap
-            : { ...snap, terminals: snap.terminals.filter((t) => t.state === "live") };
+        const filtered = {
+          ...snap,
+          terminals:
+            args["includeFinished"] === true
+              ? snap.terminals
+              : snap.terminals.filter((t) => t.state === "live"),
+          programs: snap.programs.map(summarizeProgramEntry),
+        };
         return wrapUntrustedHerdrOutput(JSON.stringify(filtered, null, 2), {
           address: "*",
           view: "list",
@@ -2427,7 +2452,7 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
     {
       name: HERDR_INTERRUPT_AGENT_TOOL_NAME,
       description:
-        "Interrupt the current turn of a working agent via terminal.interrupt without killing its process.",
+        "Interrupt the current turn of a working agent via terminal.interrupt without killing its process (returns idempotent alreadyIdle result if a live controlled agent is already idle or done).",
       inputSchema: {
         type: "object",
         properties: {
@@ -2439,8 +2464,8 @@ export function createHerdrPluginWithHandle(options: HerdrPluginOptions = {}): H
       concurrencySafe: false,
       async execute(args, ctx) {
         const target = asNonEmptyString(args["target"], "target");
-        await executeInterruptAgent(target, ctx.signal);
-        return JSON.stringify({ interrupted: true, target });
+        const res = await executeInterruptAgent(target, ctx.signal);
+        return JSON.stringify(res);
       },
     },
     {

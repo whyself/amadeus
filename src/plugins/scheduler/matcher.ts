@@ -83,6 +83,17 @@ export function validateDotPath(rawPath: string, label: string): readonly string
   return segments;
 }
 
+function extractSchemaProperties(schema: unknown): Record<string, unknown> | undefined {
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
+    return undefined;
+  }
+  const props = (schema as Record<string, unknown>)["properties"];
+  if (typeof props !== "object" || props === null || Array.isArray(props)) {
+    return undefined;
+  }
+  return props as Record<string, unknown>;
+}
+
 export function validateTriggerSpec(
   spec: EventTriggerSpec,
   registeredEvents?: readonly RegisteredPluginEventMeta[],
@@ -99,19 +110,23 @@ export function validateTriggerSpec(
     if (spec.source.trim() === SCHEDULER_PLUGIN_NAME || spec.topic.startsWith("scheduler.")) {
       throw new Error("Subscribing to scheduler internal events is forbidden.");
     }
-    if (registeredEvents && options?.requireDeclaredTopic) {
+    if (registeredEvents) {
       const matched = registeredEvents.find(
         (ev) => ev.source === spec.source && ev.topic === spec.topic,
       );
-      if (!matched) {
-        throw new Error(
-          `Event "${spec.source}:${spec.topic}" is not declared in the active plugin event catalog. Call scheduler_list_events first.`,
-        );
+      if (options?.requireDeclaredTopic) {
+        if (!matched) {
+          throw new Error(
+            `Event "${spec.source}:${spec.topic}" is not declared in the active plugin event catalog. Call scheduler_list_events first.`,
+          );
+        }
+        if (!matched.subscribable) {
+          throw new Error(`Event "${spec.source}:${spec.topic}" is marked non-subscribable.`);
+        }
       }
-      if (!matched.subscribable) {
-        throw new Error(`Event "${spec.source}:${spec.topic}" is marked non-subscribable.`);
+      if (matched) {
+        matchedPluginEvent = matched;
       }
-      matchedPluginEvent = matched;
     }
   } else if (spec.eventSource === "notification") {
     if (spec.source === SCHEDULER_PLUGIN_NAME) {
@@ -135,14 +150,48 @@ export function validateTriggerSpec(
     throw new Error(`Unsupported eventSource "${String(spec.eventSource)}".`);
   }
 
-  const schemaProps = matchedPluginEvent?.payloadSchema?.properties;
+  const schemaProps = extractSchemaProperties(matchedPluginEvent?.payloadSchema);
   const assertSchemaPath = (segments: readonly string[], rawPath: string): void => {
-    if (!schemaProps || segments[0] !== "payload" || segments.length < 2) return;
-    const topProp = segments[1]!;
-    if (!Object.prototype.hasOwnProperty.call(schemaProps, topProp)) {
+    if (!schemaProps || !matchedPluginEvent) return;
+    const availableTopFields = Object.keys(schemaProps);
+    const formatAvailable = (fields: readonly string[]): string =>
+      fields.length > 0 ? ` Available fields: ${fields.join(", ")}.` : " No payload fields are declared.";
+
+    let normalized = segments;
+    if (
+      segments[0] === "payload" &&
+      !Object.prototype.hasOwnProperty.call(schemaProps, "payload")
+    ) {
+      if (segments.length < 2) {
+        throw new Error(
+          `Path "${rawPath}" must reference a specific payload field for event "${matchedPluginEvent.source}:${matchedPluginEvent.topic}".${formatAvailable(availableTopFields)}`,
+        );
+      }
+      normalized = segments.slice(1);
+    }
+
+    if (
+      segments.length === 1 &&
+      (segments[0] === "source" || segments[0] === "topic") &&
+      !Object.prototype.hasOwnProperty.call(schemaProps, segments[0])
+    ) {
       throw new Error(
-        `Path "${rawPath}" references undeclared payload field "${topProp}" for event "${matchedPluginEvent?.source}:${matchedPluginEvent?.topic}".`,
+        `Path "${rawPath}" references top-level event metadata "${segments[0]}", which is already matched by the trigger's top-level "${segments[0]}" parameter; filter paths target payload fields directly for event "${matchedPluginEvent.source}:${matchedPluginEvent.topic}".${formatAvailable(availableTopFields)}`,
       );
+    }
+
+    let currentProps: Record<string, unknown> | undefined = schemaProps;
+    for (let idx = 0; idx < normalized.length; idx++) {
+      const seg = normalized[idx]!;
+      if (!currentProps) break;
+      if (!Object.prototype.hasOwnProperty.call(currentProps, seg)) {
+        const currentAvailable = Object.keys(currentProps);
+        const parentPrefix = idx === 0 ? "" : ` under "${normalized.slice(0, idx).join(".")}"`;
+        throw new Error(
+          `Path "${rawPath}" references undeclared payload field "${seg}"${parentPrefix} for event "${matchedPluginEvent.source}:${matchedPluginEvent.topic}".${formatAvailable(currentAvailable)}`,
+        );
+      }
+      currentProps = extractSchemaProperties(currentProps[seg]);
     }
   };
 
@@ -191,8 +240,39 @@ export function extractDotPathValue(root: JsonObject, rawPath: string): JsonValu
   return current;
 }
 
-function evaluateCondition(root: JsonObject, cond: TriggerFilterCondition): boolean {
-  const actual = extractDotPathValue(root, cond.path);
+function extractEnvelopePathValue(
+  envelope: MatchedEventEnvelope,
+  rawPath: string,
+): JsonValue | undefined {
+  if (envelope.eventSource !== "plugin_event") {
+    return extractDotPathValue(envelope.rootObject, rawPath);
+  }
+  const segments = validateDotPath(rawPath, "path");
+  const root = envelope.rootObject;
+  if (
+    segments[0] === "payload" &&
+    segments.length >= 2 &&
+    !Object.prototype.hasOwnProperty.call(root, "payload")
+  ) {
+    return extractDotPathValue(root, segments.slice(1).join("."));
+  }
+  const direct = extractDotPathValue(root, rawPath);
+  if (direct !== undefined) {
+    return direct;
+  }
+  if (segments.length === 1 && !Object.prototype.hasOwnProperty.call(root, segments[0]!)) {
+    if (segments[0] === "source" && envelope.source !== undefined) {
+      return envelope.source;
+    }
+    if (segments[0] === "topic" && envelope.topic !== undefined) {
+      return envelope.topic;
+    }
+  }
+  return undefined;
+}
+
+function evaluateCondition(envelope: MatchedEventEnvelope, cond: TriggerFilterCondition): boolean {
+  const actual = extractEnvelopePathValue(envelope, cond.path);
   switch (cond.op) {
     case "exists": {
       const expectedExists = cond.value === undefined ? true : Boolean(cond.value);
@@ -271,17 +351,18 @@ export function toMatchedEventEnvelope(event: HostEvent): MatchedEventEnvelope |
     if (event.source === SCHEDULER_PLUGIN_NAME || event.topic.startsWith("scheduler.")) {
       return null;
     }
-    const rootObject: JsonObject = {
+    const payload: JsonObject = event.payload ?? {};
+    const contextObject: JsonObject = {
       source: event.source,
       topic: event.topic,
-      payload: event.payload ?? {},
+      payload,
     };
     return {
       eventSource: "plugin_event",
       source: event.source,
       topic: event.topic,
-      rootObject,
-      serializedContext: sanitizeEventContextText(JSON.stringify(rootObject)),
+      rootObject: payload,
+      serializedContext: sanitizeEventContextText(JSON.stringify(contextObject)),
     };
   }
 
@@ -363,7 +444,7 @@ export function matchesEventTrigger(
 
   if (spec.filters) {
     for (const cond of spec.filters) {
-      if (!evaluateCondition(envelope.rootObject, cond)) {
+      if (!evaluateCondition(envelope, cond)) {
         return { matched: false };
       }
     }
@@ -371,7 +452,7 @@ export function matchesEventTrigger(
 
   const groupKey =
     spec.groupByPath !== undefined
-      ? normalizeGroupKey(extractDotPathValue(envelope.rootObject, spec.groupByPath))
+      ? normalizeGroupKey(extractEnvelopePathValue(envelope, spec.groupByPath))
       : undefined;
   return { matched: true, ...(groupKey !== undefined ? { groupKey } : {}) };
 }

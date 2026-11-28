@@ -38,6 +38,7 @@ import {
   createToolGroupBlock,
   plainChunk,
   styledLine,
+  updateTextNodeChunksIfChanged,
   updateToolGroupBlock,
 } from "../ui/primitives.ts";
 import type { RenderableMessageBlock, TuiHoveredLink } from "../ui/primitives.ts";
@@ -59,26 +60,27 @@ interface CachedBlockEntry {
 
 function buildBlockSignature(
   block: RenderableMessageBlock,
+  themeId: string,
   toolDetailsExpanded: boolean,
   spinnerGlyph: string,
   maxWidth: number,
 ): string {
   switch (block.kind) {
     case "human":
-      return `human|${maxWidth}|${block.text}|${block.attachmentLabels.join("\u001f")}`;
+      return `human|${themeId}|${maxWidth}|${block.text}|${block.attachmentLabels.join("\u001f")}`;
     case "thinking":
-      return `thinking|${maxWidth}|${block.content}`;
+      return `thinking|${themeId}|${maxWidth}|${block.content}`;
     case "assistant":
-      return `assistant|${maxWidth}|${block.content}`;
+      return `assistant|${themeId}|${maxWidth}|${block.content}`;
     case "tool_group":
-      return `tool_group|${buildToolGroupSignature(block.items, toolDetailsExpanded, spinnerGlyph, maxWidth)}`;
+      return `tool_group|${themeId}|${buildToolGroupSignature(block.items, toolDetailsExpanded, spinnerGlyph, maxWidth)}`;
     case "compaction":
-      return `compaction|${maxWidth}|${block.summary}`;
+      return `compaction|${themeId}|${maxWidth}|${block.summary}`;
     case "trigger":
     case "notice":
     case "mind_sync":
     case "error":
-      return `${block.kind}|${block.id}|${maxWidth}`;
+      return `${block.kind}|${themeId}|${block.id}|${maxWidth}`;
   }
 }
 
@@ -95,10 +97,15 @@ export class HerdrSessionView {
   private renderedOrder: string[] = [];
   private pendingAnchorRelease: (() => void) | null = null;
   private headerNoticeNode: BoxRenderable | null = null;
+  private headerNoticeTextNode: TextRenderable | null = null;
+  private headerLoadingOlder = false;
+  private lastHeaderNoticeSig = "";
   private emptyOrErrorNode: BoxRenderable | null = null;
+  private lastEmptyOrErrorSig = "";
   private statusFooterNode: TextRenderable | null = null;
   private lastStatusFooterSignature = "";
   private blockedCardNode: BoxRenderable | null = null;
+  private lastBlockedCardSig = "";
   private renderedBlockedMeta: {
     readonly address: string;
     readonly terminalInstanceId: string;
@@ -243,25 +250,46 @@ export class HerdrSessionView {
     node.destroyRecursively();
   }
 
-  private clearEphemeralNodes(): void {
+  private removeHeaderNoticeNode(): void {
     if (this.headerNoticeNode) {
       this.detachNode(this.headerNoticeNode);
       this.headerNoticeNode = null;
+      this.headerNoticeTextNode = null;
+      this.headerLoadingOlder = false;
+      this.lastHeaderNoticeSig = "";
     }
+  }
+
+  private removeEmptyOrErrorNode(): void {
     if (this.emptyOrErrorNode) {
       this.detachNode(this.emptyOrErrorNode);
       this.emptyOrErrorNode = null;
+      this.lastEmptyOrErrorSig = "";
     }
+  }
+
+  private removeStatusFooterNode(): void {
     if (this.statusFooterNode) {
       this.detachNode(this.statusFooterNode);
       this.statusFooterNode = null;
       this.lastStatusFooterSignature = "";
     }
+  }
+
+  private removeBlockedCardNode(): void {
     if (this.blockedCardNode) {
       this.detachNode(this.blockedCardNode);
       this.blockedCardNode = null;
+      this.lastBlockedCardSig = "";
     }
     this.renderedBlockedMeta = null;
+  }
+
+  private clearEphemeralNodes(): void {
+    this.removeHeaderNoticeNode();
+    this.removeEmptyOrErrorNode();
+    this.removeStatusFooterNode();
+    this.removeBlockedCardNode();
   }
 
   private clearBlockNodes(): void {
@@ -487,12 +515,13 @@ export class HerdrSessionView {
 
   private getWorkingStatusSignature(
     session: HerdrSessionState,
+    themeId: string,
     elapsedMs: number,
     reducedMotion: boolean,
     maxWidth: number,
   ): string {
     const animStep = reducedMotion ? 0 : Math.floor(Math.max(0, elapsedMs) / 70);
-    return `working|${session.name}|${animStep}|${maxWidth}`;
+    return `working|${themeId}|${session.name}|${animStep}|${maxWidth}`;
   }
 
   private buildWorkingStatusContent(
@@ -527,7 +556,13 @@ export class HerdrSessionView {
     if (!this.statusFooterNode || this.statusFooterNode.id !== "herdr-working-note") {
       return;
     }
-    const nextSig = this.getWorkingStatusSignature(session, elapsedMs, reducedMotion, maxWidth);
+    const nextSig = this.getWorkingStatusSignature(
+      session,
+      theme.id,
+      elapsedMs,
+      reducedMotion,
+      maxWidth,
+    );
     if (this.lastStatusFooterSignature !== nextSig) {
       this.statusFooterNode.content = this.buildWorkingStatusContent(
         session,
@@ -559,8 +594,6 @@ export class HerdrSessionView {
     if (switchedTarget) {
       this.clearAllNodes();
       this.activeAddress = session.queueKey;
-    } else {
-      this.clearEphemeralNodes();
     }
 
     if (maxWidth !== this.lastProseWidth) {
@@ -577,6 +610,9 @@ export class HerdrSessionView {
       ? projectHerdrMessagesToTuiItems(session.messages, session.optimisticMessages)
       : projectHerdrMessagesToTuiItems([], session.optimisticMessages);
     const blocks = buildRenderableMessageBlocks(standardItems, toolDetailsExpanded);
+    const prevBlockCount = this.renderedOrder.length;
+    let blocksMutated = switchedTarget || prevBlockCount !== blocks.length;
+    let ephemeralMutated = false;
 
     const nextIds = new Set(blocks.map((b) => b.id));
     const survivingRenderedOrder: string[] = [];
@@ -644,6 +680,7 @@ export class HerdrSessionView {
 
     if (!orderAligned) {
       this.clearBlockNodes();
+      blocksMutated = true;
     } else {
       for (const id of this.renderedOrder) {
         if (!nextIds.has(id)) {
@@ -651,43 +688,62 @@ export class HerdrSessionView {
           if (entry) {
             this.detachNode(entry.node);
             this.blockNodeMap.delete(id);
+            blocksMutated = true;
           }
         }
       }
     }
 
     if (hasTopHeader) {
-      const box = new BoxRenderable(this.ctx, {
-        id: "herdr-load-older-box",
-        maxWidth,
-        marginBottom: 1,
-        flexDirection: "column",
-      });
-      box.add(
-        new TextRenderable(this.ctx, {
+      this.headerLoadingOlder = session.loadingOlder;
+      const headerLabel = session.loadingOlder
+        ? `${spinnerGlyph} 正在加载更早消息…`
+        : "↑ 滑到顶部 / 按 Ctrl+P 或点击此处加载更早消息";
+      const headerSig = `${theme.id}|${maxWidth}|${session.loadingOlder ? "1" : "0"}|${headerLabel}`;
+      if (this.headerNoticeNode && this.headerNoticeTextNode) {
+        if (this.headerNoticeNode.maxWidth !== maxWidth) {
+          this.headerNoticeNode.maxWidth = maxWidth;
+        }
+        if (this.lastHeaderNoticeSig !== headerSig) {
+          updateTextNodeChunksIfChanged(this.headerNoticeTextNode, [
+            fg(session.loadingOlder ? theme.accent : theme.inkMuted)(headerLabel),
+          ]);
+          this.lastHeaderNoticeSig = headerSig;
+        }
+      } else {
+        const box = new BoxRenderable(this.ctx, {
+          id: "herdr-load-older-box",
+          maxWidth,
+          marginBottom: 1,
+          flexDirection: "column",
+        });
+        const textNode = new TextRenderable(this.ctx, {
           id: "herdr-load-older-text",
           content: styledLine([
-            fg(session.loadingOlder ? theme.accent : theme.inkMuted)(
-              session.loadingOlder
-                ? `${spinnerGlyph} 正在加载更早消息…`
-                : "↑ 滑到顶部 / 按 Ctrl+P 或点击此处加载更早消息",
-            ),
+            fg(session.loadingOlder ? theme.accent : theme.inkMuted)(headerLabel),
           ]),
           onMouseDown: (event: MouseEvent) => {
-            if (event.button === 0 && !session.loadingOlder) {
+            if (event.button === 0 && !this.headerLoadingOlder) {
               event.preventDefault();
               this.callbacks.onRequestLoadOlder();
             }
           },
-        }),
-      );
-      this.headerNoticeNode = box;
-      const firstChild = this.scrollBox.getChildren()[0];
-      if (firstChild) {
-        this.scrollBox.insertBefore(box, firstChild);
-      } else {
-        this.scrollBox.add(box);
+        });
+        box.add(textNode);
+        this.headerNoticeNode = box;
+        this.headerNoticeTextNode = textNode;
+        this.lastHeaderNoticeSig = headerSig;
+        const firstChild = this.scrollBox.getChildren()[0];
+        if (firstChild) {
+          this.scrollBox.insertBefore(box, firstChild);
+        } else {
+          this.scrollBox.add(box);
+        }
+        ephemeralMutated = true;
       }
+    } else if (this.headerNoticeNode) {
+      this.removeHeaderNoticeNode();
+      ephemeralMutated = true;
     }
 
     const showLoadingEmpty = session.loading && session.messages.length === 0;
@@ -700,98 +756,146 @@ export class HerdrSessionView {
 
     if (showLoadingEmpty) {
       this.clearBlockNodes();
-      const loadingBox = new BoxRenderable(this.ctx, {
-        id: "herdr-loading-box",
+      const animStep = reducedMotion ? 0 : Math.floor(Math.max(0, elapsedMs) / 70);
+      const loadingSig = `loading|${theme.id}|${maxWidth}|${session.name}|${animStep}`;
+      const loadingContent = renderThinkingLineStyledText({
+        theme,
+        label: `正在读取 ${session.name} 的对话记录`,
+        summary: null,
+        elapsedMs,
+        durationSec: null,
+        reducedMotion,
         maxWidth,
-        flexDirection: "column",
       });
-      loadingBox.add(
-        createThinkingLineNode(
-          this.ctx,
-          "herdr-loading-text",
-          theme,
-          renderThinkingLineStyledText({
-            theme,
-            label: `正在读取 ${session.name} 的对话记录`,
-            summary: null,
-            elapsedMs,
-            durationSec: null,
-            reducedMotion,
-            maxWidth,
-          }),
-          "none",
-        ),
-      );
-      this.emptyOrErrorNode = loadingBox;
-      this.scrollBox.add(loadingBox);
+      if (this.emptyOrErrorNode && this.emptyOrErrorNode.id === "herdr-loading-box") {
+        if (this.emptyOrErrorNode.maxWidth !== maxWidth) {
+          this.emptyOrErrorNode.maxWidth = maxWidth;
+        }
+        if (this.lastEmptyOrErrorSig !== loadingSig) {
+          const textNode = this.emptyOrErrorNode
+            .getChildren()
+            .find((child) => child.id === "herdr-loading-text");
+          if (textNode instanceof TextRenderable) {
+            textNode.content = loadingContent;
+          }
+          this.lastEmptyOrErrorSig = loadingSig;
+        }
+      } else {
+        this.removeEmptyOrErrorNode();
+        const loadingBox = new BoxRenderable(this.ctx, {
+          id: "herdr-loading-box",
+          maxWidth,
+          flexDirection: "column",
+        });
+        loadingBox.add(
+          createThinkingLineNode(this.ctx, "herdr-loading-text", theme, loadingContent, "none"),
+        );
+        this.emptyOrErrorNode = loadingBox;
+        this.lastEmptyOrErrorSig = loadingSig;
+        const anchor = this.statusFooterNode ?? this.blockedCardNode;
+        if (anchor) {
+          this.scrollBox.insertBefore(loadingBox, anchor);
+        } else {
+          this.scrollBox.add(loadingBox);
+        }
+        ephemeralMutated = true;
+      }
     } else if (showUnavailable) {
       this.clearBlockNodes();
-      const unavailBox = new BoxRenderable(this.ctx, {
-        id: "herdr-unavail-box",
-        backgroundColor: theme.surface,
-        paddingLeft: 1,
-        paddingRight: 1,
-        maxWidth,
-        flexDirection: "column",
-        gap: 0,
-      });
-      unavailBox.add(
-        new TextRenderable(this.ctx, {
-          id: "herdr-unavail-title",
-          content: styledLine([
-            bold(fg(theme.warning)(`${TUI_GLYPHS.notice} 无法加载结构化对话记录`)),
-          ]),
-        }),
-      );
-      unavailBox.add(
-        new TextRenderable(this.ctx, {
-          id: "herdr-unavail-reason",
-          content: styledLine([
-            fg(theme.inkSecondary)(describeHerdrUnavailableReason(session.unavailableReason)),
-          ]),
-          wrapMode: "word",
-        }),
-      );
-      unavailBox.add(
-        new TextRenderable(this.ctx, {
-          id: "herdr-unavail-action",
-          content: styledLine([
-            fg(theme.accent)("按 Alt+G / 输入 /focus 或点击此处切回原窗口查看"),
-            fg(theme.inkMuted)(
-              session.status === "working" && !session.exited
-                ? " · Esc 打断 · Alt+B 返回主会话"
-                : " · Esc 返回主会话",
-            ),
-          ]),
-          wrapMode: "word",
-          onMouseDown: (event: MouseEvent) => {
-            if (event.button === 0) {
-              event.preventDefault();
-              this.callbacks.onRequestFocusWindow();
-            }
-          },
-        }),
-      );
-      this.emptyOrErrorNode = unavailBox;
-      this.scrollBox.add(unavailBox);
+      const unavailSig = `unavail|${theme.id}|${maxWidth}|${session.unavailableReason ?? ""}|${session.status}|${session.exited ? "1" : "0"}`;
+      if (!this.emptyOrErrorNode || this.lastEmptyOrErrorSig !== unavailSig) {
+        this.removeEmptyOrErrorNode();
+        const unavailBox = new BoxRenderable(this.ctx, {
+          id: "herdr-unavail-box",
+          backgroundColor: theme.surface,
+          paddingLeft: 1,
+          paddingRight: 1,
+          maxWidth,
+          flexDirection: "column",
+          gap: 0,
+        });
+        unavailBox.add(
+          new TextRenderable(this.ctx, {
+            id: "herdr-unavail-title",
+            content: styledLine([
+              bold(fg(theme.warning)(`${TUI_GLYPHS.notice} 无法加载结构化对话记录`)),
+            ]),
+          }),
+        );
+        unavailBox.add(
+          new TextRenderable(this.ctx, {
+            id: "herdr-unavail-reason",
+            content: styledLine([
+              fg(theme.inkSecondary)(describeHerdrUnavailableReason(session.unavailableReason)),
+            ]),
+            wrapMode: "word",
+          }),
+        );
+        unavailBox.add(
+          new TextRenderable(this.ctx, {
+            id: "herdr-unavail-action",
+            content: styledLine([
+              fg(theme.accent)("按 Alt+G / 输入 /focus 或点击此处切回原窗口查看"),
+              fg(theme.inkMuted)(
+                session.status === "working" && !session.exited
+                  ? " · Esc 打断 · Alt+B 返回主会话"
+                  : " · Esc 返回主会话",
+              ),
+            ]),
+            wrapMode: "word",
+            onMouseDown: (event: MouseEvent) => {
+              if (event.button === 0) {
+                event.preventDefault();
+                this.callbacks.onRequestFocusWindow();
+              }
+            },
+          }),
+        );
+        this.emptyOrErrorNode = unavailBox;
+        this.lastEmptyOrErrorSig = unavailSig;
+        const firstBlock = this.renderedOrder[0]
+          ? this.blockNodeMap.get(this.renderedOrder[0])?.node ?? null
+          : null;
+        const anchor = firstBlock ?? this.statusFooterNode ?? this.blockedCardNode;
+        if (anchor) {
+          this.scrollBox.insertBefore(unavailBox, anchor);
+        } else {
+          this.scrollBox.add(unavailBox);
+        }
+        ephemeralMutated = true;
+      }
     } else if (showEmpty) {
       this.clearBlockNodes();
-      const emptyBox = new BoxRenderable(this.ctx, {
-        id: "herdr-empty-box",
-        maxWidth,
-        flexDirection: "column",
-      });
-      emptyBox.add(
-        new TextRenderable(this.ctx, {
-          id: "herdr-empty-text",
-          content: styledLine([
-            fg(theme.inkMuted)(`暂无消息记录 · 直接在下方输入向 ${session.name} 发送消息`),
-          ]),
-          wrapMode: "word",
-        }),
-      );
-      this.emptyOrErrorNode = emptyBox;
-      this.scrollBox.add(emptyBox);
+      const emptySig = `empty|${theme.id}|${maxWidth}|${session.name}`;
+      if (!this.emptyOrErrorNode || this.lastEmptyOrErrorSig !== emptySig) {
+        this.removeEmptyOrErrorNode();
+        const emptyBox = new BoxRenderable(this.ctx, {
+          id: "herdr-empty-box",
+          maxWidth,
+          flexDirection: "column",
+        });
+        emptyBox.add(
+          new TextRenderable(this.ctx, {
+            id: "herdr-empty-text",
+            content: styledLine([
+              fg(theme.inkMuted)(`暂无消息记录 · 直接在下方输入向 ${session.name} 发送消息`),
+            ]),
+            wrapMode: "word",
+          }),
+        );
+        this.emptyOrErrorNode = emptyBox;
+        this.lastEmptyOrErrorSig = emptySig;
+        const anchor = this.statusFooterNode ?? this.blockedCardNode;
+        if (anchor) {
+          this.scrollBox.insertBefore(emptyBox, anchor);
+        } else {
+          this.scrollBox.add(emptyBox);
+        }
+        ephemeralMutated = true;
+      }
+    } else if (this.emptyOrErrorNode) {
+      this.removeEmptyOrErrorNode();
+      ephemeralMutated = true;
     }
 
     if (!showLoadingEmpty && !showEmpty && blocks.length > 0) {
@@ -799,7 +903,13 @@ export class HerdrSessionView {
         const block = blocks[i];
         if (!block) continue;
         const topGap = i === 0 && !showUnavailable ? 0 : 1;
-        const signature = buildBlockSignature(block, toolDetailsExpanded, spinnerGlyph, maxWidth);
+        const signature = buildBlockSignature(
+          block,
+          theme.id,
+          toolDetailsExpanded,
+          spinnerGlyph,
+          maxWidth,
+        );
         const existing = this.blockNodeMap.get(block.id);
 
         if (existing && existing.kind === block.kind) {
@@ -809,19 +919,24 @@ export class HerdrSessionView {
           if (existing.signature === signature) {
             continue;
           }
+          blocksMutated = true;
           if (block.kind === "assistant") {
             const md = existing.node as MarkdownRenderable;
-            md.content = block.content;
-            md.maxWidth = maxWidth;
+            if (md.content !== block.content) {
+              md.content = block.content;
+            }
+            if (md.maxWidth !== maxWidth) {
+              md.maxWidth = maxWidth;
+            }
             existing.signature = signature;
             continue;
           }
           if (block.kind === "tool_group") {
-            const structureSig = buildToolGroupStructureSignature(
+            const structureSig = `${theme.id}|${buildToolGroupStructureSignature(
               block.items,
               toolDetailsExpanded,
               maxWidth,
-            );
+            )}`;
             updateToolGroupBlock(existing.node as BoxRenderable, {
               ctx: this.ctx,
               id: block.id,
@@ -845,8 +960,10 @@ export class HerdrSessionView {
         } else if (existing) {
           this.detachNode(existing.node);
           this.blockNodeMap.delete(block.id);
+          blocksMutated = true;
         }
 
+        blocksMutated = true;
         const node = this.createBlockNode(block, theme, toolDetailsExpanded, spinnerGlyph, maxWidth);
         node.marginTop = topGap;
         const entry: CachedBlockEntry = {
@@ -855,11 +972,11 @@ export class HerdrSessionView {
           signature,
           ...(block.kind === "tool_group"
             ? {
-                toolStructureSignature: buildToolGroupStructureSignature(
+                toolStructureSignature: `${theme.id}|${buildToolGroupStructureSignature(
                   block.items,
                   toolDetailsExpanded,
                   maxWidth,
-                ),
+                )}`,
               }
             : {}),
         };
@@ -875,6 +992,9 @@ export class HerdrSessionView {
             break;
           }
         }
+        if (!insertBeforeNode) {
+          insertBeforeNode = this.statusFooterNode ?? this.blockedCardNode;
+        }
         if (insertBeforeNode) {
           this.scrollBox.insertBefore(node, insertBeforeNode);
         } else {
@@ -885,64 +1005,136 @@ export class HerdrSessionView {
     }
 
     if (session.exited) {
-      this.statusFooterNode = new TextRenderable(this.ctx, {
-        id: "herdr-exited-note",
-        marginTop: 1,
-        content: styledLine([
-          fg(theme.danger)(`${TUI_GLYPHS.failure} 该外部助手已退出 · 按 Esc 返回 Amadeus 主会话`),
-        ]),
-        wrapMode: "word",
-      });
-      this.lastStatusFooterSignature = "exited";
-      this.scrollBox.add(this.statusFooterNode);
+      const nextSig = `exited|${theme.id}`;
+      if (this.statusFooterNode?.id !== "herdr-exited-note" || this.lastStatusFooterSignature !== nextSig) {
+        this.removeStatusFooterNode();
+        this.statusFooterNode = new TextRenderable(this.ctx, {
+          id: "herdr-exited-note",
+          marginTop: 1,
+          content: styledLine([
+            fg(theme.danger)(`${TUI_GLYPHS.failure} 该外部助手已退出 · 按 Esc 返回 Amadeus 主会话`),
+          ]),
+          wrapMode: "word",
+        });
+        this.lastStatusFooterSignature = nextSig;
+        if (this.blockedCardNode) {
+          this.scrollBox.insertBefore(this.statusFooterNode, this.blockedCardNode);
+        } else {
+          this.scrollBox.add(this.statusFooterNode);
+        }
+        ephemeralMutated = true;
+      }
     } else if (session.errorLine) {
-      this.statusFooterNode = new TextRenderable(this.ctx, {
-        id: "herdr-error-note",
-        marginTop: 1,
-        content: styledLine([
-          fg(theme.danger)(`${TUI_GLYPHS.failure} ${sanitizeSingleLine(session.errorLine, 140)}`),
-        ]),
-        wrapMode: "word",
-      });
-      this.lastStatusFooterSignature = `error|${session.errorLine}`;
-      this.scrollBox.add(this.statusFooterNode);
+      const nextSig = `error|${theme.id}|${session.errorLine}`;
+      if (this.statusFooterNode?.id !== "herdr-error-note" || this.lastStatusFooterSignature !== nextSig) {
+        this.removeStatusFooterNode();
+        this.statusFooterNode = new TextRenderable(this.ctx, {
+          id: "herdr-error-note",
+          marginTop: 1,
+          content: styledLine([
+            fg(theme.danger)(`${TUI_GLYPHS.failure} ${sanitizeSingleLine(session.errorLine, 140)}`),
+          ]),
+          wrapMode: "word",
+        });
+        this.lastStatusFooterSignature = nextSig;
+        if (this.blockedCardNode) {
+          this.scrollBox.insertBefore(this.statusFooterNode, this.blockedCardNode);
+        } else {
+          this.scrollBox.add(this.statusFooterNode);
+        }
+        ephemeralMutated = true;
+      }
     } else if (session.status === "working") {
-      this.statusFooterNode = createThinkingLineNode(
-        this.ctx,
-        "herdr-working-note",
-        theme,
-        this.buildWorkingStatusContent(session, theme, elapsedMs, reducedMotion, maxWidth),
-        "none",
-      );
-      this.statusFooterNode.marginTop = 1;
-      this.lastStatusFooterSignature = this.getWorkingStatusSignature(
+      const nextSig = this.getWorkingStatusSignature(
         session,
+        theme.id,
         elapsedMs,
         reducedMotion,
         maxWidth,
       );
-      this.scrollBox.add(this.statusFooterNode);
+      if (this.statusFooterNode?.id === "herdr-working-note") {
+        if (this.lastStatusFooterSignature !== nextSig) {
+          this.statusFooterNode.content = this.buildWorkingStatusContent(
+            session,
+            theme,
+            elapsedMs,
+            reducedMotion,
+            maxWidth,
+          );
+          this.lastStatusFooterSignature = nextSig;
+        }
+      } else {
+        this.removeStatusFooterNode();
+        this.statusFooterNode = createThinkingLineNode(
+          this.ctx,
+          "herdr-working-note",
+          theme,
+          this.buildWorkingStatusContent(session, theme, elapsedMs, reducedMotion, maxWidth),
+          "none",
+        );
+        this.statusFooterNode.marginTop = 1;
+        this.lastStatusFooterSignature = nextSig;
+        if (this.blockedCardNode) {
+          this.scrollBox.insertBefore(this.statusFooterNode, this.blockedCardNode);
+        } else {
+          this.scrollBox.add(this.statusFooterNode);
+        }
+        ephemeralMutated = true;
+      }
+    } else if (this.statusFooterNode) {
+      this.removeStatusFooterNode();
+      ephemeralMutated = true;
     }
 
-    this.blockedCardNode = this.createBlockedCardNode({
-      session,
-      focusLayer: params.focusLayer,
-      theme,
-      maxWidth,
-      terminalWidth: params.terminalWidth,
-      terminalHeight: params.terminalHeight,
-    });
-    if (this.blockedCardNode && session.blockedPrompt?.blocked) {
-      this.renderedBlockedMeta = {
-        address: session.blockedPrompt.address,
-        terminalInstanceId: session.blockedPrompt.terminalInstanceId,
-        turn: session.blockedPrompt.turn,
-        screenFingerprint: session.blockedPrompt.screenFingerprint,
-      };
-      this.scrollBox.add(this.blockedCardNode);
+    const prompt = session.blockedPrompt;
+    if (prompt && prompt.blocked) {
+      const blockedSig = [
+        theme.id,
+        maxWidth,
+        params.terminalWidth,
+        params.terminalHeight,
+        params.focusLayer,
+        session.name,
+        prompt.address,
+        prompt.terminalInstanceId,
+        prompt.turn,
+        prompt.screenFingerprint,
+        prompt.complete ? "1" : "0",
+        prompt.text,
+        params.focusLayer === "herdr_blocked_reply" ? session.blockedReplyDraft : "",
+      ].join("|");
+      if (!this.blockedCardNode || this.lastBlockedCardSig !== blockedSig) {
+        this.removeBlockedCardNode();
+        this.blockedCardNode = this.createBlockedCardNode({
+          session,
+          focusLayer: params.focusLayer,
+          theme,
+          maxWidth,
+          terminalWidth: params.terminalWidth,
+          terminalHeight: params.terminalHeight,
+        });
+        if (this.blockedCardNode) {
+          this.lastBlockedCardSig = blockedSig;
+          this.renderedBlockedMeta = {
+            address: prompt.address,
+            terminalInstanceId: prompt.terminalInstanceId,
+            turn: prompt.turn,
+            screenFingerprint: prompt.screenFingerprint,
+          };
+          this.scrollBox.add(this.blockedCardNode);
+          ephemeralMutated = true;
+        }
+      }
+    } else if (this.blockedCardNode) {
+      this.removeBlockedCardNode();
+      ephemeralMutated = true;
     }
 
-    if (prependOffset === 0 && session.scrollPinnedBottom) {
+    if (
+      prependOffset === 0 &&
+      session.scrollPinnedBottom &&
+      (switchedTarget || blocksMutated || ephemeralMutated)
+    ) {
       this.scrollBox.scrollTo(Number.POSITIVE_INFINITY);
     }
   }

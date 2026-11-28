@@ -4,6 +4,7 @@ import { totalTurnTokens } from "./types.ts";
 import type {
   AgentLoopEvent,
   LlmMessage,
+  LlmUsage,
   LoopGuardConfig,
   ModelProvider,
   SystemBlock,
@@ -36,6 +37,17 @@ export interface AgentLoopDeps {
 
 const DEFAULT_CONCURRENCY_SAFE = (): boolean => false;
 
+export const CACHE_READ_BUDGET_WEIGHT = 0.1;
+
+export function calculateTurnBudgetTokens(usage: LlmUsage): number {
+  return (
+    usage.uncachedInputTokens +
+    usage.cacheWriteTokens +
+    usage.outputTokens +
+    Math.ceil(usage.cacheReadTokens * CACHE_READ_BUDGET_WEIGHT)
+  );
+}
+
 function canonicalizeJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(canonicalizeJsonValue);
@@ -66,7 +78,7 @@ function buildCallSignature(calls: readonly ToolCallIntent[]): string {
 export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
   const isConcurrencySafe = deps.isConcurrencySafe ?? DEFAULT_CONCURRENCY_SAFE;
   let iteration = 0;
-  let totalTokens = 0;
+  let effectiveTotalTokens = 0;
   let lastSignature = "";
   let duplicateCount = 0;
 
@@ -150,7 +162,9 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
     }
 
     const turn = accumulator.finalize();
-    totalTokens += totalTurnTokens(turn.usage);
+    const singleTurnTokens = totalTurnTokens(turn.usage);
+    effectiveTotalTokens += calculateTurnBudgetTokens(turn.usage);
+    const budgetTokens = Math.max(effectiveTotalTokens, singleTurnTokens);
     await deps.onEvent({ type: "usage", iteration, usage: turn.usage });
 
     if (turn.stopReason === null) {
@@ -204,11 +218,11 @@ export async function runAgentLoop(deps: AgentLoopDeps): Promise<void> {
       return;
     }
 
-    if (totalTokens >= deps.guard.maxTotalTokens) {
+    if (budgetTokens >= deps.guard.maxTotalTokens) {
       await deps.onEvent({
         type: "loop_aborted",
         reason: "token_budget",
-        message: `Token budget exceeded (${totalTokens} >= ${deps.guard.maxTotalTokens}).`,
+        message: `Token budget exceeded (${budgetTokens} >= ${deps.guard.maxTotalTokens}).`,
       });
       return;
     }

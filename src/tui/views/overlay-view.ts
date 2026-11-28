@@ -12,6 +12,7 @@ import {
   getHerdrStatusMeta,
   selectVisibleHerdrOverlayTerminals,
 } from "../state/herdr-session.ts";
+import { estimateCurrentContextTokens } from "../state/reducer.ts";
 import { sanitizeSingleLine } from "../state/sanitize.ts";
 import type { TuiOverlayKind, TuiOverlayState, TuiState } from "../state/types.ts";
 import {
@@ -275,6 +276,7 @@ export function buildOverlayRenderable(params: {
         profiles: overlay.modelProfiles,
         selectedIndex: overlay.selectedIndex,
         selectedEffort: overlay.selectedModelEffort,
+        currentContextTokens: estimateCurrentContextTokens(params.state),
       });
       break;
     }

@@ -5059,6 +5059,7 @@ export interface DefaultSessionHostConfig extends SessionHostConfig {
 }
 
 function createBuiltinToolsHostPlugin(options: BuiltinToolsOptions): HostPlugin {
+  const workspaceDir = options.workspaceDir ? path.resolve(options.workspaceDir) : undefined;
   return {
     name: "builtin-tools",
     setup(api) {
@@ -5068,6 +5069,18 @@ function createBuiltinToolsHostPlugin(options: BuiltinToolsOptions): HostPlugin 
       }
       if (builtin.preToolUseHook) {
         api.addHook("pre_tool_use", builtin.preToolUseHook);
+      }
+      if (workspaceDir) {
+        api.registerPrefixProvider(() => [
+          {
+            text: [
+              "<workspace_environment>",
+              `workspace_dir: ${workspaceDir}`,
+              "Relative paths passed to built-in file tools resolve against workspace_dir.",
+              "</workspace_environment>",
+            ].join("\n"),
+          },
+        ]);
       }
     },
   };
@@ -5093,9 +5106,11 @@ function createContextEngineHostPlugin(
 
 export function createDefaultSessionHost(config: DefaultSessionHostConfig): SessionHost {
   const sessionDir = path.resolve(config.sessionDir);
+  const workspaceDir = path.resolve(config.workspaceDir);
   const offloadDir = path.join(sessionDir, "offload");
   const mergedPlugins: HostPlugin[] = [
     createBuiltinToolsHostPlugin({
+      workspaceDir,
       ...(config.builtinTools ?? {}),
       ...(config.pathPolicy ? { pathPolicy: config.pathPolicy } : {}),
     }),

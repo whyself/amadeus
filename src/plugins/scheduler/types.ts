@@ -29,6 +29,7 @@ export const DEFAULT_BURST_LIMIT_PER_MINUTE = 10;
 export const DEFAULT_BURST_LIMIT_PER_HOUR = 60;
 export const DEFAULT_SCHEDULER_LOCK_TIMEOUT_MS = 5_000;
 export const DEFAULT_SCHEDULER_LOCK_POLL_MS = 25;
+export const DEFAULT_MAX_EXPIRATION_HORIZON_MS = 10 * 365 * 24 * 60 * 60 * 1_000;
 
 export type SchedulerRuleKind = "schedule" | "event_trigger";
 export type SchedulerRuleAction = "wake_agent" | "notify_only";
@@ -179,6 +180,7 @@ export interface CreateScheduleInput {
   readonly missedPolicy?: ScheduleMissedPolicy;
   readonly maxRuns?: number;
   readonly expiresAt?: string;
+  readonly ttlSeconds?: number;
   readonly disableFullAccess?: boolean;
   readonly enabled?: boolean;
 }
@@ -201,6 +203,7 @@ export interface CreateTriggerInput {
   readonly deliveryMode?: TriggerDeliveryMode;
   readonly maxRuns?: number;
   readonly expiresAt?: string;
+  readonly ttlSeconds?: number;
   readonly disableFullAccess?: boolean;
   readonly enabled?: boolean;
 }
@@ -215,6 +218,7 @@ export interface UpdateRulePatch {
   readonly disableFullAccess?: boolean;
   readonly maxRuns?: number | null;
   readonly expiresAt?: string | null;
+  readonly ttlSeconds?: number;
   readonly missedPolicy?: ScheduleMissedPolicy;
   readonly schedule?: CreateScheduleInput["schedule"];
   readonly filters?: readonly TriggerFilterCondition[];

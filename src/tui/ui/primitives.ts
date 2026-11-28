@@ -38,6 +38,46 @@ export function styledLine(chunks: readonly TextChunk[]): StyledText {
   return new StyledText([...chunks]);
 }
 
+function sameRgba(a: RGBA | undefined, b: RGBA | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.r === b.r && a.g === b.g && a.b === b.b && a.a === b.a;
+}
+
+export function isSameStyledChunks(
+  current: StyledText,
+  nextChunks: readonly TextChunk[],
+): boolean {
+  const prevChunks = current.chunks;
+  if (prevChunks.length !== nextChunks.length) return false;
+  for (let i = 0; i < prevChunks.length; i++) {
+    const a = prevChunks[i];
+    const b = nextChunks[i];
+    if (!a || !b) return false;
+    if (
+      a.text !== b.text ||
+      (a.attributes ?? 0) !== (b.attributes ?? 0) ||
+      (a.link?.url ?? "") !== (b.link?.url ?? "") ||
+      !sameRgba(a.fg, b.fg) ||
+      !sameRgba(a.bg, b.bg)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function updateTextNodeChunksIfChanged(
+  node: TextRenderable,
+  chunks: readonly TextChunk[],
+): boolean {
+  if (isSameStyledChunks(node.content, chunks)) {
+    return false;
+  }
+  node.content = styledLine(chunks);
+  return true;
+}
+
 export function createLinkChunk(theme: TuiThemeTokens, label: string, url: string): TextChunk {
   return link(url)(underline(fg(theme.accent)(label)));
 }
@@ -87,6 +127,37 @@ const COMMON_BARE_URL_TLDS = new Set<string>([
 
 const BARE_URL_PATTERN =
   /(https?:\/\/[^\s<>"'`\u3000-\u303f\uff00-\uffef“”‘’]+)|((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,12}(?::\d{1,5})?(?:[/?#][^\s<>"'`\u3000-\u303f\uff00-\uffef“”‘’]*)?)/gi;
+
+const HTML_BR_REPLACE_PATTERN = /[ \t]*<br\s*\/?>[ \t]*\n?/gi;
+const HTML_BR_TAG_PATTERN = /<br\s*\/?>/gi;
+const STANDALONE_HTML_BR_PATTERN = /^(?:<br\s*\/?>\s*)+$/i;
+const AMBIGUOUS_ORDINAL_PATTERN =
+  /[\u2460-\u249b\u24ea-\u24f4\u24ff\u2776-\u2793\u3251-\u325f\u32b1-\u32bf]/g;
+
+function replaceAmbiguousOrdinal(ch: string): string {
+  const code = ch.charCodeAt(0);
+  if (code === 0x24ea || code === 0x24ff) return "(0)";
+  if (code >= 0x2460 && code <= 0x2473) return `(${code - 0x2460 + 1})`;
+  if (code >= 0x2474 && code <= 0x2487) return `(${code - 0x2474 + 1})`;
+  if (code >= 0x2488 && code <= 0x249b) return `${code - 0x2488 + 1}.`;
+  if (code >= 0x24eb && code <= 0x24f4) return `(${code - 0x24eb + 11})`;
+  if (code >= 0x2776 && code <= 0x277f) return `(${code - 0x2776 + 1})`;
+  if (code >= 0x2780 && code <= 0x2789) return `(${code - 0x2780 + 1})`;
+  if (code >= 0x278a && code <= 0x2793) return `(${code - 0x278a + 1})`;
+  if (code >= 0x3251 && code <= 0x325f) return `(${code - 0x3251 + 21})`;
+  if (code >= 0x32b1 && code <= 0x32bf) return `(${code - 0x32b1 + 36})`;
+  return ch;
+}
+
+export function normalizeMarkdownDisplayText(text: string): string {
+  if (text.length === 0) return text;
+  const withBreaks = text.includes("<") ? text.replace(HTML_BR_REPLACE_PATTERN, "\n") : text;
+  return withBreaks.replace(AMBIGUOUS_ORDINAL_PATTERN, replaceAmbiguousOrdinal);
+}
+
+function isMailtoUrl(rawUrl: string): boolean {
+  return /^mailto:/i.test(rawUrl.trim());
+}
 
 function countChar(text: string, target: string): number {
   let count = 0;
@@ -140,7 +211,7 @@ export function extractBareUrlMatches(text: string): readonly BareUrlMatch[] {
       if (trimmed.length === 0) continue;
       const end = start + trimmed.length;
       const nextChar = end < text.length ? (text[end] ?? "") : "";
-      if (nextChar.length > 0 && /[a-z0-9_-]/i.test(nextChar)) {
+      if (nextChar.length > 0 && /[a-z0-9_\-@]/i.test(nextChar)) {
         continue;
       }
       const hostPart = trimmed.split(/[/?#:]/, 1)[0] ?? "";
@@ -186,34 +257,49 @@ export function linkifyMarkdownInlineSpans(
       out.push(span);
       continue;
     }
+    const displayText = normalizeMarkdownDisplayText(span.text);
     if (span.link?.url) {
       const rawUrl = span.link.url;
+      if (isMailtoUrl(rawUrl)) {
+        const { link: _removedLink, fg: _removedFg, target: _removedTarget, ...rest } = span;
+        out.push({
+          ...rest,
+          text: displayText,
+          ...(span.attributes !== undefined
+            ? { attributes: span.attributes & ~TextAttributes.UNDERLINE }
+            : {}),
+        });
+        continue;
+      }
       const validated = validateOpenableUrl(rawUrl);
-      const mismatch = hasLinkHostMismatch(span.text, rawUrl);
+      const mismatch = hasLinkHostMismatch(displayText, rawUrl);
       const allowNativeOscLink =
         validated.ok &&
         validated.kind === "web" &&
         !mismatch.mismatch &&
         Boolean(validated.normalizedUrl);
-      const { link: _removedLink, ...rest } = span;
+      const { link: _removedLink, fg: _removedFg, ...rest } = span;
       out.push({
         ...rest,
+        text: displayText,
         ...(validated.ok
           ? {
               fg: accentRgba,
               attributes: (span.attributes ?? 0) | TextAttributes.UNDERLINE,
             }
-          : {}),
+          : span.attributes !== undefined
+            ? { attributes: span.attributes & ~TextAttributes.UNDERLINE }
+            : {}),
         ...(allowNativeOscLink && validated.normalizedUrl
           ? { link: { url: validated.normalizedUrl } }
           : {}),
-        target: JSON.stringify({ text: span.text, url: rawUrl }),
+        target: JSON.stringify({ text: displayText, url: rawUrl }),
       });
       continue;
     }
-    const found = extractBareUrlMatches(span.text);
+    const found = extractBareUrlMatches(displayText);
     if (found.length === 0) {
-      out.push(span);
+      out.push(displayText === span.text ? span : { ...span, text: displayText });
       continue;
     }
     let cursor = 0;
@@ -221,7 +307,7 @@ export function linkifyMarkdownInlineSpans(
       if (hit.start > cursor) {
         out.push({
           ...span,
-          text: span.text.slice(cursor, hit.start),
+          text: displayText.slice(cursor, hit.start),
         });
       }
       out.push({
@@ -234,10 +320,10 @@ export function linkifyMarkdownInlineSpans(
       });
       cursor = hit.end;
     }
-    if (cursor < span.text.length) {
+    if (cursor < displayText.length) {
       out.push({
         ...span,
-        text: span.text.slice(cursor),
+        text: displayText.slice(cursor),
       });
     }
   }
@@ -326,6 +412,15 @@ export function createStreamMarkdownNode(params: {
     tableOptions: {
       style: "columns",
       borderColor: params.theme.hairlineSoft,
+    },
+    renderBlock: (block) => {
+      if (block.kind === "html" && STANDALONE_HTML_BR_PATTERN.test(block.raw.trim())) {
+        const breakCount = (block.raw.match(HTML_BR_TAG_PATTERN) ?? []).length;
+        return new TextRenderable(params.ctx, {
+          content: breakCount > 1 ? "\n".repeat(breakCount - 1) : "",
+        });
+      }
+      return undefined;
     },
     inlineHook: (spans: MarkdownInlineSpan[]) => linkifyMarkdownInlineSpans(spans, params.theme),
     onMouseDown: (event: MouseEvent) => {
@@ -469,6 +564,11 @@ export function buildToolGroupStructureSignature(
   expanded: boolean,
   maxWidth: number,
 ): string {
+  if (!expanded) {
+    const summary = formatToolGroupCompactSummary(items);
+    const hintFlag = maxWidth >= 56 ? "1" : "0";
+    return `0|${maxWidth}|${hintFlag}|${summary.state}|${summary.headline}|${summary.errorCount}|${summary.incompleteCount}`;
+  }
   const itemSig = items
     .map((item) => {
       const srcSig = item.serverSources
@@ -477,7 +577,7 @@ export function buildToolGroupStructureSignature(
       return `${item.id}:${item.name}:${item.status}:${item.isServerTool ? "s" : "l"}:${item.argsSummary ?? ""}:${item.resultSummary ?? ""}:${item.errorLine ?? ""}:${srcSig}`;
     })
     .join("|");
-  return `${expanded ? "1" : "0"}|${maxWidth}|${itemSig}`;
+  return `1|${maxWidth}|${itemSig}`;
 }
 
 export function buildToolGroupSignature(
@@ -580,7 +680,9 @@ export function updateToolGroupBlock(
     readonly onHoverLinkChange?: (link: TuiHoveredLink | null) => void;
   },
 ): void {
-  box.maxWidth = params.maxWidth;
+  if (box.maxWidth !== params.maxWidth) {
+    box.maxWidth = params.maxWidth;
+  }
 
   if (!params.expanded) {
     const summary = formatToolGroupCompactSummary(params.items);
@@ -636,7 +738,7 @@ export function updateToolGroupBlock(
     const summaryId = `${params.id}-summary`;
     const children = [...box.getChildren()];
     if (children.length === 1 && children[0]?.id === summaryId && children[0] instanceof TextRenderable) {
-      children[0].content = styledLine(chunks);
+      updateTextNodeChunksIfChanged(children[0], chunks);
       return;
     }
     for (const child of children) {
@@ -653,7 +755,7 @@ export function updateToolGroupBlock(
     return;
   }
 
-  const buildItemLineContent = (item: ToolGroupItemView): ReturnType<typeof styledLine> => {
+  const buildItemLineChunks = (item: ToolGroupItemView): readonly TextChunk[] => {
     const glyph =
       item.status === "running"
         ? params.spinnerGlyph
@@ -680,64 +782,74 @@ export function updateToolGroupBlock(
     if (item.argsSummary && item.argsSummary.length > 0) {
       lineChunks.push(plainChunk("  "), fg(params.theme.inkMuted)(item.argsSummary));
     }
-    return styledLine(lineChunks);
+    return lineChunks;
   };
 
   if (params.spinnerOnly) {
     const children = box.getChildren();
-    let updatedAny = false;
+    const runningIndices: number[] = [];
     for (let i = 0; i < params.items.length; i++) {
-      const item = params.items[i];
-      if (!item || item.status !== "running") continue;
-      const target = children.find((child) => child.id === `${params.id}-item-${i}`);
-      if (target instanceof TextRenderable) {
-        target.content = buildItemLineContent(item);
-        updatedAny = true;
+      if (params.items[i]?.status === "running") {
+        runningIndices.push(i);
       }
     }
-    if (updatedAny) return;
+    if (runningIndices.length === 0) return;
+    let allMatched = true;
+    for (const idx of runningIndices) {
+      const item = params.items[idx];
+      if (!item) continue;
+      const target = children.find((child) => child.id === `${params.id}-item-${idx}`);
+      if (target instanceof TextRenderable) {
+        updateTextNodeChunksIfChanged(target, buildItemLineChunks(item));
+      } else {
+        allMatched = false;
+      }
+    }
+    if (allMatched) return;
   }
 
-  const children = [...box.getChildren()];
-  for (const child of children) {
-    box.remove(child);
-    child.destroy();
-  }
+  type ExpandedLineSpec =
+    | {
+        readonly kind: "plain";
+        readonly id: string;
+        readonly chunks: readonly TextChunk[];
+      }
+    | {
+        readonly kind: "link";
+        readonly id: string;
+        readonly chunks: readonly TextChunk[];
+        readonly cleanUrl: string;
+        readonly clickUrl: string;
+        readonly urlStartCol: number;
+      };
 
+  const specs: ExpandedLineSpec[] = [];
   for (let i = 0; i < params.items.length; i++) {
     const item = params.items[i];
     if (!item) continue;
-    box.add(
-      new TextRenderable(params.ctx, {
-        id: `${params.id}-item-${i}`,
-        content: buildItemLineContent(item),
-        wrapMode: "word",
-      }),
-    );
+    specs.push({
+      kind: "plain",
+      id: `${params.id}-item-${i}`,
+      chunks: buildItemLineChunks(item),
+    });
     if (item.status === "error" && item.errorLine) {
-      box.add(
-        new TextRenderable(params.ctx, {
-          id: `${params.id}-err-${i}`,
-          content: styledLine([plainChunk("  "), fg(params.theme.danger)(item.errorLine)]),
-          wrapMode: "word",
-        }),
-      );
+      specs.push({
+        kind: "plain",
+        id: `${params.id}-err-${i}`,
+        chunks: [plainChunk("  "), fg(params.theme.danger)(item.errorLine)],
+      });
     } else if (item.status === "incomplete") {
-      box.add(
-        new TextRenderable(params.ctx, {
-          id: `${params.id}-inc-${i}`,
-          content: styledLine([plainChunk("  "), fg(params.theme.inkMuted)("未完成")]),
-          wrapMode: "word",
-        }),
-      );
+      specs.push({
+        kind: "plain",
+        id: `${params.id}-inc-${i}`,
+        chunks: [plainChunk("  "), fg(params.theme.inkMuted)("未完成")],
+      });
     } else if (item.status === "success" && item.resultSummary) {
-      box.add(
-        new TextRenderable(params.ctx, {
-          id: `${params.id}-res-${i}`,
-          content: styledLine([plainChunk("  "), fg(params.theme.inkMuted)(item.resultSummary)]),
-          wrapMode: "word",
-        }),
-      );
+      specs.push({
+        kind: "plain",
+        id: `${params.id}-res-${i}`,
+        chunks: [plainChunk("  "), fg(params.theme.inkMuted)(item.resultSummary)],
+      });
     }
     if (item.serverSources && item.serverSources.length > 0) {
       for (let s = 0; s < item.serverSources.length; s++) {
@@ -762,51 +874,111 @@ export function updateToolGroupBlock(
         }
         if (validated.ok && validated.kind === "web" && validated.normalizedUrl) {
           sourceChunks.push(createLinkChunk(params.theme, cleanUrl, validated.normalizedUrl));
-          const clickUrl = validated.normalizedUrl;
-          const urlStartCol = prefixCols;
-          const srcNode = new TextRenderable(params.ctx, {
-            id: `${params.id}-src-${i}-${s}`,
-            content: styledLine(sourceChunks),
-            wrapMode: "word",
-            onMouseDown(event: MouseEvent) {
-              if (event.button === 0 && event.modifiers.ctrl && params.onCtrlClickLink) {
-                const relY = event.y - srcNode.y;
-                const relX = event.x - srcNode.x;
-                if (relY === 0 && relX < urlStartCol) {
-                  return;
-                }
-                event.preventDefault();
-                event.stopPropagation();
-                params.onCtrlClickLink(cleanUrl, clickUrl);
-              }
-            },
-            onMouseMove(event: MouseEvent) {
-              if (event.modifiers.ctrl && params.onHoverLinkChange) {
-                const relY = event.y - srcNode.y;
-                const relX = event.x - srcNode.x;
-                if (relY > 0 || relX >= urlStartCol) {
-                  params.onHoverLinkChange({ displayText: cleanUrl, url: clickUrl });
-                  return;
-                }
-              }
-              params.onHoverLinkChange?.(null);
-            },
-            onMouseOut() {
-              params.onHoverLinkChange?.(null);
-            },
+          specs.push({
+            kind: "link",
+            id: `${params.id}-src-link-${i}-${s}`,
+            chunks: sourceChunks,
+            cleanUrl,
+            clickUrl: validated.normalizedUrl,
+            urlStartCol: prefixCols,
           });
-          box.add(srcNode);
         } else {
           sourceChunks.push(fg(params.theme.inkMuted)(cleanUrl));
-          box.add(
-            new TextRenderable(params.ctx, {
-              id: `${params.id}-src-${i}-${s}`,
-              content: styledLine(sourceChunks),
-              wrapMode: "word",
-            }),
-          );
+          specs.push({
+            kind: "plain",
+            id: `${params.id}-src-plain-${i}-${s}`,
+            chunks: sourceChunks,
+          });
         }
       }
+    }
+  }
+
+  const targetIds = new Set(specs.map((spec) => spec.id));
+  for (const child of [...box.getChildren()]) {
+    if (!targetIds.has(child.id)) {
+      box.remove(child);
+      child.destroy();
+    }
+  }
+
+  const createSpecNode = (spec: ExpandedLineSpec): TextRenderable => {
+    if (spec.kind === "plain") {
+      return new TextRenderable(params.ctx, {
+        id: spec.id,
+        content: styledLine(spec.chunks),
+        wrapMode: "word",
+      });
+    }
+    const { cleanUrl, clickUrl, urlStartCol } = spec;
+    const srcNode = new TextRenderable(params.ctx, {
+      id: spec.id,
+      content: styledLine(spec.chunks),
+      wrapMode: "word",
+      onMouseDown(event: MouseEvent) {
+        if (event.button === 0 && event.modifiers.ctrl && params.onCtrlClickLink) {
+          const relY = event.y - srcNode.y;
+          const relX = event.x - srcNode.x;
+          if (relY === 0 && relX < urlStartCol) {
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          params.onCtrlClickLink(cleanUrl, clickUrl);
+        }
+      },
+      onMouseMove(event: MouseEvent) {
+        if (event.modifiers.ctrl && params.onHoverLinkChange) {
+          const relY = event.y - srcNode.y;
+          const relX = event.x - srcNode.x;
+          if (relY > 0 || relX >= urlStartCol) {
+            params.onHoverLinkChange({ displayText: cleanUrl, url: clickUrl });
+            return;
+          }
+        }
+        params.onHoverLinkChange?.(null);
+      },
+      onMouseOut() {
+        params.onHoverLinkChange?.(null);
+      },
+    });
+    return srcNode;
+  };
+
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i];
+    if (!spec) continue;
+    const currentChildren = box.getChildren();
+    const existing = currentChildren.find((child) => child.id === spec.id);
+    if (existing instanceof TextRenderable) {
+      if (spec.kind === "plain") {
+        updateTextNodeChunksIfChanged(existing, spec.chunks);
+        const anchor = box.getChildren()[i];
+        if (anchor && anchor !== existing) {
+          box.insertBefore(existing, anchor);
+        }
+        continue;
+      }
+      if (isSameStyledChunks(existing.content, spec.chunks)) {
+        const anchor = box.getChildren()[i];
+        if (anchor && anchor !== existing) {
+          box.insertBefore(existing, anchor);
+        }
+        continue;
+      }
+      box.remove(existing);
+      existing.destroy();
+    } else if (existing) {
+      box.remove(existing);
+      existing.destroy();
+    }
+
+    const nextNode = createSpecNode(spec);
+    const anchor = box.getChildren()[i];
+    if (anchor) {
+      box.insertBefore(nextNode, anchor);
+    } else {
+      box.add(nextNode);
     }
   }
 }
@@ -825,6 +997,77 @@ export function createThinkingLineNode(
   });
 }
 
+export function updateThinkingDetailBlock(
+  box: BoxRenderable,
+  params: {
+    readonly ctx: RenderContext;
+    readonly id: string;
+    readonly theme: TuiThemeTokens;
+    readonly content: string;
+    readonly maxWidth: number;
+  },
+): void {
+  if (box.maxWidth !== params.maxWidth) {
+    box.maxWidth = params.maxWidth;
+  }
+  const bar = fg(params.theme.hairline)("│");
+  const lines = params.content.split("\n");
+  const specs: Array<{
+    readonly id: string;
+    readonly chunks: readonly TextChunk[];
+    readonly wrapMode: "none" | "word";
+  }> = [
+    {
+      id: `${params.id}-head`,
+      chunks: [bar, plainChunk(" "), fg(params.theme.inkMuted)("思考过程")],
+      wrapMode: "none",
+    },
+  ];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    specs.push({
+      id: `${params.id}-line-${i}`,
+      chunks: [bar, plainChunk(" "), fg(params.theme.inkSecondary)(line)],
+      wrapMode: "word",
+    });
+  }
+  const targetIds = new Set(specs.map((s) => s.id));
+  for (const child of [...box.getChildren()]) {
+    if (!targetIds.has(child.id)) {
+      box.remove(child);
+      child.destroy();
+    }
+  }
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i];
+    if (!spec) continue;
+    const existing = box.getChildren().find((child) => child.id === spec.id);
+    if (existing instanceof TextRenderable) {
+      updateTextNodeChunksIfChanged(existing, spec.chunks);
+      const anchor = box.getChildren()[i];
+      if (anchor && anchor !== existing) {
+        box.insertBefore(existing, anchor);
+      }
+      continue;
+    }
+    if (existing) {
+      box.remove(existing);
+      existing.destroy();
+    }
+    const nextNode = new TextRenderable(params.ctx, {
+      id: spec.id,
+      content: styledLine(spec.chunks),
+      wrapMode: spec.wrapMode,
+    });
+    const anchor = box.getChildren()[i];
+    if (anchor) {
+      box.insertBefore(nextNode, anchor);
+    } else {
+      box.add(nextNode);
+    }
+  }
+}
+
 export function createThinkingDetailBlock(params: {
   readonly ctx: RenderContext;
   readonly id: string;
@@ -837,25 +1080,7 @@ export function createThinkingDetailBlock(params: {
     maxWidth: params.maxWidth,
     flexDirection: "column",
   });
-  const bar = fg(params.theme.hairline)("│");
-  box.add(
-    new TextRenderable(params.ctx, {
-      id: `${params.id}-head`,
-      content: styledLine([bar, plainChunk(" "), fg(params.theme.inkMuted)("思考过程")]),
-      wrapMode: "none",
-    }),
-  );
-  const lines = params.content.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? "";
-    box.add(
-      new TextRenderable(params.ctx, {
-        id: `${params.id}-line-${i}`,
-        content: styledLine([bar, plainChunk(" "), fg(params.theme.inkSecondary)(line)]),
-        wrapMode: "word",
-      }),
-    );
-  }
+  updateThinkingDetailBlock(box, params);
   return box;
 }
 

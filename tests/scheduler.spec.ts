@@ -22,6 +22,7 @@ import {
   SCHEDULER_UPDATE_TOOL_NAME,
   SchedulerFileLock,
   SchedulerRunnerLease,
+  toMatchedEventEnvelope,
   validateScheduleSpec,
   validateTriggerSpec,
 } from "../src/index.ts";
@@ -1632,6 +1633,585 @@ describe("SessionHost 触发基座与 Scheduler 全链路集成", () => {
           badObjErr = err instanceof Error ? err.message : String(err);
         }
         expect(badObjErr).toMatch(/boolean/i);
+      } finally {
+        await host.stop();
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("plugin_event 默认直接以 payload 为过滤根对象、向后兼容 payload. 前缀且严格拒绝未知字段与元数据误用", () => {
+    const envelope = toMatchedEventEnvelope({
+      type: "plugin_event",
+      source: "herdr",
+      topic: "herdr.agent_status_changed",
+      payload: {
+        terminalInstanceId: "term-42",
+        status: "idle",
+        meta: { region: "cn" },
+      },
+    });
+    expect(envelope).not.toBeNull();
+    expect(envelope?.rootObject).toEqual({
+      terminalInstanceId: "term-42",
+      status: "idle",
+      meta: { region: "cn" },
+    });
+    expect(envelope?.serializedContext).toContain('"source":"herdr"');
+    expect(envelope?.serializedContext).toContain('"terminalInstanceId":"term-42"');
+
+    expect(
+      matchesEventTrigger(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          filters: [
+            { path: "terminalInstanceId", op: "equals", value: "term-42" },
+            { path: "status", op: "equals", value: "idle" },
+            { path: "meta.region", op: "equals", value: "cn" },
+          ],
+          groupByPath: "terminalInstanceId",
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        envelope!,
+      ),
+    ).toEqual({ matched: true, groupKey: "term-42" });
+
+    expect(
+      matchesEventTrigger(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          filters: [
+            { path: "payload.terminalInstanceId", op: "equals", value: "term-42" },
+            { path: "payload.status", op: "equals", value: "idle" },
+          ],
+          groupByPath: "payload.terminalInstanceId",
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        envelope!,
+      ),
+    ).toEqual({ matched: true, groupKey: "term-42" });
+
+    const nestedPayloadEnvelope = toMatchedEventEnvelope({
+      type: "plugin_event",
+      source: "custom",
+      topic: "custom.wrapped",
+      payload: {
+        payload: { id: "inner-1" },
+        id: "outer-1",
+      },
+    });
+    expect(
+      matchesEventTrigger(
+        {
+          eventSource: "plugin_event",
+          source: "custom",
+          topic: "custom.wrapped",
+          filters: [{ path: "payload.id", op: "equals", value: "inner-1" }],
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        nestedPayloadEnvelope!,
+      ).matched,
+    ).toBe(true);
+
+    expect(
+      matchesEventTrigger(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          filters: [
+            { path: "source", op: "equals", value: "herdr" },
+            { path: "topic", op: "equals", value: "herdr.agent_status_changed" },
+          ],
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        envelope!,
+      ).matched,
+    ).toBe(true);
+
+    const catalog = [
+      {
+        source: "herdr",
+        topic: "herdr.agent_status_changed",
+        description: "Herdr agent status changed",
+        subscribable: true,
+        payloadSchema: {
+          type: "object",
+          properties: {
+            terminalInstanceId: { type: "string" },
+            status: { type: "string" },
+            meta: {
+              type: "object",
+              properties: {
+                region: { type: "string" },
+              },
+            },
+          },
+        },
+      },
+    ];
+
+    expect(() =>
+      validateTriggerSpec(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          filters: [{ path: "terminalInstanceId", op: "equals", value: "term-42" }],
+          groupByPath: "terminalInstanceId",
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        catalog,
+        { requireDeclaredTopic: true },
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      validateTriggerSpec(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          filters: [{ path: "payload.status", op: "equals", value: "idle" }],
+          groupByPath: "payload.terminalInstanceId",
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        catalog,
+        { requireDeclaredTopic: true },
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      validateTriggerSpec(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          filters: [{ path: "unknownField", op: "equals", value: "x" }],
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        catalog,
+        { requireDeclaredTopic: true },
+      ),
+    ).toThrow(/undeclared payload field "unknownField".*Available fields: terminalInstanceId, status, meta/i);
+
+    expect(() =>
+      validateTriggerSpec(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          filters: [{ path: "meta.badKey", op: "equals", value: "x" }],
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        catalog,
+        { requireDeclaredTopic: true },
+      ),
+    ).toThrow(/undeclared payload field "badKey" under "meta".*Available fields: region/i);
+
+    expect(() =>
+      validateTriggerSpec(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          groupByPath: "typoGroupId",
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        catalog,
+        { requireDeclaredTopic: true },
+      ),
+    ).toThrow(/undeclared payload field "typoGroupId".*Available fields: terminalInstanceId, status, meta/i);
+
+    expect(() =>
+      validateTriggerSpec(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          filters: [{ path: "payload", op: "exists" }],
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        catalog,
+        { requireDeclaredTopic: true },
+      ),
+    ).toThrow(/specific payload field.*Available fields: terminalInstanceId, status, meta/i);
+
+    expect(() =>
+      validateTriggerSpec(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          filters: [{ path: "source", op: "equals", value: "herdr" }],
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        catalog,
+        { requireDeclaredTopic: true },
+      ),
+    ).toThrow(/top-level event metadata "source".*Available fields: terminalInstanceId, status, meta/i);
+
+    expect(() =>
+      validateTriggerSpec(
+        {
+          eventSource: "plugin_event",
+          source: "herdr",
+          topic: "herdr.agent_status_changed",
+          filters: [{ path: "payload.source", op: "equals", value: "herdr" }],
+          oneShot: false,
+          cooldownSeconds: 0,
+        },
+        catalog,
+        { requireDeclaredTopic: true },
+      ),
+    ).toThrow(/undeclared payload field "source".*Available fields: terminalInstanceId, status, meta/i);
+  });
+
+  test("scheduler_create_trigger 与 scheduler_update 支持不带前缀命中、强校验 expiresAt > now 与 ttlSeconds 互斥及更新校验", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-sched-ttl-"));
+    try {
+      const fixedNowMs = Date.parse("2026-05-04T08:00:00.000Z");
+      const fixedNowIso = new Date(fixedNowMs).toISOString();
+      let emitAgent: ((topic: string, payload: JsonObject) => void) | null = null;
+      const registeredTools: ToolDefinition[] = [];
+
+      const agentPlugin: HostPlugin = {
+        name: "herdr_mock",
+        setup(api) {
+          api.registerPluginEventSchema({
+            topic: "herdr.agent_status_changed",
+            description: "Mock herdr agent status event",
+            payloadSchema: {
+              type: "object",
+              properties: {
+                terminalInstanceId: { type: "string" },
+                status: { type: "string" },
+              },
+            },
+            subscribable: true,
+          });
+          emitAgent = (topic, payload) => api.emitPluginEvent(topic, payload);
+        },
+      };
+
+      const bundle = createSchedulerPluginWithHandle({
+        dataDir: path.join(tmpDir, "scheduler"),
+        now: () => new Date(fixedNowMs),
+        tickMaxSleepMs: 200,
+      });
+
+      const spySchedulerPlugin: HostPlugin = {
+        name: bundle.plugin.name,
+        setup: async (api) => {
+          const origRegisterTool = api.registerTool.bind(api);
+          return await bundle.plugin.setup({
+            ...api,
+            registerTool: (tool) => {
+              registeredTools.push(tool);
+              origRegisterTool(tool);
+            },
+          });
+        },
+      };
+
+      const { provider } = createScriptedProvider([
+        () =>
+          (async function* () {
+            for (const c of textChunks("unused")) yield c;
+          })(),
+      ]);
+
+      const host = createDefaultSessionHost(
+        makeHostConfig(tmpDir, provider, {
+          plugins: [agentPlugin, spySchedulerPlugin],
+        }),
+      );
+
+      const notifications: HostEvent[] = [];
+      host.subscribe((ev) => {
+        if (ev.type === "notification") notifications.push(ev);
+      });
+
+      await host.start();
+      try {
+        await waitForCondition(() => bundle.runner.isRunning());
+        const createTriggerTool = registeredTools.find(
+          (t) => t.name === SCHEDULER_CREATE_TRIGGER_TOOL_NAME,
+        )!;
+        const updateTool = registeredTools.find((t) => t.name === SCHEDULER_UPDATE_TOOL_NAME)!;
+        const createScheduleTool = registeredTools.find(
+          (t) => t.name === SCHEDULER_CREATE_SCHEDULE_TOOL_NAME,
+        )!;
+        const ctx = { signal: new AbortController().signal };
+
+        const createTriggerProps = createTriggerTool.inputSchema["properties"] as Record<
+          string,
+          unknown
+        >;
+        expect(createTriggerProps["ttlSeconds"]).toBeDefined();
+        const updateProps = updateTool.inputSchema["properties"] as Record<string, unknown>;
+        expect(updateProps["ttlSeconds"]).toBeDefined();
+        expect(updateProps["expiresAt"]).toBeDefined();
+        expect(updateProps["groupByPath"]).toBeDefined();
+
+        const expectReject = async (
+          fn: () => Promise<unknown>,
+          pattern: RegExp,
+        ): Promise<void> => {
+          let message = "";
+          try {
+            await fn();
+          } catch (err) {
+            message = err instanceof Error ? err.message : String(err);
+          }
+          expect(message).toMatch(pattern);
+        };
+
+        await expectReject(
+          () =>
+            createTriggerTool.execute(
+              {
+                name: "bad-field-trigger",
+                eventSource: "plugin_event",
+                source: "herdr_mock",
+                topic: "herdr.agent_status_changed",
+                filters: [{ path: "nonExistent", op: "equals", value: "idle" }],
+                prompt: "check",
+              },
+              ctx,
+            ),
+          /undeclared payload field "nonExistent".*Available fields: terminalInstanceId, status/i,
+        );
+
+        await expectReject(
+          () =>
+            createTriggerTool.execute(
+              {
+                name: "past-expires",
+                eventSource: "plugin_event",
+                source: "herdr_mock",
+                topic: "herdr.agent_status_changed",
+                expiresAt: "2026-05-04T07:59:59.000Z",
+                prompt: "check",
+              },
+              ctx,
+            ),
+          new RegExp(`strictly in the future.*${fixedNowIso.replaceAll(".", "\\.")}`),
+        );
+
+        await expectReject(
+          () =>
+            createTriggerTool.execute(
+              {
+                name: "equal-expires",
+                eventSource: "plugin_event",
+                source: "herdr_mock",
+                topic: "herdr.agent_status_changed",
+                expiresAt: fixedNowIso,
+                prompt: "check",
+              },
+              ctx,
+            ),
+          new RegExp(`strictly in the future.*${fixedNowIso.replaceAll(".", "\\.")}`),
+        );
+
+        await expectReject(
+          () =>
+            createTriggerTool.execute(
+              {
+                name: "far-future-expires",
+                eventSource: "plugin_event",
+                source: "herdr_mock",
+                topic: "herdr.agent_status_changed",
+                expiresAt: "2040-05-04T08:00:00.000Z",
+                prompt: "check",
+              },
+              ctx,
+            ),
+          new RegExp(`exceeds maximum allowed horizon.*${fixedNowIso.replaceAll(".", "\\.")}`),
+        );
+
+        await expectReject(
+          () =>
+            createTriggerTool.execute(
+              {
+                name: "both-expires-and-ttl",
+                eventSource: "plugin_event",
+                source: "herdr_mock",
+                topic: "herdr.agent_status_changed",
+                expiresAt: "2026-05-04T09:00:00.000Z",
+                ttlSeconds: 300,
+                prompt: "check",
+              },
+              ctx,
+            ),
+          /Cannot specify both "expiresAt" and "ttlSeconds"/,
+        );
+
+        await expectReject(
+          () =>
+            createTriggerTool.execute(
+              {
+                name: "non-positive-ttl",
+                eventSource: "plugin_event",
+                source: "herdr_mock",
+                topic: "herdr.agent_status_changed",
+                ttlSeconds: 0,
+                prompt: "check",
+              },
+              ctx,
+            ),
+          /ttlSeconds must be a positive integer/,
+        );
+
+        await expectReject(
+          () =>
+            createTriggerTool.execute(
+              {
+                name: "float-ttl",
+                eventSource: "plugin_event",
+                source: "herdr_mock",
+                topic: "herdr.agent_status_changed",
+                ttlSeconds: 12.5,
+                prompt: "check",
+              },
+              ctx,
+            ),
+          /ttlSeconds must be a positive integer/,
+        );
+
+        expect(await bundle.handle.listRules()).toHaveLength(0);
+
+        const createdRaw = (await createTriggerTool.execute(
+          {
+            name: "direct-payload-ttl-rule",
+            eventSource: "plugin_event",
+            source: "herdr_mock",
+            topic: "herdr.agent_status_changed",
+            filters: [
+              { path: "terminalInstanceId", op: "equals", value: "term-99" },
+              { path: "status", op: "equals", value: "idle" },
+            ],
+            groupByPath: "terminalInstanceId",
+            ttlSeconds: 600,
+            action: "notify_only",
+            oneShot: true,
+            prompt: "Terminal term-99 is idle",
+          },
+          ctx,
+        )) as string;
+        const createdRule = JSON.parse(createdRaw) as { id: string; expiresAt?: string };
+        expect(createdRule.expiresAt).toBe("2026-05-04T08:10:00.000Z");
+
+        await expectReject(
+          () =>
+            updateTool.execute(
+              {
+                ruleId: createdRule.id,
+                filters: [{ path: "typoStatus", op: "equals", value: "idle" }],
+              },
+              ctx,
+            ),
+          /undeclared payload field "typoStatus".*Available fields: terminalInstanceId, status/i,
+        );
+
+        await expectReject(
+          () =>
+            updateTool.execute(
+              {
+                ruleId: createdRule.id,
+                expiresAt: "2026-05-04T07:00:00.000Z",
+              },
+              ctx,
+            ),
+          new RegExp(`strictly in the future.*${fixedNowIso.replaceAll(".", "\\.")}`),
+        );
+
+        await expectReject(
+          () =>
+            updateTool.execute(
+              {
+                ruleId: createdRule.id,
+                expiresAt: null,
+                ttlSeconds: 120,
+              },
+              ctx,
+            ),
+          /Cannot specify both "expiresAt" and "ttlSeconds"/,
+        );
+
+        const updatedWithTtlRaw = (await updateTool.execute(
+          {
+            ruleId: createdRule.id,
+            ttlSeconds: 900,
+          },
+          ctx,
+        )) as string;
+        const updatedWithTtl = JSON.parse(updatedWithTtlRaw) as { expiresAt?: string };
+        expect(updatedWithTtl.expiresAt).toBe("2026-05-04T08:15:00.000Z");
+
+        const clearedExpRaw = (await updateTool.execute(
+          {
+            ruleId: createdRule.id,
+            expiresAt: null,
+          },
+          ctx,
+        )) as string;
+        const clearedExp = JSON.parse(clearedExpRaw) as { expiresAt?: string };
+        expect(clearedExp.expiresAt).toBeUndefined();
+
+        const scheduleWithTtlRaw = (await createScheduleTool.execute(
+          {
+            name: "sched-with-ttl",
+            scheduleType: "interval",
+            everyMs: 60_000,
+            ttlSeconds: 300,
+            action: "notify_only",
+            prompt: "tick",
+          },
+          ctx,
+        )) as string;
+        const scheduleWithTtl = JSON.parse(scheduleWithTtlRaw) as { expiresAt?: string };
+        expect(scheduleWithTtl.expiresAt).toBe("2026-05-04T08:05:00.000Z");
+
+        emitAgent!("herdr.agent_status_changed", {
+          terminalInstanceId: "term-other",
+          status: "idle",
+        });
+        await Bun.sleep(40);
+        expect((await bundle.handle.getRule(createdRule.id))?.rule.runCount).toBe(0);
+
+        emitAgent!("herdr.agent_status_changed", {
+          terminalInstanceId: "term-99",
+          status: "idle",
+        });
+        await waitForCondition(async () => {
+          const current = await bundle.handle.getRule(createdRule.id);
+          return (
+            current?.rule.status === "completed" &&
+            current.rule.runCount === 1 &&
+            notifications.some(
+              (n) =>
+                n.type === "notification" && n.notification.body.includes("Terminal term-99 is idle"),
+            )
+          );
+        });
       } finally {
         await host.stop();
       }

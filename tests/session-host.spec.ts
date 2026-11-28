@@ -5373,4 +5373,70 @@ describe("SessionHost 审核回归防线（P0/P1/P2）", () => {
       await dirs.cleanup();
     }
   });
+
+  test("createDefaultSessionHost 将 workspaceDir 注入内置文件工具与静态前缀环境块", async () => {
+    const dirs = await createTempEnv();
+    try {
+      expect(path.resolve(dirs.workspaceDir)).not.toBe(path.resolve(process.cwd()));
+
+      const { provider, calls } = createScriptedProvider([
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "w_rel",
+              name: "write_file",
+              argumentsDelta: JSON.stringify({ path: "rel/hello.txt", content: "hello workspace" }),
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () =>
+          yieldChunks([
+            {
+              type: "tool_call_delta",
+              index: 0,
+              id: "s_rel",
+              name: "search_files",
+              argumentsDelta: JSON.stringify({ path: "rel/hello.txt", query: "workspace" }),
+            },
+            { type: "usage", usage: makeUsage() },
+            { type: "finish", stopReason: "tool_use" },
+          ]),
+        () => yieldChunks(textChunks("workspace-ok")),
+      ]);
+
+      const host = createDefaultSessionHost({
+        ...makeBaseConfig(dirs, provider, {
+          permissionPolicy: { mode: "full_access", deny: [], ask: [], allow: [] },
+          pathPolicy: { allowedRoots: [dirs.workspaceDir] },
+        }),
+      });
+      const { waitTurn } = collectEvents(host);
+      await host.start();
+
+      const receipt = await host.sendMessage({ text: "use relative paths" });
+      const finished = await waitTurn(receipt.turnId);
+      expect(finished.outcome).toBe("completed");
+
+      const systemText = (calls[0]?.system ?? []).map((b) => b.text).join("\n");
+      expect(systemText).toContain("<workspace_environment>");
+      expect(systemText).toContain(`workspace_dir: ${path.resolve(dirs.workspaceDir)}`);
+
+      const createdFile = path.join(dirs.workspaceDir, "rel", "hello.txt");
+      expect(await Bun.file(createdFile).text()).toBe("hello workspace");
+
+      const history = await host.getHistory();
+      const searchResult = history.find((e) => e.type === "tool_result" && e.callId === "s_rel");
+      expect(searchResult?.type === "tool_result" && searchResult.isError).toBe(false);
+      expect(searchResult?.type === "tool_result" ? searchResult.content : "").toContain(
+        `${createdFile}:1: hello workspace`,
+      );
+
+      await host.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
 });

@@ -686,7 +686,9 @@ describe("Mind 记忆与人格文档全屏阅读与原地轻编辑 (#18)", () =>
       await flush(30);
       await testSetup.renderOnce();
       expect(app.getState().mindDoc?.mode).toBe("editing");
-      expect(testSetup.captureCharFrame()).toContain("Ctrl+S 保存");
+      const editStartFrame = testSetup.captureCharFrame();
+      expect(editStartFrame).toContain("Ctrl+S 保存");
+      expect(editStartFrame).toContain("Esc 返回阅读");
 
       await testSetup.mockInput.typeText("EDITED_HEADER_");
       await flush(25);
@@ -697,12 +699,17 @@ describe("Mind 记忆与人格文档全屏阅读与原地轻编辑 (#18)", () =>
       await testSetup.renderOnce();
       expect(app.getState().mindDoc?.mode).toBe("editing");
       expect(app.getState().mindDoc?.discardConfirmArmed).toBe(true);
-      expect(testSetup.captureCharFrame()).toContain("有未保存修改");
+      const confirmFrame = testSetup.captureCharFrame();
+      expect(confirmFrame).toContain("有未保存修改");
+      expect(confirmFrame).toContain("再按 Esc 放弃修改并返回阅读");
 
       testSetup.mockInput.pressEscape();
       await flush(25);
       await testSetup.renderOnce();
       expect(app.getState().mindDoc?.mode).toBe("reading");
+      expect(app.getState().mindDoc?.statusMessage).toBe("已放弃修改，回到阅读模式（再按 Esc 返回对话）");
+      const discardedFrame = testSetup.captureCharFrame();
+      expect(discardedFrame).toContain("已放弃修改，回到阅读模式（再按 Esc 返回对话）");
       expect(savedCalls).toHaveLength(0);
 
       testSetup.mockInput.pressKey("e");

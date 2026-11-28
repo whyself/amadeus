@@ -23,6 +23,7 @@ import {
 } from "../state/herdr-session.ts";
 import {
   createInitialTuiState,
+  estimateCurrentContextTokens,
   hasRunningMindSync,
   hydrateHistoryIntoState,
   isHostBusy,
@@ -51,6 +52,7 @@ import type {
   TuiSuggestItem,
 } from "../state/types.ts";
 import { TuiMainView } from "../views/main-view.ts";
+import { getModelWindowOverflowInfo } from "../views/panels/model-panel.ts";
 import { arbitrateKeyPress } from "./arbiter.ts";
 import { HerdrSessionController } from "./herdr-session-controller.ts";
 import { MindDocController } from "./mind-doc.ts";
@@ -222,6 +224,10 @@ function formatNormalizedUsage(commandName: string, usage?: string): string {
   if (trimmed.startsWith(`/${commandName}`)) return trimmed;
   if (trimmed.startsWith("/")) return trimmed;
   return `/${commandName} ${trimmed}`;
+}
+
+function formatAtInsertText(filePath: string): string {
+  return /\s/.test(filePath) ? `@"${filePath}"` : `@${filePath}`;
 }
 
 function extractUsageSubcommands(usage?: string): readonly SlashArgOption[] {
@@ -674,6 +680,8 @@ export class TuiController {
 
   private renderNow(): void {
     if (this.disposed) return;
+    this.stopRenderTimer?.();
+    this.stopRenderTimer = null;
     this.renderScheduled = false;
     const now = this.clock.now();
     this.view.renderState(this.state, now, now - this.startEpochMs);
@@ -852,7 +860,18 @@ export class TuiController {
         lastReasoningEffort: event.next.reasoningEffort ?? null,
       });
       const effortSuffix = event.next.reasoningEffort ? ` · ${event.next.reasoningEffort}` : "";
-      this.setTransientNote(`已切换模型：${event.next.label}${effortSuffix}`, 2_500);
+      const overflow = getModelWindowOverflowInfo(
+        estimateCurrentContextTokens(this.state),
+        event.next,
+      );
+      if (overflow.overflows) {
+        this.setTransientNote(
+          `已切换模型：${event.next.label}${effortSuffix}（⚠ 当前上下文可能超出窗口，请先执行 /compact）`,
+          4_500,
+        );
+      } else {
+        this.setTransientNote(`已切换模型：${event.next.label}${effortSuffix}`, 2_500);
+      }
     }
     if (event.type === "plugin_event") {
       this.handlePluginSignal(event.source, event.topic);
@@ -864,7 +883,9 @@ export class TuiController {
 
     if (
       event.type === "loop_event" &&
-      (event.event.type === "text_delta" || event.event.type === "reasoning_delta")
+      (event.event.type === "text_delta" ||
+        event.event.type === "reasoning_delta" ||
+        event.event.type === "tool_exec_end")
     ) {
       this.scheduleRender();
     } else {
@@ -2259,7 +2280,7 @@ export class TuiController {
           label: path.basename(isDir ? p.slice(0, -1) : p) + (isDir ? path.sep : ""),
           detail: p,
           kind: "path",
-          insertText: `@${p}`,
+          insertText: formatAtInsertText(p),
           filePath: p,
           isImage: !isDir && isImageExtension(p),
           isDirectory: isDir,
@@ -2284,7 +2305,7 @@ export class TuiController {
         label: path.basename(item.path),
         detail: `会话近期 · ${item.path}`,
         kind: "recent",
-        insertText: "",
+        insertText: formatAtInsertText(item.path),
         filePath: item.path,
         isImage: isImageExtension(item.path),
       });
@@ -2299,7 +2320,7 @@ export class TuiController {
         label: path.basename(filePath),
         detail: `系统最近 · ${filePath}`,
         kind: "windows_recent",
-        insertText: "",
+        insertText: formatAtInsertText(filePath),
         filePath,
         isImage: isImageExtension(filePath),
       });
@@ -2818,9 +2839,16 @@ export class TuiController {
             });
             if (wasBusy) {
               this.dispatchLocal({ type: "close_overlay" });
+              const overflow = getModelWindowOverflowInfo(
+                estimateCurrentContextTokens(this.state),
+                selected,
+              );
+              const overflowSuffix = overflow.overflows
+                ? "（⚠ 当前上下文可能超出窗口，生效后请先执行 /compact）"
+                : "";
               this.setTransientNote(
-                `模型切换已排队（${selected.label}${chosenEffort ? ` · ${chosenEffort}` : ""}），将在当前回合结束后生效`,
-                3_000,
+                `模型切换已排队（${selected.label}${chosenEffort ? ` · ${chosenEffort}` : ""}），将在当前回合结束后生效${overflowSuffix}`,
+                overflow.overflows ? 4_500 : 3_000,
               );
               switchPromise.catch((err) => {
                 this.dispatchLocal({

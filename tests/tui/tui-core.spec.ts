@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { buildTuiPathPolicy, resolveTuiDataPaths } from "../../scripts/tui.ts";
-import { evaluatePathAccess } from "../../src/index.ts";
+import { emptyUsage, evaluatePathAccess } from "../../src/index.ts";
 import type { HostState } from "../../src/host/types.ts";
 import type { HerdrPluginHandle } from "../../src/plugins/herdr/types.ts";
 import type { SessionEvent } from "../../src/session/types.ts";
@@ -26,7 +26,7 @@ import {
   renderThinkingLineStyledText,
 } from "../../src/tui/design/animation.ts";
 import { getTuiTheme, TUI_THEME_IDS } from "../../src/tui/design/tokens.ts";
-import { TextAttributes } from "@opentui/core";
+import { RGBA, TextAttributes } from "@opentui/core";
 import {
   encodeUtf16LeNullTerminated,
   parseHdropBytes,
@@ -51,11 +51,14 @@ import {
   extractBareUrlMatches,
   formatToolGroupCompactSummary,
   linkifyMarkdownInlineSpans,
+  normalizeMarkdownDisplayText,
 } from "../../src/tui/ui/primitives.ts";
 import { computeMessageWindowSlice } from "../../src/tui/views/main-view.ts";
+import { getModelWindowOverflowInfo } from "../../src/tui/views/panels/model-panel.ts";
 import {
   buildMindSyncProgressBar,
   createInitialTuiState,
+  estimateCurrentContextTokens,
   formatMindSyncMessageText,
   hasRunningMindSync,
   hydrateHistoryIntoState,
@@ -1528,6 +1531,169 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     expect(mismatchSpan?.link).toBeUndefined();
     expect(mismatchSpan?.target).toBe(
       JSON.stringify({ text: "https://github.com/org", url: "https://evil.example/phish" }),
+    );
+  });
+
+  test("lastInputTokens 随历史回放、实时 usage 与压缩减压同步更新并准确判定小窗溢出", () => {
+    const base = createInitialTuiState({ hostState: makeHostState() });
+    const hydrated = hydrateHistoryIntoState(base, [
+      {
+        id: "u1",
+        parentId: null,
+        seq: 1,
+        ts: "2026-11-28T00:00:00.000Z",
+        type: "usage_recorded",
+        usage: {
+          uncachedInputTokens: 10_000,
+          cacheReadTokens: 120_000,
+          cacheWriteTokens: 5_000,
+          outputTokens: 600,
+        },
+        source: "turn",
+      },
+      {
+        id: "u2",
+        parentId: "u1",
+        seq: 2,
+        ts: "2026-11-28T00:00:01.000Z",
+        type: "usage_recorded",
+        usage: {
+          uncachedInputTokens: 3_000,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 800,
+        },
+        source: "compaction",
+      },
+    ]);
+    expect(hydrated.lastInputTokens).toBe(135_000);
+    expect(estimateCurrentContextTokens(hydrated)).toBe(135_000);
+    expect(
+      getModelWindowOverflowInfo(estimateCurrentContextTokens(hydrated), {
+        contextWindow: 128_000,
+        maxOutputTokens: 8_192,
+      }),
+    ).toEqual({
+      overflows: true,
+      currentTokens: 135_000,
+      targetInputBudget: 119_808,
+    });
+    expect(
+      getModelWindowOverflowInfo(estimateCurrentContextTokens(hydrated), {
+        contextWindow: 200_000,
+        maxOutputTokens: 16_384,
+      }).overflows,
+    ).toBe(false);
+
+    const afterClear = reduceHostEvent(
+      hydrated,
+      {
+        type: "context_relieved",
+        result: { action: "tool_cleared", clearedUpToSeq: 2, savedTokens: 25_000 },
+      },
+      2_000,
+    );
+    expect(afterClear.lastInputTokens).toBe(110_000);
+
+    const afterCompact = reduceHostEvent(
+      afterClear,
+      {
+        type: "context_relieved",
+        result: {
+          action: "compacted",
+          coveredUpToSeq: 2,
+          summaryTokens: 4_500,
+          usage: emptyUsage(),
+          previousSegment: 1,
+          nextSegment: 2,
+          nextFile: "seg-0002.jsonl",
+        },
+      },
+      3_000,
+    );
+    expect(afterCompact.lastInputTokens).toBe(4_500);
+    expect(
+      getModelWindowOverflowInfo(estimateCurrentContextTokens(afterCompact), {
+        contextWindow: 128_000,
+        maxOutputTokens: 8_192,
+      }).overflows,
+    ).toBe(false);
+  });
+
+  test("Markdown 展示层规范化 <br> 换行、模糊宽圆圈序号与去误高亮邮箱且完整保护代码区", () => {
+    expect(
+      normalizeMarkdownDisplayText(
+        "第一行<br>第二行<br/>第三行 <br /> 第四行<BR>\n第五行<br><br>第六行",
+      ),
+    ).toBe("第一行\n第二行\n第三行\n第四行\n第五行\n\n第六行");
+    expect(
+      normalizeMarkdownDisplayText("⓪①②③⑩⑳㉑㉟㊱㊿⓿❶❿⓫⓴➀➉➊➓⑴⒇⒈⒛ ㈠—…·"),
+    ).toBe(
+      "(0)(1)(2)(3)(10)(20)(21)(35)(36)(50)(0)(1)(10)(11)(20)(1)(10)(1)(10)(1)(20)1.20. ㈠—…·",
+    );
+
+    const emailText =
+      "联系 whyselfx@gmail.com、alice.ai@gmail.com 与 dev.io@company.org，访问 docs.amadeus.dev";
+    expect(extractBareUrlMatches(emailText).map((m) => ({ text: m.text, url: m.url }))).toEqual([
+      { text: "docs.amadeus.dev", url: "https://docs.amadeus.dev" },
+    ]);
+    expect(hasLinkHostMismatch("联系 alice.ai@gmail.com", "https://example.com").mismatch).toBe(
+      false,
+    );
+
+    const paper = getTuiTheme("paper");
+    const fakeAccent = RGBA.fromHex(paper.accent);
+    const spans = linkifyMarkdownInlineSpans(
+      [
+        {
+          text: "①汪翰元<br>②工作方式",
+          code: false,
+        },
+        {
+          text: "whyselfx@gmail.com",
+          code: false,
+          fg: fakeAccent,
+          attributes: TextAttributes.UNDERLINE | TextAttributes.BOLD,
+          link: { url: "mailto:whyselfx@gmail.com" },
+        },
+        {
+          text: "foo<br>① bar",
+          code: true,
+        },
+        {
+          text: "x<br>①",
+          code: false,
+          math: "x<br>①",
+        },
+        {
+          text: "不安全",
+          code: false,
+          fg: fakeAccent,
+          attributes: TextAttributes.UNDERLINE,
+          link: { url: "http://example.com/insecure" },
+        },
+      ],
+      paper,
+    );
+
+    expect(spans[0]?.text).toBe("(1)汪翰元\n(2)工作方式");
+    const emailSpan = spans[1];
+    expect(emailSpan?.text).toBe("whyselfx@gmail.com");
+    expect(emailSpan?.link).toBeUndefined();
+    expect(emailSpan?.target).toBeUndefined();
+    expect(emailSpan?.fg).toBeUndefined();
+    expect((emailSpan?.attributes ?? 0) & TextAttributes.UNDERLINE).toBe(0);
+    expect((emailSpan?.attributes ?? 0) & TextAttributes.BOLD).toBe(TextAttributes.BOLD);
+
+    expect(spans[2]?.text).toBe("foo<br>① bar");
+    expect(spans[3]?.text).toBe("x<br>①");
+
+    const badLinkSpan = spans[4];
+    expect(badLinkSpan?.link).toBeUndefined();
+    expect(badLinkSpan?.fg).toBeUndefined();
+    expect((badLinkSpan?.attributes ?? 0) & TextAttributes.UNDERLINE).toBe(0);
+    expect(badLinkSpan?.target).toBe(
+      JSON.stringify({ text: "不安全", url: "http://example.com/insecure" }),
     );
   });
 });

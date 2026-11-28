@@ -2,6 +2,7 @@ import {
   mergeServerToolActivity,
   sanitizeServerToolActivity,
 } from "../../core/stream-accumulator.ts";
+import { totalInputTokens } from "../../core/types.ts";
 import type { ServerToolActivity } from "../../core/types.ts";
 import type { ApprovalRequestView, HostEvent, HostState } from "../../host/types.ts";
 import type { SessionEvent } from "../../session/types.ts";
@@ -75,6 +76,7 @@ export function createInitialTuiState(params: {
     reducedMotion: params.reducedMotion === true,
     modelId: params.hostState.modelId,
     activeModel,
+    lastInputTokens: 0,
     hostStatus: params.hostState.status,
     hostQueuedTurns: params.hostState.queuedTurns,
     permissionMode: params.hostState.permissionMode,
@@ -351,6 +353,21 @@ export function hydrateHistoryIntoState(
     });
   }
 
+  let lastInputTokens = events.length > 0 ? 0 : state.lastInputTokens;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (ev.type === "segment_started" || ev.type === "tool_cleared_checkpoint") {
+      lastInputTokens = 0;
+      break;
+    }
+    if (ev.type === "usage_recorded") {
+      if (ev.source === "compaction") continue;
+      lastInputTokens = totalInputTokens(ev.usage);
+      break;
+    }
+  }
+
   const liveTransient = state.messages.filter(
     (item) => item.kind === "mind_sync" || item.kind === "notice",
   );
@@ -358,6 +375,7 @@ export function hydrateHistoryIntoState(
 
   return {
     ...state,
+    lastInputTokens,
     messages: combinedMessages,
     splashDismissed: combinedMessages.length > 0,
   };
@@ -870,7 +888,10 @@ export function reduceHostEvent(
         }
 
         case "usage":
-          return base;
+          return {
+            ...base,
+            lastInputTokens: totalInputTokens(ev.usage),
+          };
 
         case "loop_aborted":
         case "turn_end":
@@ -939,6 +960,10 @@ export function reduceHostEvent(
         event.result.action === "tool_cleared"
           ? `已清理过期工具输出，约节省 ${Math.max(0, event.result.savedTokens)} tokens`
           : `已压缩历史上下文（摘要约 ${Math.max(0, event.result.summaryTokens)} tokens）`;
+      const nextLastInputTokens =
+        event.result.action === "tool_cleared"
+          ? Math.max(0, base.lastInputTokens - Math.max(0, event.result.savedTokens))
+          : Math.max(0, event.result.summaryTokens);
       const nextMessages: readonly TuiMessageItem[] = [
         ...base.messages,
         {
@@ -949,6 +974,7 @@ export function reduceHostEvent(
       ];
       return {
         ...base,
+        lastInputTokens: nextLastInputTokens,
         messages: nextMessages,
         hasUnreadBelow: markUnreadIfScrolled(base),
       };
@@ -1655,4 +1681,28 @@ export function isHostBusy(state: TuiState): boolean {
     state.hostStatus === "awaiting_approval" ||
     state.hostStatus === "compacting"
   );
+}
+
+export function estimateCurrentContextTokens(state: TuiState): number {
+  if (state.lastInputTokens > 0) {
+    return state.lastInputTokens;
+  }
+  let startIdx = 0;
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    if (state.messages[i]?.kind === "compaction") {
+      startIdx = i + 1;
+      break;
+    }
+  }
+  let chars = 0;
+  for (let i = startIdx; i < state.messages.length; i++) {
+    const msg = state.messages[i];
+    if (!msg) continue;
+    if (msg.kind === "human") {
+      chars += msg.text.length;
+    } else if (msg.kind === "assistant" || msg.kind === "thinking") {
+      chars += msg.content.length;
+    }
+  }
+  return chars > 0 ? Math.ceil(chars / 3) : 0;
 }

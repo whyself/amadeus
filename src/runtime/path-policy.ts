@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { PathPolicyConfig, PermissionDecision } from "./types.ts";
 
@@ -21,6 +22,51 @@ const SENSITIVE_EXTENSIONS = new Set([".pem", ".key", ".p12", ".pfx", ".kdbx"]);
 
 const SENSITIVE_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".kube", ".amadeus-secrets"]);
 
+const AMADEUS_MIND_MANAGED_CHILDREN = new Set(["memory.md", "soul.md", "topics", "runtime"]);
+
+const AMADEUS_MIND_DENY_GUIDANCE =
+  " Use the dedicated mind_* tools (such as mind_read_topic, mind_search_topics, mind_write, mind_search_history) instead of generic file tools.";
+
+function getBuiltinProtectedWritePaths(): readonly string[] {
+  const roots = new Set<string>();
+  const home = os.homedir();
+  if (home && home.trim().length > 0) {
+    roots.add(path.join(home, ".config", "herdr-app"));
+    roots.add(path.join(home, "AppData", "Roaming", "herdr-app"));
+    roots.add(path.join(home, "AppData", "Local", "herdr-core"));
+  }
+  const appData = process.env["APPDATA"];
+  if (appData && appData.trim().length > 0) {
+    roots.add(path.join(appData.trim(), "herdr-app"));
+  }
+  const localAppData = process.env["LOCALAPPDATA"];
+  if (localAppData && localAppData.trim().length > 0) {
+    roots.add(path.join(localAppData.trim(), "herdr-core"));
+  }
+  const xdgConfigHome = process.env["XDG_CONFIG_HOME"];
+  if (xdgConfigHome && xdgConfigHome.trim().length > 0) {
+    roots.add(path.join(xdgConfigHome.trim(), "herdr-app"));
+  }
+  return [...roots];
+}
+
+function isAmadeusMindManagedPath(filePath: string): boolean {
+  const segments = filePath.replaceAll("\\", "/").toLowerCase().split("/").filter(Boolean);
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (segments[i] === ".amadeus" && AMADEUS_MIND_MANAGED_CHILDREN.has(segments[i + 1] ?? "")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatMindGuidanceSuffix(candidates: readonly string[], configuredPath: string): string {
+  if (isAmadeusMindManagedPath(configuredPath) || candidates.some(isAmadeusMindManagedPath)) {
+    return AMADEUS_MIND_DENY_GUIDANCE;
+  }
+  return "";
+}
+
 function getSystemProtectedRoots(): readonly string[] {
   const roots = new Set([
     "c:\\windows",
@@ -37,13 +83,26 @@ function getSystemProtectedRoots(): readonly string[] {
   return [...roots];
 }
 
+function stripWindowsExtendedPrefix(filePath: string): string {
+  if (process.platform !== "win32") return filePath;
+  const uncMatch = /^(?:\\\\|\/\/)[?.](?:\\|\/)unc(?:\\|\/)(.+)$/i.exec(filePath);
+  if (uncMatch) {
+    return `\\\\${uncMatch[1]}`;
+  }
+  const driveMatch = /^(?:\\\\|\/\/)[?.](?:\\|\/)([a-z]:(?:\\|\/|$).*)$/i.exec(filePath);
+  if (driveMatch) {
+    return driveMatch[1] ?? filePath;
+  }
+  return filePath;
+}
+
 function normalizeForComparison(filePath: string): string {
-  const resolved = path.resolve(filePath);
+  const resolved = path.resolve(stripWindowsExtendedPrefix(filePath));
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 function resolveRealTarget(filePath: string): string | null {
-  const resolved = path.resolve(filePath);
+  const resolved = path.resolve(stripWindowsExtendedPrefix(filePath));
   const trailing: string[] = [];
   let cursor = resolved;
   while (true) {
@@ -66,11 +125,18 @@ function getCandidatePaths(filePath: string): readonly string[] {
   return real && real !== lexical ? [lexical, real] : [lexical];
 }
 
+function isWithinOrEqual(parentPath: string, childPath: string): boolean {
+  const rel = path.relative(parentPath, childPath);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
+}
+
 function isInsideRoot(targetNormalized: string, rootRaw: string): boolean {
   const rootCandidates = getCandidatePaths(rootRaw);
   for (const rootNormalized of rootCandidates) {
-    const rel = path.relative(rootNormalized, targetNormalized);
-    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+    if (isWithinOrEqual(rootNormalized, targetNormalized)) {
       return true;
     }
   }
@@ -81,12 +147,21 @@ function overlapsPath(candidates: readonly string[], rootRaw: string): boolean {
   const rootCandidates = getCandidatePaths(rootRaw);
   for (const candidate of candidates) {
     for (const rootNormalized of rootCandidates) {
-      const relA = path.relative(rootNormalized, candidate);
-      if (relA === "" || (!relA.startsWith("..") && !path.isAbsolute(relA))) {
+      if (isWithinOrEqual(rootNormalized, candidate) || isWithinOrEqual(candidate, rootNormalized)) {
         return true;
       }
-      const relB = path.relative(candidate, rootNormalized);
-      if (relB === "" || (!relB.startsWith("..") && !path.isAbsolute(relB))) {
+    }
+  }
+  return false;
+}
+
+function overlapsPathCaseInsensitive(candidates: readonly string[], rootRaw: string): boolean {
+  const rootCandidates = getCandidatePaths(rootRaw);
+  for (const candidate of candidates) {
+    const candidateLower = candidate.toLowerCase();
+    for (const rootNormalized of rootCandidates) {
+      const rootLower = rootNormalized.toLowerCase();
+      if (isWithinOrEqual(rootLower, candidateLower) || isWithinOrEqual(candidateLower, rootLower)) {
         return true;
       }
     }
@@ -211,9 +286,10 @@ export function evaluatePathAccess(
           ? overlapsPath(candidates, denied)
           : candidates.some((candidate) => isInsideRoot(candidate, denied));
       if (blocked) {
+        const hint = formatMindGuidanceSuffix(candidates, denied);
         return {
           decision: "deny",
-          reason: `Access to denied path "${denied}" is forbidden.`,
+          reason: `Access to denied path "${denied}" is forbidden.${hint}`,
         };
       }
     }
@@ -230,13 +306,24 @@ export function evaluatePathAccess(
     }
   }
 
-  if (operation === "write" && config.protectedWritePaths) {
-    for (const protectedPath of config.protectedWritePaths) {
-      if (overlapsPath(candidates, protectedPath)) {
+  if (operation === "write") {
+    for (const protectedPath of getBuiltinProtectedWritePaths()) {
+      if (overlapsPathCaseInsensitive(candidates, protectedPath)) {
         return {
           decision: "deny",
           reason: `Write access to protected read-only path "${protectedPath}" is forbidden.`,
         };
+      }
+    }
+    if (config.protectedWritePaths) {
+      for (const protectedPath of config.protectedWritePaths) {
+        if (overlapsPath(candidates, protectedPath)) {
+          const hint = formatMindGuidanceSuffix(candidates, protectedPath);
+          return {
+            decision: "deny",
+            reason: `Write access to protected read-only path "${protectedPath}" is forbidden.${hint}`,
+          };
+        }
       }
     }
   }

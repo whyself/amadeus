@@ -29,10 +29,13 @@ import type {
 
 const MAX_QUERY_CHARS = 256;
 const MAX_QUERY_TOKENS = 16;
+const MAX_OR_FALLBACK_TOKENS = 8;
 const MAX_FTS_CANDIDATES = 64;
 const DEFAULT_SEARCH_LIMIT = 6;
 const MAX_SEARCH_LIMIT = 20;
 const SNIPPET_WINDOW_CHARS = 320;
+const WHITESPACE_RE = /\s+/;
+const EXPLICIT_FTS_OPERATOR_RE = /"|(?<![A-Za-z0-9_])(?:OR|NOT)(?![A-Za-z0-9_])/;
 
 interface CandidateRow {
   readonly doc_id: string;
@@ -82,6 +85,8 @@ function escapeLikePattern(raw: string): string {
 
 function buildFtsMatchQuery(query: string): {
   readonly matchExpr: string;
+  readonly orFallbackExpr: string | null;
+  readonly orFallbackTokens: readonly string[];
   readonly tokens: readonly string[];
 } | null {
   const clipped = query.trim().slice(0, MAX_QUERY_CHARS);
@@ -99,8 +104,20 @@ function buildFtsMatchQuery(query: string): {
   if (uniqueTokens.length === 0) {
     return null;
   }
+  const allowOrFallback =
+    WHITESPACE_RE.test(clipped) &&
+    !EXPLICIT_FTS_OPERATOR_RE.test(clipped) &&
+    uniqueTokens.length >= 2;
+  const orFallbackTokens = allowOrFallback
+    ? uniqueTokens.slice(0, MAX_OR_FALLBACK_TOKENS)
+    : [];
   return {
     matchExpr: uniqueTokens.map(escapeFtsToken).join(" "),
+    orFallbackExpr:
+      orFallbackTokens.length >= 2
+        ? orFallbackTokens.map(escapeFtsToken).join(" OR ")
+        : null,
+    orFallbackTokens,
     tokens: uniqueTokens,
   };
 }
@@ -638,7 +655,19 @@ export class MindHistoryIndex {
       LIMIT ${limitParam}
     `;
 
-    const rows = db.query<CandidateRow, (string | number)[]>(sql).all(...params);
+    const stmt = db.query<CandidateRow, (string | number)[]>(sql);
+    let rows = stmt.all(...params);
+    let usedOrFallback = false;
+    let snippetTokens = built.tokens;
+    if (rows.length === 0 && built.orFallbackExpr !== null) {
+      params[0] = built.orFallbackExpr;
+      const fallbackRows = stmt.all(...params);
+      if (fallbackRows.length > 0) {
+        rows = fallbackRows;
+        usedOrFallback = true;
+        snippetTokens = built.orFallbackTokens;
+      }
+    }
 
     const hits: HistorySearchHit[] = [];
     for (const row of rows) {
@@ -647,7 +676,7 @@ export class MindHistoryIndex {
       const relevance = Math.max(0, -row.raw_bm25);
       const decay = computeTimeDecay(row.valid_from_ms, nowMs);
       const score = relevance * decay;
-      const { snippet, anchor } = extractWindowSnippet(row.raw_body, built.tokens, sourceType);
+      const { snippet, anchor } = extractWindowSnippet(row.raw_body, snippetTokens, sourceType);
       hits.push({
         docId: row.doc_id,
         sourceType,
@@ -660,6 +689,7 @@ export class MindHistoryIndex {
         ...(row.agent ? { agent: row.agent } : {}),
         ...(row.project ? { project: row.project } : {}),
         score,
+        ...(usedOrFallback ? { fallback: "or" as const } : {}),
       });
     }
 
