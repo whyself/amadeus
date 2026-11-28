@@ -10,6 +10,8 @@ import type { SecretRedactor } from "./naming.ts";
 export const DEFAULT_MAX_RAW_MCP_OUTPUT_CHARS = 200_000;
 const DEFAULT_MAX_TOTAL_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGES_PER_RESULT = 8;
+const MCP_IMAGE_VISIBILITY_NOTE =
+  "Note: Returned image(s) are only visible to your model context for internal visual inspection; the user in this plain-text terminal cannot see them. If the user needs to view them, provide a clickable Markdown link to the local file path (if available) or describe the relevant details in text.";
 
 const SUPPORTED_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set<ImageMediaType>([
   "image/png",
@@ -246,7 +248,7 @@ export function adaptCallToolResult(
 
   if (images.length > 0) {
     return {
-      output: wrapped,
+      output: `${wrapped}\n${MCP_IMAGE_VISIBILITY_NOTE}`,
       images,
     };
   }

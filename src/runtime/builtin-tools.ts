@@ -646,8 +646,12 @@ function createReadImageTool(maxImageBytes: number, workspaceDir?: string): Tool
       }
       const bytes = await readFileWithByteLimit(resolved, maxImageBytes, resolved);
       const mediaType = detectImageMediaType(bytes, resolved);
+      const linkPath = resolved.replaceAll("\\", "/");
       return {
-        output: `Loaded image "${resolved}" (${mediaType}, ${bytes.length} bytes).`,
+        output: [
+          `Loaded image "${resolved}" (${mediaType}, ${bytes.length} bytes).`,
+          `Note: This image is only loaded into your model context for internal visual inspection; the user in this plain-text terminal cannot see it. If the user needs to view this image (e.g. screenshot, QR code, or local image), you must include a clickable Markdown file link in your reply, such as [view image](${linkPath}).`,
+        ].join("\n"),
         images: [{ mediaType, dataBase64: bytes.toString("base64") }],
       };
     },

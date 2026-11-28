@@ -665,6 +665,9 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
       signal,
     );
     expect(imgOutcome.isError).toBe(false);
+    expect(imgOutcome.output).toContain(`Loaded image "${imgPath}" (image/png, ${pngBytes.length} bytes).`);
+    expect(imgOutcome.output).toContain("plain-text terminal cannot see it");
+    expect(imgOutcome.output).toContain(`[view image](${imgPath.replaceAll("\\", "/")})`);
     expect(imgOutcome.images).toEqual([
       { mediaType: "image/png", dataBase64: pngBytes.toString("base64") },
     ]);
@@ -1289,5 +1292,52 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
     );
     expect(trashRes.isError).toBe(false);
     expect(trashed).toEqual([path.join(workspaceDir, "moved.txt")]);
+  });
+
+  test("read_image 返回近场终端不可见强提醒并将嵌套路径转为正斜杠 Markdown 链接示例", async () => {
+    const root = await makeTempDir();
+    const nestedDir = path.join(root, "captures", "qr");
+    await mkdir(nestedDir, { recursive: true });
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const nestedImgPath = path.join(nestedDir, "login.png");
+    await writeFile(nestedImgPath, pngBytes);
+
+    const tools = new ToolRegistry();
+    const hooks = new HookRunner();
+    const permissions = new PermissionGate({ mode: "full_access", deny: [], ask: [], allow: [] });
+    installBuiltinTools(tools, hooks, {
+      workspaceDir: root,
+      pathPolicy: { allowedRoots: [root] },
+    });
+    const bridge = createRuntimeBridge({ tools, hooks, permissions });
+    const signal = new AbortController().signal;
+
+    const outcome = await bridge.executeTool(
+      {
+        id: "img-hint-1",
+        name: "read_image",
+        argumentsJson: JSON.stringify({ path: "captures\\qr\\login.png" }),
+      },
+      { path: "captures\\qr\\login.png" },
+      signal,
+    );
+
+    expect(outcome.isError).toBe(false);
+    expect(outcome.output).toContain(
+      `Loaded image "${nestedImgPath}" (image/png, ${pngBytes.length} bytes).`,
+    );
+    expect(outcome.output).toContain("internal visual inspection");
+    expect(outcome.output).toContain("plain-text terminal cannot see it");
+    expect(outcome.output).toContain("clickable Markdown file link");
+
+    const expectedLinkPath = nestedImgPath.replaceAll("\\", "/");
+    expect(expectedLinkPath).not.toContain("\\");
+    if (process.platform === "win32") {
+      expect(nestedImgPath).toContain("\\");
+    }
+    expect(outcome.output).toContain(`[view image](${expectedLinkPath})`);
   });
 });
