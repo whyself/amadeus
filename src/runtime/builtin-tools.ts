@@ -10,7 +10,6 @@ import {
 import { evaluatePathAccess } from "./path-policy.ts";
 import { mergeTightenOnly } from "./permission.ts";
 import type {
-  AgentPlugin,
   PathPolicyConfig,
   PreToolUseHook,
   ToolDefinition,
@@ -738,7 +737,12 @@ function createDefaultToolGuards(
   };
 }
 
-export function createBuiltinToolsPlugin(options: BuiltinToolsOptions = {}): AgentPlugin {
+export interface BuiltinToolsBundle {
+  readonly tools: readonly ToolDefinition[];
+  readonly preToolUseHook?: PreToolUseHook;
+}
+
+export function createBuiltinTools(options: BuiltinToolsOptions = {}): BuiltinToolsBundle {
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   const maxImageBytes = options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
   const maxReadLines = options.maxReadLines ?? DEFAULT_MAX_READ_LINES;
@@ -777,33 +781,36 @@ export function createBuiltinToolsPlugin(options: BuiltinToolsOptions = {}): Age
     return override ? { ...tool, riskLevel: override } : tool;
   };
 
-  return {
-    name: "builtin-tools",
-    setup(api) {
-      api.addHook("pre_tool_use", (ctx) => {
-        const guard = effectiveGuards.get(ctx.call.name);
-        return guard ? guard(ctx) : undefined;
-      });
+  const tools: readonly ToolDefinition[] = [
+    withRiskOverride(createGetCurrentTimeTool(now)),
+    withRiskOverride(createReadFileTool(maxFileBytes, maxReadLines)),
+    withRiskOverride(createReadImageTool(maxImageBytes)),
+    withRiskOverride(createListDirTool()),
+    withRiskOverride(
+      createSearchFilesTool(
+        maxFileBytes,
+        maxSearchResults,
+        maxSearchVisitedEntries,
+        maxSearchDurationMs,
+        pathPolicy,
+      ),
+    ),
+    withRiskOverride(createWriteFileTool(maxFileBytes)),
+    withRiskOverride(createEditFileTool(maxFileBytes)),
+    withRiskOverride(createMoveFileTool()),
+    withRiskOverride(createTrashFileTool(moveToTrash)),
+  ];
 
-      api.registerTool(withRiskOverride(createGetCurrentTimeTool(now)));
-      api.registerTool(withRiskOverride(createReadFileTool(maxFileBytes, maxReadLines)));
-      api.registerTool(withRiskOverride(createReadImageTool(maxImageBytes)));
-      api.registerTool(withRiskOverride(createListDirTool()));
-      api.registerTool(
-        withRiskOverride(
-          createSearchFilesTool(
-            maxFileBytes,
-            maxSearchResults,
-            maxSearchVisitedEntries,
-            maxSearchDurationMs,
-            pathPolicy,
-          ),
-        ),
-      );
-      api.registerTool(withRiskOverride(createWriteFileTool(maxFileBytes)));
-      api.registerTool(withRiskOverride(createEditFileTool(maxFileBytes)));
-      api.registerTool(withRiskOverride(createMoveFileTool()));
-      api.registerTool(withRiskOverride(createTrashFileTool(moveToTrash)));
-    },
+  const preToolUseHook: PreToolUseHook | undefined =
+    effectiveGuards.size > 0
+      ? (ctx) => {
+          const guard = effectiveGuards.get(ctx.call.name);
+          return guard ? guard(ctx) : undefined;
+        }
+      : undefined;
+
+  return {
+    tools,
+    ...(preToolUseHook ? { preToolUseHook } : {}),
   };
 }

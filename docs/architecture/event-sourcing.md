@@ -48,7 +48,7 @@ Amadeus 的会话持久化底座：单主会话以只追加、永不改写历史
 - **[Session Host](./session-host.md)**：基座通过目录独占锁成为唯一写者，驱动启动恢复、请求头审计落盘、压缩切段与停机释锁。
 - **[Agent Loop](./agent-loop.md)**：经依赖注入消费投影上下文并将每轮归并结果落盘。
 - **[Context Engine](./context-engine.md)**：阶段 A 向当前段追加清理检查点，阶段 B 驱动分段封存与新段切换。
-- **[Tool Permission Hook Plugin](./tool-permission-hook-plugin.md)**：安全拦截记录落盘为审计事件，超长工具输出落盘路径写入工具结果事件。
+- **[Tool Permission Hook](./tool-permission-hook.md)**：安全拦截记录落盘为审计事件，超长工具输出落盘路径写入工具结果事件。
 - **[Mind](../plugins/mind.md)**与**[Scheduler](../plugins/scheduler.md)**：通过只读已提交分段游标分别完成长期记忆增量提炼、全文索引重建与自动化投递冷恢复对账。
 
 ## 曾经否决的方案

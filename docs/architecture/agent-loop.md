@@ -42,7 +42,7 @@ Amadeus 的核心推理执行微内核：一个零编排框架依赖、纯依赖
 - **[Model Provider](./model-provider.md)**：实现模型流式接入契约，将多协议编解码、用量归一化与首字前传输重试收敛在微内核之外。
 - **[Event Sourcing](./event-sourcing.md)**：微内核无持久化状态，每轮前通过注入回调获取投影上下文，每轮收敛后将归并事实落盘。
 - **[Context Engine](./context-engine.md)**：循环原样透传冻结静态前缀与稳定工具列表，只在尾部追加消息与工具结果，守护前缀缓存零漂移。
-- **[Tool Permission Hook Plugin](./tool-permission-hook-plugin.md)**：运行时桥接层通过包装循环依赖回调无侵入接入生命周期钩子与单调收紧权限门。
+- **[Tool Permission Hook](./tool-permission-hook.md)**：运行时桥接层通过包装循环依赖回调无侵入接入生命周期钩子与单调收紧权限门。
 
 ## 曾经否决的方案
 

@@ -1,7 +1,7 @@
-import type { Disposer } from "../runtime/types.ts";
 import type {
   CommandMeta,
   ControlCommandContext,
+  Disposer,
   ExpandCommandContext,
   SlashCommandDefinition,
   UserAttachment,

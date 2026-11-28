@@ -6,7 +6,6 @@ import {
   assemblePrompt,
   COMPACTION_SUMMARY_OPEN_TAG,
   computePressureBudgets,
-  createContextEnginePlugin,
   createRuntimeBridge,
   createToolTruncationHook,
   estimateMessageTokens,
@@ -16,7 +15,6 @@ import {
   HookRunner,
   JsonlSessionStore,
   PermissionGate,
-  PluginHost,
   projectToLlmMessages,
   relieveContextPressure,
   runAgentLoop,
@@ -163,13 +161,15 @@ describe("createToolTruncationHook", () => {
 
     const tools = new ToolRegistry();
     const hooks = new HookRunner();
-    const host = new PluginHost(tools, hooks);
-    await host.load(
-      createContextEnginePlugin({
-        truncation: { offloadDir: dir, maxInlineTokens: 200, headTokens: 80, tailTokens: 40 },
+    const removeTruncationHook = hooks.add(
+      "post_tool_use",
+      createToolTruncationHook({
+        offloadDir: dir,
+        maxInlineTokens: 200,
+        headTokens: 80,
+        tailTokens: 40,
       }),
     );
-    expect(host.isLoaded("context-engine")).toBe(true);
 
     tools.register({
       name: "big_dump",
@@ -226,7 +226,7 @@ describe("createToolTruncationHook", () => {
       bigText,
     );
 
-    await host.unloadAll();
+    removeTruncationHook();
   });
 });
 

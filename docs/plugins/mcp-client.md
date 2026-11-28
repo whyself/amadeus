@@ -62,7 +62,7 @@ flowchart TB
 ## 与其他架构的关系
 
 - **[Session Host](../architecture/session-host.md)**：作为标准插件挂载，复用工具注册、抽屉 3/4 注入、可信控制指令、事件通知与逆序回收。
-- **[Tool Permission Hook Plugin](../architecture/tool-permission-hook-plugin.md)**：通过目标解析接入宿主统一权限门双层裁决，复用路径策略硬隔离凭据文件并复用共享图片帧校验。
+- **[Tool Permission Hook](../architecture/tool-permission-hook.md)**：通过目标解析接入宿主统一权限门双层裁决，复用路径策略硬隔离凭据文件并复用共享图片帧校验。
 - **[Context Engine](../architecture/context-engine.md)**：依靠固定元工具与尾部变更快照守护四抽屉前缀缓存，超长返回体经后置钩子自动落盘截断。
 - **[Event Sourcing](../architecture/event-sourcing.md)**：服务状态快照随用户消息元信息落盘保证离线请求可重建，返回图片复用外置 Blob 存储。
 - **[Ds Web Tools](./ds-web-tools.md)**与**[Herdr](./herdr.md)**：正交分工——公开网页检索与轻量正文提取交由云端原生或独立联网插件，需要动态网页交互或本地浏览器自动化时直接通过本插件按需接入 Playwright MCP 等外部服务，重型编程与终端任务交由外部助手。

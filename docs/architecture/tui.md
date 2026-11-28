@@ -96,7 +96,7 @@ flowchart LR
 ## 与其他架构的关系
 
 - **[Session Host](session-host.md)**：唯一后端控制入口，负责消息投递、中止、压缩、指令、热切换、历史读取、事件订阅与带身份审批结算。
-- **[Tool Permission Hook Plugin](tool-permission-hook-plugin.md)**：权限裁决与路径策略由运行时执行，界面仅呈现审批请求、翻译用户决定，并在装配层注入数据目录保护路径。
+- **[Tool Permission Hook](tool-permission-hook.md)**：权限裁决与路径策略由运行时执行，界面仅呈现审批请求、翻译用户决定，并在装配层注入数据目录保护路径。
 - **[Event Sourcing](event-sourcing.md)**与**[Context Engine](context-engine.md)**：消息流是对宿主历史与实时事件的只读投影，界面自身不持久化对话；减压结果随宿主事件原位展示。
 - **[Model Provider](model-provider.md)**：经装配层对接预设档案目录，底注展示当前活跃模型与可选思考档位并随热切换事件刷新。
 - **扩展插件**：[Mind](../plugins/mind.md)、[Mcp Client](../plugins/mcp-client.md)、[Herdr](../plugins/herdr.md)、[Scheduler](../plugins/scheduler.md) 与 [Ds Web Tools](../plugins/ds-web-tools.md) 定义各自句柄与事件契约，界面通过窄端口与事件流消费。

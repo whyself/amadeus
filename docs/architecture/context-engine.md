@@ -1,11 +1,10 @@
 ---
-date: 2026-11-27
+date: 2026-11-28
 code:
   - src/context/tokens.ts
   - src/context/prefix.ts
   - src/context/truncation.ts
   - src/context/compaction.ts
-  - src/context/plugin.ts
 ---
 
 # Context Engine
@@ -41,7 +40,7 @@ Amadeus 的上下文组装与防爆窗管理层，围绕单模型前缀缓存命
 - **[Agent Loop](./agent-loop.md)**：推理循环消费冻结前缀与稳定工具表，在上下文组装后复检取消信号再发起模型请求。
 - **[Event Sourcing](./event-sourcing.md)**：阶段 A 向当前段追加清理检查点，阶段 B 触发分段封存与新段轮转，历史段永久只读无损。
 - **[Model Provider](./model-provider.md)**：依赖协议层归一化后的互不重叠真实用量判定水位，以及显式缓存断点映射。
-- **[Tool Permission Hook Plugin](./tool-permission-hook-plugin.md)**：以标准插件挂载工具后置落盘截断钩子，依赖字典序稳定工具表与本地读文件回读落盘文件。
+- **[Tool Permission Hook](./tool-permission-hook.md)**：产出工具后置落盘截断钩子由宿主接入生命周期管道，依赖字典序稳定工具表与本地读文件回读落盘文件。
 - **[Mind](../plugins/mind.md)**：上下文压缩只解决单次长会话防爆窗，跨周期长期知识沉淀由长期记忆插件在阶段 B 切段边界消费已封存段完成。
 
 ## 曾经否决的方案

@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import os from "node:os";
 import path from "node:path";
 import {
-  createBuiltinToolsPlugin,
+  createBuiltinTools,
   createRuntimeBridge,
   createToolTruncationHook,
   evaluatePathAccess,
@@ -13,19 +13,38 @@ import {
   matchesToolPattern,
   mergeTightenOnly,
   PermissionGate,
-  PluginHost,
   projectToLlmMessages,
   runAgentLoop,
   ToolRegistry,
 } from "../src/index.ts";
 import type {
-  AgentPlugin,
+  BuiltinToolsOptions,
   HookBlockedRecord,
   LlmStreamChunk,
   ModelProvider,
   ModelStreamParams,
   ToolDefinition,
 } from "../src/index.ts";
+
+function installBuiltinTools(
+  tools: ToolRegistry,
+  hooks: HookRunner,
+  options?: BuiltinToolsOptions,
+): () => void {
+  const builtin = createBuiltinTools(options);
+  for (const tool of builtin.tools) {
+    tools.register(tool);
+  }
+  const removeHook = builtin.preToolUseHook
+    ? hooks.add("pre_tool_use", builtin.preToolUseHook)
+    : undefined;
+  return () => {
+    removeHook?.();
+    for (const tool of builtin.tools) {
+      tools.unregister(tool.name);
+    }
+  };
+}
 
 const tempDirs: string[] = [];
 
@@ -210,71 +229,7 @@ describe("PermissionGate & PathPolicy", () => {
   });
 });
 
-describe("HookRunner & PluginHost", () => {
-  test("PluginHost 支持 LIFO 逆序卸载与 setup 抛错原子回滚", async () => {
-    const tools = new ToolRegistry();
-    const hooks = new HookRunner();
-    const host = new PluginHost(tools, hooks);
-    const order: string[] = [];
-
-    const brokenPlugin: AgentPlugin = {
-      name: "broken",
-      setup(api) {
-        api.registerTool({
-          name: "temp_tool",
-          description: "temp",
-          inputSchema: { type: "object" },
-          riskLevel: "read_only",
-          concurrencySafe: true,
-          execute: () => Promise.resolve("ok"),
-        });
-        api.onDispose(() => {
-          order.push("rollback-1");
-        });
-        api.onDispose(() => {
-          order.push("rollback-2");
-        });
-        throw new Error("init failed");
-      },
-    };
-
-    let initError: unknown;
-    try {
-      await host.load(brokenPlugin);
-    } catch (error) {
-      initError = error;
-    }
-
-    expect(initError).toBeInstanceOf(Error);
-    expect(host.isLoaded("broken")).toBe(false);
-    expect(tools.has("temp_tool")).toBe(false);
-    expect(order).toEqual(["rollback-2", "rollback-1"]);
-
-    order.length = 0;
-    await host.load({
-      name: "plugin-a",
-      setup(api) {
-        api.onDispose(() => {
-          order.push("a-1");
-        });
-        api.onDispose(() => {
-          order.push("a-2");
-        });
-      },
-    });
-    await host.load({
-      name: "plugin-b",
-      setup(api) {
-        api.onDispose(() => {
-          order.push("b-1");
-        });
-      },
-    });
-
-    await host.unloadAll();
-    expect(order).toEqual(["b-1", "a-2", "a-1"]);
-    expect(host.loadedPlugins()).toEqual([]);
-  });
+describe("HookRunner", () => {
 
   test("pre_tool_use 抛错按 Fail-Closed 视为 deny，post_tool_use 与 on_turn_end 异常隔离", async () => {
     const hookErrors: string[] = [];
@@ -349,13 +304,10 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
       ask: [],
       allow: [],
     });
-    const host = new PluginHost(tools, hooks);
-    await host.load(
-      createBuiltinToolsPlugin({
-        pathPolicy: { allowedRoots: [root] },
-        now: () => new Date("2026-11-21T10:00:00.000Z"),
-      }),
-    );
+    const uninstallBuiltin = installBuiltinTools(tools, hooks, {
+      pathPolicy: { allowedRoots: [root] },
+      now: () => new Date("2026-11-21T10:00:00.000Z"),
+    });
 
     expect(tools.getSchemas().map((s) => s.name)).toEqual([
       "edit_file",
@@ -504,7 +456,7 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
     expect(byId.get("t8")?.isError).toBe(true);
     expect(byId.get("t8")?.content).toContain("binary");
 
-    await host.unloadAll();
+    uninstallBuiltin();
     expect(tools.getSchemas()).toEqual([]);
   });
 
@@ -520,14 +472,9 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
     const hooks = new HookRunner(() => {
       throw new Error("reporter boom");
     });
-    const host = new PluginHost(tools, hooks, () => {
-      throw new Error("dispose reporter boom");
+    const uninstallBuiltin = installBuiltinTools(tools, hooks, {
+      pathPolicy: { allowedRoots: [root], extraDenyPaths: [secretDir] },
     });
-    await host.load(
-      createBuiltinToolsPlugin({
-        pathPolicy: { allowedRoots: [root], extraDenyPaths: [secretDir] },
-      }),
-    );
 
     const searchTool = tools.get("search_files")!;
     const searchOut = await searchTool.execute(
@@ -578,18 +525,13 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
     });
     expect(seenImages).toBeUndefined();
 
-    const dupPlugin: AgentPlugin = {
-      name: "dup-plugin",
-      setup(api) {
-        api.addHook("before_llm", ({ messages }) => [...messages, { role: "user", content: "x" }]);
-        api.onDispose(() => {
-          throw new Error("cleanup boom");
-        });
-      },
-    };
-    const outcomes = await Promise.allSettled([host.load(dupPlugin), host.load(dupPlugin)]);
-    expect(outcomes.filter((o) => o.status === "fulfilled")).toHaveLength(1);
-    await host.unloadAll();
+    const removeBeforeLlm = hooks.add("before_llm", ({ messages }) => [
+      ...messages,
+      { role: "user", content: "x" },
+    ]);
+    expect((await hooks.runBeforeLlm({ system: [], tools: [], messages: [] })).messages).toHaveLength(1);
+    removeBeforeLlm();
+    uninstallBuiltin();
     expect((await hooks.runBeforeLlm({ system: [], tools: [], messages: [] })).messages).toHaveLength(0);
 
     const gate = new PermissionGate({
@@ -638,8 +580,7 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
     try {
       const tools = new ToolRegistry();
       const hooks = new HookRunner();
-      const host = new PluginHost(tools, hooks);
-      await host.load(createBuiltinToolsPlugin({ pathPolicy: { allowedRoots: [roDir] } }));
+      installBuiltinTools(tools, hooks, { pathPolicy: { allowedRoots: [roDir] } });
 
       const targetFile = path.join(roDir, "note.md");
       await tools
@@ -708,16 +649,13 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
     const tools = new ToolRegistry();
     const hooks = new HookRunner();
     const permissions = new PermissionGate({ mode: "full_access", deny: [], ask: [], allow: [] });
-    const host = new PluginHost(tools, hooks);
-    await host.load(
-      createBuiltinToolsPlugin({
-        pathPolicy: { allowedRoots: [root], protectedWritePaths: [protectedSessionsDir] },
-        moveToTrash: async (target) => {
-          trashed.push(target);
-          await rm(target, { recursive: true, force: true });
-        },
-      }),
-    );
+    installBuiltinTools(tools, hooks, {
+      pathPolicy: { allowedRoots: [root], protectedWritePaths: [protectedSessionsDir] },
+      moveToTrash: async (target) => {
+        trashed.push(target);
+        await rm(target, { recursive: true, force: true });
+      },
+    });
     const bridge = createRuntimeBridge({ tools, hooks, permissions });
     const signal = new AbortController().signal;
 
@@ -850,20 +788,17 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
 
     const customTools = new ToolRegistry();
     const customHooks = new HookRunner();
-    const customHost = new PluginHost(customTools, customHooks);
-    await customHost.load(
-      createBuiltinToolsPlugin({
-        pathPolicy: { allowedRoots: [root] },
-        riskLevels: { read_file: "local_write", write_file: "read_only" },
-        preToolUseHooks: {
-          read_file: ({ args }) =>
-            typeof args["path"] === "string" && args["path"].includes("blocked_custom")
-              ? { decision: "deny", reason: "custom hook veto" }
-              : undefined,
-          write_file: null,
-        },
-      }),
-    );
+    installBuiltinTools(customTools, customHooks, {
+      pathPolicy: { allowedRoots: [root] },
+      riskLevels: { read_file: "local_write", write_file: "read_only" },
+      preToolUseHooks: {
+        read_file: ({ args }) =>
+          typeof args["path"] === "string" && args["path"].includes("blocked_custom")
+            ? { decision: "deny", reason: "custom hook veto" }
+            : undefined,
+        write_file: null,
+      },
+    });
     expect(customTools.get("read_file")?.riskLevel).toBe("local_write");
     expect(customTools.get("write_file")?.riskLevel).toBe("read_only");
 
@@ -905,13 +840,10 @@ describe("默认内置工具 + createRuntimeBridge + AgentLoop 端到端闭环",
 
     const tools = new ToolRegistry();
     const hooks = new HookRunner();
-    const host = new PluginHost(tools, hooks);
-    await host.load(
-      createBuiltinToolsPlugin({
-        pathPolicy: { allowedRoots: [root] },
-        maxSearchVisitedEntries: 4,
-      }),
-    );
+    installBuiltinTools(tools, hooks, {
+      pathPolicy: { allowedRoots: [root] },
+      maxSearchVisitedEntries: 4,
+    });
 
     const searchTool = tools.get("search_files");
     expect(searchTool).toBeDefined();

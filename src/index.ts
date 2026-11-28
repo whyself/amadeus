@@ -168,8 +168,12 @@ export type {
 
 export { createRuntimeBridge } from "./runtime/bridge.ts";
 export type { RuntimeBridgeOptions, RuntimeLoopBridge } from "./runtime/bridge.ts";
-export { createBuiltinToolsPlugin } from "./runtime/builtin-tools.ts";
-export type { BuiltinToolName, BuiltinToolsOptions } from "./runtime/builtin-tools.ts";
+export { createBuiltinTools } from "./runtime/builtin-tools.ts";
+export type {
+  BuiltinToolName,
+  BuiltinToolsBundle,
+  BuiltinToolsOptions,
+} from "./runtime/builtin-tools.ts";
 export { HookRunner } from "./runtime/hooks.ts";
 export type { HookErrorHandler } from "./runtime/hooks.ts";
 export {
@@ -189,11 +193,8 @@ export {
   PermissionGate,
 } from "./runtime/permission.ts";
 export type { AuthorizationOutcome } from "./runtime/permission.ts";
-export { PluginHost } from "./runtime/plugin-host.ts";
-export type { PluginDisposeErrorHandler } from "./runtime/plugin-host.ts";
 export { ToolRegistry } from "./runtime/tool-registry.ts";
 export type {
-  AgentPlugin,
   AllowRule,
   ApprovalHandler,
   ApprovalRequest,
@@ -203,7 +204,6 @@ export type {
   BeforeLlmHookContext,
   DecisionRank,
   DenyRule,
-  Disposer,
   HookBlockedRecord,
   LifecycleHookMap,
   LifecycleHookName,
@@ -213,7 +213,6 @@ export type {
   PermissionDecision,
   PermissionMode,
   PermissionPolicyConfig,
-  PluginApi,
   PolicyTargetResolution,
   PostToolUseHook,
   PostToolUseHookContext,
@@ -258,8 +257,6 @@ export type {
   RunCompactionSummaryParams,
   ToolClearingPlan,
 } from "./context/compaction.ts";
-export { createContextEnginePlugin } from "./context/plugin.ts";
-export type { ContextEnginePluginOptions } from "./context/plugin.ts";
 export { assemblePrompt, formatIsoDate, freezePrefix } from "./context/prefix.ts";
 export type {
   AssemblePromptOptions,
@@ -322,6 +319,7 @@ export type {
   CommandResult,
   ControlCommandContext,
   ControlCommandOutcome,
+  Disposer,
   EffectivePressureReliefResult,
   EnqueueTriggerInput,
   ExpandCommandContext,

@@ -78,7 +78,7 @@ flowchart TB
 - **[Session Host](../architecture/session-host.md)**：作为标准插件纯内侧挂载，复用事件目录、已提交段链只读对账、事件订阅与受总闸守卫的运行期系统触发能力。
 - **[Event Sourcing](../architecture/event-sourcing.md)**：向后兼容扩展用户消息可选字段，天然复用切段抄录与离线请求重建；规则库独立持久化。
 - **[Context Engine](../architecture/context-engine.md)**：遵守四抽屉缓存分工，规则与目录增删不触动静态前缀，抽屉 4 仅落盘单行规范化计数。
-- **[Tool Permission Hook Plugin](../architecture/tool-permission-hook-plugin.md)**：规则写工具纳入统一权限门，触发回合叠加反递归硬禁策略，规则目录纳入共享路径保护。
+- **[Tool Permission Hook](../architecture/tool-permission-hook.md)**：规则写工具纳入统一权限门，触发回合叠加反递归硬禁策略，规则目录纳入共享路径保护。
 - **[Mind](./mind.md)**与**[Herdr](./herdr.md)**等插件：零代码耦合；`Mind` 依据来源标记将系统触发与人类陈述隔离，其他插件通过统一事件目录暴露业务事件供本插件订阅跟进。
 
 ## 曾经否决的方案

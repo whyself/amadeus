@@ -6,7 +6,7 @@ import {
   relieveContextPressure,
 } from "../context/compaction.ts";
 import type { ContextPressureConfig, PressureReliefResult } from "../context/compaction.ts";
-import { createContextEnginePlugin } from "../context/plugin.ts";
+import { createToolTruncationHook } from "../context/truncation.ts";
 import { assemblePrompt, formatIsoDate, freezePrefix } from "../context/prefix.ts";
 import type { FrozenPrefix } from "../context/prefix.ts";
 import { estimateMessageTokens, estimateTokens } from "../context/tokens.ts";
@@ -25,7 +25,7 @@ import type {
 import type { ModelProfileSummary } from "../providers/models-config.ts";
 import type { ProviderProtocol, ReasoningEffort } from "../providers/types.ts";
 import { createRuntimeBridge } from "../runtime/bridge.ts";
-import { createBuiltinToolsPlugin } from "../runtime/builtin-tools.ts";
+import { createBuiltinTools } from "../runtime/builtin-tools.ts";
 import type { BuiltinToolsOptions } from "../runtime/builtin-tools.ts";
 import { HookRunner } from "../runtime/hooks.ts";
 import { stripAllowedRootsPolicy } from "../runtime/path-policy.ts";
@@ -36,7 +36,6 @@ import type {
   ApprovalResponse,
   AskRule,
   DenyRule,
-  Disposer,
   LifecycleHookMap,
   LifecycleHookName,
   PermissionMode,
@@ -75,6 +74,7 @@ import type {
   CommandMeta,
   CommandResult,
   ControlCommandContext,
+  Disposer,
   EnqueueTriggerInput,
   ExpandCommandContext,
   HostEvent,
@@ -5058,20 +5058,48 @@ export interface DefaultSessionHostConfig extends SessionHostConfig {
   readonly builtinTools?: Omit<BuiltinToolsOptions, "pathPolicy">;
 }
 
+function createBuiltinToolsHostPlugin(options: BuiltinToolsOptions): HostPlugin {
+  return {
+    name: "builtin-tools",
+    setup(api) {
+      const builtin = createBuiltinTools(options);
+      for (const tool of builtin.tools) {
+        api.registerTool(tool);
+      }
+      if (builtin.preToolUseHook) {
+        api.addHook("pre_tool_use", builtin.preToolUseHook);
+      }
+    },
+  };
+}
+
+function createContextEngineHostPlugin(
+  truncation: DefaultSessionHostConfig["truncation"],
+  offloadDir: string,
+): HostPlugin {
+  return {
+    name: "context-engine",
+    setup(api) {
+      api.addHook(
+        "post_tool_use",
+        createToolTruncationHook({
+          ...(truncation ?? {}),
+          offloadDir,
+        }),
+      );
+    },
+  };
+}
+
 export function createDefaultSessionHost(config: DefaultSessionHostConfig): SessionHost {
   const sessionDir = path.resolve(config.sessionDir);
   const offloadDir = path.join(sessionDir, "offload");
   const mergedPlugins: HostPlugin[] = [
-    createBuiltinToolsPlugin({
+    createBuiltinToolsHostPlugin({
       ...(config.builtinTools ?? {}),
       ...(config.pathPolicy ? { pathPolicy: config.pathPolicy } : {}),
     }),
-    createContextEnginePlugin({
-      truncation: {
-        ...(config.truncation ?? {}),
-        offloadDir,
-      },
-    }),
+    createContextEngineHostPlugin(config.truncation, offloadDir),
     ...(config.plugins ?? []),
   ];
 

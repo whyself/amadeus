@@ -180,17 +180,3 @@ export interface LifecycleHookMap {
 }
 
 export type LifecycleHookName = keyof LifecycleHookMap;
-
-export type Disposer = () => void | Promise<void>;
-
-export interface PluginApi {
-  readonly pluginName: string;
-  registerTool(tool: ToolDefinition): void;
-  addHook<K extends LifecycleHookName>(name: K, handler: LifecycleHookMap[K]): void;
-  onDispose(cleanup: Disposer): void;
-}
-
-export interface AgentPlugin {
-  readonly name: string;
-  setup(api: PluginApi): void | Promise<void>;
-}

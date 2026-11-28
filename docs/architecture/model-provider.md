@@ -44,7 +44,7 @@ Amadeus 的单一主力模型接入层：在任意时刻保持单一活跃主力
 - **[Session Host](./session-host.md)**：向上层基座提供脱敏档案目录与运行期解析器，支撑可信通道在回合边界热切换模型与思考档位。
 - **[Event Sourcing](./event-sourcing.md)**：归一化用量与脱敏请求头上下文随事件流落盘，支撑跨模型切换后的统一账单统计与常规步离线重建。
 - **[Context Engine](./context-engine.md)**：依赖协议层映射显式缓存断点与提供准确的真实总输入水位。
-- **[Tool Permission Hook Plugin](./tool-permission-hook-plugin.md)**：模型预设配置文件及其备份纳入路径策略硬拒绝范围，防止模型工具与本地路径附件越权读写。
+- **[Tool Permission Hook](./tool-permission-hook.md)**：模型预设配置文件及其备份纳入路径策略硬拒绝范围，防止模型工具与本地路径附件越权读写。
 
 ## 曾经否决的方案
 

@@ -29,7 +29,7 @@ Amadeus 是集长期记忆、连接器（MCP 等）与外部 harness 共生的�
 - `src/core/` — 单模型微内核循环、流式归并与工具调度
 - `src/session/` — Append-Only JSONL 事件溯源存储、图片 Blob 外置与投影
 - `src/providers/` — 多协议模型适配器（Anthropic / OpenAI Completions / OpenAI Responses）与首字前重试
-- `src/runtime/` — 工具注册表、Tighten-Only 权限门、路径策略、生命周期 Hook、插件宿主与默认内置工具
+- `src/runtime/` — 工具注册表、Tighten-Only 权限门、路径策略、生命周期 Hook 与默认内置工具
 - `src/context/` — 静态前缀冻结、超长输出落盘截断与两段递进上下文减压
 - `src/host/` — 单会话运行基座（`SessionHost`）、统一事件流、审批桥接与扩展插件 API
 - `src/plugins/` — 基于 `SessionHost` 的扩展插件目录，与 `docs/plugins/` 一一对应（含 `mind/` 长期记忆、`mcp/` 通用 MCP 客户端、`herdr/` 外部编程助手管控、`scheduler/` 定时调度与 `ds-web-tools/` 独立联网工具等）

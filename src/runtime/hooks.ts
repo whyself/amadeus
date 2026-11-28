@@ -2,7 +2,6 @@ import type { AgentLoopContext } from "../core/agent-loop.ts";
 import type { ToolExecutionOutcome } from "../core/types.ts";
 import type {
   BeforeLlmHook,
-  Disposer,
   LifecycleHookMap,
   LifecycleHookName,
   OnTurnEndHook,
@@ -26,7 +25,7 @@ export class HookRunner {
 
   constructor(private readonly onError?: HookErrorHandler) {}
 
-  add<K extends LifecycleHookName>(name: K, handler: LifecycleHookMap[K]): Disposer {
+  add<K extends LifecycleHookName>(name: K, handler: LifecycleHookMap[K]): () => void {
     switch (name) {
       case "before_llm": {
         const fn = handler as BeforeLlmHook;

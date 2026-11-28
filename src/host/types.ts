@@ -15,10 +15,12 @@ import type {
   ApprovalResponse,
   AskRule,
   DenyRule,
+  LifecycleHookMap,
+  LifecycleHookName,
   PathPolicyConfig,
   PermissionMode,
   PermissionPolicyConfig,
-  PluginApi,
+  ToolDefinition,
   ToolRiskLevel,
 } from "../runtime/types.ts";
 import type {
@@ -472,9 +474,15 @@ export interface PluginApproverHandle {
   readonly dispose: () => void;
 }
 
-export interface HostExtensionApi extends PluginApi {
+export type Disposer = () => void | Promise<void>;
+
+export interface HostExtensionApi {
+  readonly pluginName: string;
   readonly startSignal: AbortSignal;
   readonly pluginChannel: string;
+  registerTool(tool: ToolDefinition): void;
+  addHook<K extends LifecycleHookName>(name: K, handler: LifecycleHookMap[K]): void;
+  onDispose(cleanup: Disposer): void;
   registerCommand(command: SlashCommandDefinition): void;
   registerPrefixProvider(provider: PrefixProvider): void;
   registerTurnMetaProvider(provider: TurnMetaProvider): void;

@@ -76,7 +76,7 @@ flowchart TB
 - **[Session Host](../architecture/session-host.md)**：作为标准插件挂载，复用工具、抽屉 3 前缀、可信指令、事件目录声明、已提交段链只读查询、宿主事件监听与逆序回收。
 - **[Context Engine](../architecture/context-engine.md)**：通过固定工具表与冻结抽屉 3 守护前缀缓存，只在阶段 B 压缩切段边界触发后台整理与历史段入库。
 - **[Event Sourcing](../architecture/event-sourcing.md)**：只读消费已提交分段链并按原始来源去重拼接回合，按锚点回溯主会话原话。
-- **[Tool Permission Hook Plugin](../architecture/tool-permission-hook-plugin.md)**：受管记忆路径由启动入口注入共享路径写保护，记忆工具按读写风险纳入统一权限门。
+- **[Tool Permission Hook](../architecture/tool-permission-hook.md)**：受管记忆路径由启动入口注入共享路径写保护，记忆工具按读写风险纳入统一权限门。
 
 ## 曾经否决的方案
 

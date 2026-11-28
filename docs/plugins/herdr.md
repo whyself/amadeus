@@ -74,7 +74,7 @@ flowchart TB
 ## 与其他架构的关系
 
 - **[Session Host](../architecture/session-host.md)**：作为标准插件挂载，复用固定工具、抽屉 3/4 注入、事件目录声明、跨通道提醒、控制指令、句柄绑定本地读取及逆序回收。
-- **[Tool Permission Hook Plugin](../architecture/tool-permission-hook-plugin.md)**：管控型工具通过目标解析绑定具体实例、模板哈希、文件快照或屏幕指纹，复用路径策略与统一权限门。
+- **[Tool Permission Hook](../architecture/tool-permission-hook.md)**：管控型工具通过目标解析绑定具体实例、模板哈希、文件快照或屏幕指纹，复用路径策略与统一权限门。
 - **[Context Engine](../architecture/context-engine.md)**与**[Event Sourcing](../architecture/event-sourcing.md)**：遵守四抽屉缓存分工，超长读取输出经后置钩子落盘，动态状态随用户消息元信息落盘可重建。
 - **[Scheduler](./scheduler.md)**：零代码耦合，通过宿主事件目录声明结构化事件供定时与触发规则订阅跟进。
 - **[Mind](./mind.md)**：遵守插件间隔离边界各自独立解析本机日志——`Mind` 面向长期记忆冷检索清洗归档文本，`Herdr` 面向实时聊天视图保留结构化思考与工具卡片。
