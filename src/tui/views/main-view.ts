@@ -129,25 +129,25 @@ function formatHoveredLinkFooterPreview(link: TuiHoveredLink): {
   const validated = validateOpenableUrl(link.url);
   if (!validated.ok || !validated.normalizedUrl) {
     return {
-      text: `不可打开 ${sanitizeSingleLine(link.url, 120)}`,
+      text: `✕ 不可打开 ${sanitizeSingleLine(link.url, 120)}`,
       tone: "warning",
     };
   }
   if (validated.kind === "local_file" && validated.localFilePath) {
     return {
-      text: `Ctrl+点击打开 ${sanitizeSingleLine(validated.localFilePath, 120)}`,
+      text: `↗ Ctrl+点击打开 ${sanitizeSingleLine(validated.localFilePath, 120)}`,
       tone: "accent",
     };
   }
   const mismatch = hasLinkHostMismatch(link.displayText, validated.normalizedUrl);
   if (mismatch.mismatch) {
     return {
-      text: `Ctrl+点击核验 ${sanitizeSingleLine(validated.normalizedUrl, 120)}`,
+      text: `↗ Ctrl+点击核验 ${sanitizeSingleLine(validated.normalizedUrl, 120)}`,
       tone: "warning",
     };
   }
   return {
-    text: `Ctrl+点击打开 ${sanitizeSingleLine(validated.normalizedUrl, 120)}`,
+    text: `↗ Ctrl+点击打开 ${sanitizeSingleLine(validated.normalizedUrl, 120)}`,
     tone: "accent",
   };
 }
@@ -221,8 +221,10 @@ export class TuiMainView {
   private lastSuggestSig = "";
   private lastFooterRightSig = "";
   private lastFooterLeftSig = "";
+  private pointerLink: TuiHoveredLink | null = null;
+  private pointerLinkTouchedThisMove = false;
+  private ctrlPressed = false;
   private hoveredLink: TuiHoveredLink | null = null;
-  private hoveredLinkTouchedThisMove = false;
   private activeMousePointer: "default" | "pointer" = "default";
   private lastRenderedState: TuiState | null = null;
   private lastRenderedNowMs = 0;
@@ -259,6 +261,15 @@ export class TuiMainView {
       paddingTop: 1,
       paddingBottom: 0,
       onMouseDown: (event: MouseEvent) => {
+        if (this.ctrlPressed !== event.modifiers.ctrl) {
+          this.ctrlPressed = event.modifiers.ctrl;
+          if (event.modifiers.ctrl) {
+            this.clearEmptyRendererSelectionIfPresent();
+          }
+          this.syncHoveredLinkFromState();
+        } else if (event.modifiers.ctrl) {
+          this.clearEmptyRendererSelectionIfPresent();
+        }
         if (this.autoscrollActive) {
           event.preventDefault();
           event.stopPropagation();
@@ -281,25 +292,43 @@ export class TuiMainView {
           this.editor.clearSelection();
         }
       },
-      onMouseMove: (event: MouseEvent) => {
-        const touched = this.hoveredLinkTouchedThisMove;
-        this.hoveredLinkTouchedThisMove = false;
+      onMouseOver: () => {
+        const touched = this.pointerLinkTouchedThisMove;
+        this.pointerLinkTouchedThisMove = false;
         if (this.autoscrollActive) {
-          this.updateHoveredLink(null);
+          this.pointerLink = null;
+          this.syncHoveredLinkFromState();
+          return;
+        }
+        if (!touched) {
+          this.pointerLink = null;
+        }
+        this.syncHoveredLinkFromState();
+      },
+      onMouseMove: (event: MouseEvent) => {
+        const touched = this.pointerLinkTouchedThisMove;
+        this.pointerLinkTouchedThisMove = false;
+        this.ctrlPressed = event.modifiers.ctrl;
+        if (event.modifiers.ctrl) {
+          this.clearEmptyRendererSelectionIfPresent();
+        }
+        if (this.autoscrollActive) {
+          this.pointerLink = null;
+          this.syncHoveredLinkFromState();
           this.callbacks.onAutoscrollMove?.(event.y);
           return;
         }
         if (!touched) {
-          this.updateHoveredLink(null);
+          this.pointerLink = null;
         }
+        this.syncHoveredLinkFromState();
       },
       onMouseOut: () => {
-        this.hoveredLinkTouchedThisMove = false;
-        this.updateHoveredLink(null);
+        this.clearHoveredLink();
       },
-      onMouseScroll: () => {
-        this.hoveredLinkTouchedThisMove = false;
-        this.updateHoveredLink(null);
+      onMouseScroll: (event: MouseEvent) => {
+        this.ctrlPressed = event.modifiers.ctrl;
+        this.clearHoveredLink();
         if (this.autoscrollActive) {
           this.callbacks.onAutoscrollStop?.();
         }
@@ -332,8 +361,8 @@ export class TuiMainView {
         },
       },
       onMouseScroll: (event: MouseEvent) => {
-        this.hoveredLinkTouchedThisMove = false;
-        this.updateHoveredLink(null);
+        this.ctrlPressed = event.modifiers.ctrl;
+        this.clearHoveredLink();
         if (this.autoscrollActive) {
           this.callbacks.onAutoscrollStop?.();
         }
@@ -349,16 +378,16 @@ export class TuiMainView {
     });
 
     this.herdrView = new HerdrSessionView(this.ctx, theme, this.syntaxStyle, {
-      onCtrlClickLink: this.callbacks.onCtrlClickLink,
-      onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
+      onCtrlClickLink: (displayText, url) => this.handleChildCtrlClickLink(displayText, url),
+      onHoverLinkChange: (link, ctrlActive) => this.handleChildHoverLinkChange(link, ctrlActive),
       onScrollPinnedChange: this.callbacks.onHerdrScrollPinnedChange,
       onRequestLoadOlder: this.callbacks.onHerdrRequestLoadOlder,
       onRequestFocusWindow: this.callbacks.onHerdrRequestFocusWindow,
     });
 
     this.mindDocView = new MindDocView(this.ctx, theme, this.syntaxStyle, {
-      onCtrlClickLink: this.callbacks.onCtrlClickLink,
-      onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
+      onCtrlClickLink: (displayText, url) => this.handleChildCtrlClickLink(displayText, url),
+      onHoverLinkChange: (link, ctrlActive) => this.handleChildHoverLinkChange(link, ctrlActive),
       onEditorContentChange: () => {
         this.callbacks.onMindDocEditorContentChange?.();
       },
@@ -644,7 +673,7 @@ export class TuiMainView {
   }
 
   scrollByPage(direction: "up" | "down"): void {
-    this.updateHoveredLink(null);
+    this.clearHoveredLink();
     if (this.herdrView.scrollBox.visible) {
       this.herdrView.scrollByPage(direction);
       return;
@@ -663,7 +692,7 @@ export class TuiMainView {
   }
 
   scrollToEdge(edge: "top" | "bottom"): void {
-    this.updateHoveredLink(null);
+    this.clearHoveredLink();
     if (this.herdrView.scrollBox.visible) {
       this.herdrView.scrollToEdge(edge);
       return;
@@ -681,9 +710,19 @@ export class TuiMainView {
     }
   }
 
-  clearHoveredLink(): void {
-    this.hoveredLinkTouchedThisMove = false;
-    this.updateHoveredLink(null);
+  setCtrlPressed(pressed: boolean): void {
+    if (this.destroyed) return;
+    this.ctrlPressed = pressed;
+    if (pressed) {
+      this.clearEmptyRendererSelectionIfPresent();
+    }
+    this.syncHoveredLinkFromState();
+  }
+
+  clearHoveredLink(renderFooter = true): void {
+    this.pointerLinkTouchedThisMove = false;
+    this.pointerLink = null;
+    this.syncHoveredLinkFromState(renderFooter);
   }
 
   private setMousePointerIfNeeded(style: "default" | "pointer"): void {
@@ -692,29 +731,76 @@ export class TuiMainView {
     this.renderer.setMousePointer(style);
   }
 
-  private handleChildHoverLinkChange(link: TuiHoveredLink | null): void {
+  private clearEmptyRendererSelectionIfPresent(): void {
+    const current = this.renderer.getSelection();
+    if (!current || current.isDragging) return;
+    if (current.getSelectedText().length === 0) {
+      this.renderer.clearSelection();
+      this.renderer.requestRender();
+    }
+  }
+
+  private handleChildCtrlClickLink(displayText: string, url: string): void {
+    this.clearEmptyRendererSelectionIfPresent();
+    this.callbacks.onCtrlClickLink(displayText, url);
+  }
+
+  private handleChildHoverLinkChange(link: TuiHoveredLink | null, ctrlActive?: boolean): void {
+    if (ctrlActive !== undefined) {
+      this.ctrlPressed = ctrlActive;
+      if (ctrlActive) {
+        this.clearEmptyRendererSelectionIfPresent();
+      }
+    }
     if (this.autoscrollActive) {
-      this.updateHoveredLink(null);
+      this.pointerLinkTouchedThisMove = false;
+      this.pointerLink = null;
+      this.syncHoveredLinkFromState();
       return;
     }
     if (link !== null) {
-      this.hoveredLinkTouchedThisMove = true;
-      this.updateHoveredLink(link);
+      this.pointerLinkTouchedThisMove = true;
+      this.pointerLink = link;
+      this.syncHoveredLinkFromState();
       return;
     }
-    this.updateHoveredLink(null);
+    this.pointerLink = null;
+    this.syncHoveredLinkFromState();
   }
 
-  private handleOverlayBackdropMouseMove(): void {
-    const touched = this.hoveredLinkTouchedThisMove;
-    this.hoveredLinkTouchedThisMove = false;
-    if (!touched) {
-      this.updateHoveredLink(null);
+  private handleOverlayBackdropMouseMove(ctrlActive?: boolean): void {
+    const touched = this.pointerLinkTouchedThisMove;
+    this.pointerLinkTouchedThisMove = false;
+    if (ctrlActive !== undefined) {
+      this.ctrlPressed = ctrlActive;
+      if (ctrlActive) {
+        this.clearEmptyRendererSelectionIfPresent();
+      }
     }
+    if (!touched) {
+      this.pointerLink = null;
+    }
+    this.syncHoveredLinkFromState();
   }
 
-  private updateHoveredLink(next: TuiHoveredLink | null, renderFooter = true): void {
-    const effective = this.destroyed || this.autoscrollActive ? null : next;
+  private handleOverlayBackdropMouseDown(ctrlActive: boolean): void {
+    this.ctrlPressed = ctrlActive;
+    if (!ctrlActive) {
+      this.clearHoveredLink();
+      return;
+    }
+    this.clearEmptyRendererSelectionIfPresent();
+    this.syncHoveredLinkFromState();
+  }
+
+  private handleOverlayBackdropMouseScroll(ctrlActive: boolean): void {
+    this.ctrlPressed = ctrlActive;
+    this.clearHoveredLink();
+  }
+
+  private syncHoveredLinkFromState(renderFooter = true): void {
+    const effective =
+      this.destroyed || this.autoscrollActive || !this.ctrlPressed ? null : this.pointerLink;
     const prev = this.hoveredLink;
     const same =
       (prev === null && effective === null) ||
@@ -828,7 +914,7 @@ export class TuiMainView {
   }
 
   private clearMessageNodes(): void {
-    this.updateHoveredLink(null, false);
+    this.clearHoveredLink(false);
     this.releasePrependAnchor();
     this.removeLoadOlderNode();
     this.removeLiveThinkingDetailNode();
@@ -863,8 +949,8 @@ export class TuiMainView {
       content,
       streaming,
       maxWidth,
-      onCtrlClickLink: this.callbacks.onCtrlClickLink,
-      onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
+      onCtrlClickLink: (displayText, url) => this.handleChildCtrlClickLink(displayText, url),
+      onHoverLinkChange: (link, ctrlActive) => this.handleChildHoverLinkChange(link, ctrlActive),
     });
   }
 
@@ -1000,8 +1086,8 @@ export class TuiMainView {
               theme,
               label: item.url,
               url: item.url,
-              onCtrlClick: this.callbacks.onCtrlClickLink,
-              onHoverChange: (link) => this.handleChildHoverLinkChange(link),
+              onCtrlClick: (displayText, url) => this.handleChildCtrlClickLink(displayText, url),
+              onHoverChange: (link, ctrlActive) => this.handleChildHoverLinkChange(link, ctrlActive),
             }),
           );
         }
@@ -1051,8 +1137,8 @@ export class TuiMainView {
             theme,
             label: item.url,
             url: item.url,
-            onCtrlClick: this.callbacks.onCtrlClickLink,
-            onHoverChange: (link) => this.handleChildHoverLinkChange(link),
+            onCtrlClick: (displayText, url) => this.handleChildCtrlClickLink(displayText, url),
+            onHoverChange: (link, ctrlActive) => this.handleChildHoverLinkChange(link, ctrlActive),
           }),
         );
       }
@@ -1146,8 +1232,8 @@ export class TuiMainView {
           expanded: toolDetailsExpanded,
           spinnerGlyph: computeSpinnerGlyph(elapsedMs, reducedMotion),
           maxWidth,
-          onCtrlClickLink: this.callbacks.onCtrlClickLink,
-          onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
+          onCtrlClickLink: (displayText, url) => this.handleChildCtrlClickLink(displayText, url),
+          onHoverLinkChange: (link, ctrlActive) => this.handleChildHoverLinkChange(link, ctrlActive),
         });
 
       case "notice": {
@@ -1212,11 +1298,11 @@ export class TuiMainView {
     this.lastRenderedNowMs = nowMs;
     this.autoscrollActive = state.autoscroll !== null;
     if (this.autoscrollActive) {
-      this.updateHoveredLink(null, false);
+      this.clearHoveredLink(false);
     }
 
     if (state.lifecycleStage === "booting" || state.lifecycleStage === "exiting") {
-      this.updateHoveredLink(null, false);
+      this.clearHoveredLink(false);
       this.lastOverlayLayoutSig = "";
       const stageElapsedMs = Math.max(0, nowMs - state.stageStartedAtMs);
       this.splashContainer.visible = true;
@@ -1275,7 +1361,7 @@ export class TuiMainView {
           : "main";
     if (nextSurface !== this.lastViewSurface) {
       this.lastViewSurface = nextSurface;
-      this.updateHoveredLink(null, false);
+      this.clearHoveredLink(false);
     }
 
     const wasMainHidden = !this.scrollBox.visible;
@@ -1600,8 +1686,9 @@ export class TuiMainView {
               spinnerGlyph,
               maxWidth,
               spinnerOnly: existing.toolStructureSignature === structureSig,
-              onCtrlClickLink: this.callbacks.onCtrlClickLink,
-              onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
+              onCtrlClickLink: (displayText, url) => this.handleChildCtrlClickLink(displayText, url),
+              onHoverLinkChange: (link, ctrlActive) =>
+                this.handleChildHoverLinkChange(link, ctrlActive),
             });
             existing.toolSignature = signature;
             existing.toolStructureSignature = structureSig;
@@ -1709,6 +1796,9 @@ export class TuiMainView {
     maxWidth: number,
   ): void {
     const toggledToolDetails = this.lastToolDetailsExpanded !== state.toolDetailsExpanded;
+    if (toggledToolDetails) {
+      this.clearHoveredLink(false);
+    }
     const allBlocks = buildRenderableMessageBlocks(state.messages, state.toolDetailsExpanded);
     if (
       state.hostReady &&
@@ -1901,8 +1991,9 @@ export class TuiMainView {
             spinnerGlyph,
             maxWidth,
             spinnerOnly: existing.toolStructureSignature === structureSig,
-            onCtrlClickLink: this.callbacks.onCtrlClickLink,
-            onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
+            onCtrlClickLink: (displayText, url) => this.handleChildCtrlClickLink(displayText, url),
+            onHoverLinkChange: (link, ctrlActive) =>
+              this.handleChildHoverLinkChange(link, ctrlActive),
           });
           existing.toolSignature = signature;
           existing.toolStructureSignature = structureSig;
@@ -2307,13 +2398,17 @@ export class TuiMainView {
 
     const rightWidth = estimateDisplayWidth(rightPlainText);
     const leftBudget = Math.max(8, footerInnerWidth - rightWidth - 2);
-    if (!vm.transientText && this.hoveredLink !== null && leftBudget > 0) {
+    if (
+      (!vm.transientText || vm.transientText === "已复制") &&
+      this.hoveredLink !== null &&
+      leftBudget > 0
+    ) {
       const preview = formatHoveredLinkFooterPreview(this.hoveredLink);
       const clippedPreview = truncateToDisplayColumns(preview.text, leftBudget);
       const previewSig = `${theme.id}|hover|${preview.tone}|${clippedPreview}`;
       if (this.lastFooterLeftSig !== previewSig) {
         updateTextNodeChunksIfChanged(this.footerLeftText, [
-          fg(preview.tone === "warning" ? theme.warning : theme.accent)(clippedPreview),
+          bold(fg(preview.tone === "warning" ? theme.warning : theme.accent)(clippedPreview)),
         ]);
         this.lastFooterLeftSig = previewSig;
       }
@@ -2385,9 +2480,10 @@ export class TuiMainView {
       : "";
     if (nextOverlayLayoutSig !== this.lastOverlayLayoutSig) {
       this.lastOverlayLayoutSig = nextOverlayLayoutSig;
-      this.updateHoveredLink(null, true);
+      this.clearHoveredLink(true);
     }
     if (this.overlayNode) {
+      this.clearHoveredLink(true);
       this.renderer.root.remove(this.overlayNode);
       this.overlayNode.destroyRecursively();
       this.overlayNode = null;
@@ -2401,9 +2497,11 @@ export class TuiMainView {
       terminalWidth: this.renderer.terminalWidth,
       terminalHeight: this.renderer.terminalHeight,
       callbacks: {
-        onCtrlClickLink: this.callbacks.onCtrlClickLink,
-        onHoverLinkChange: (link) => this.handleChildHoverLinkChange(link),
-        onBackdropMouseMove: () => this.handleOverlayBackdropMouseMove(),
+        onCtrlClickLink: (displayText, url) => this.handleChildCtrlClickLink(displayText, url),
+        onHoverLinkChange: (link, ctrlActive) => this.handleChildHoverLinkChange(link, ctrlActive),
+        onBackdropMouseMove: (ctrlActive) => this.handleOverlayBackdropMouseMove(ctrlActive),
+        onBackdropMouseDown: (ctrlActive) => this.handleOverlayBackdropMouseDown(ctrlActive),
+        onBackdropMouseScroll: (ctrlActive) => this.handleOverlayBackdropMouseScroll(ctrlActive),
       },
     });
     if (this.overlayNode) {
@@ -2433,8 +2531,10 @@ export class TuiMainView {
   }
 
   destroy(): void {
+    this.pointerLink = null;
+    this.pointerLinkTouchedThisMove = false;
+    this.ctrlPressed = false;
     this.hoveredLink = null;
-    this.hoveredLinkTouchedThisMove = false;
     this.setMousePointerIfNeeded("default");
     this.destroyed = true;
     this.renderer.removePostProcessFn(this.editorImePostProcess);

@@ -21,7 +21,7 @@ import type { TuiHoveredLink } from "../ui/primitives.ts";
 
 export interface MindDocViewCallbacks {
   readonly onCtrlClickLink: (displayText: string, url: string) => void;
-  readonly onHoverLinkChange?: (link: TuiHoveredLink | null) => void;
+  readonly onHoverLinkChange?: (link: TuiHoveredLink | null, ctrlActive?: boolean) => void;
   readonly onEditorContentChange: () => void;
 }
 
@@ -255,6 +255,7 @@ export class MindDocView {
     }
 
     if (doc.mode === "editing") {
+      this.callbacks.onHoverLinkChange?.(null);
       this.readScrollBox.visible = false;
       this.editEditor.visible = true;
       return;
@@ -332,17 +333,20 @@ export class MindDocView {
 
   scrollByLines(delta: number): void {
     if (!this.readScrollBox.visible) return;
+    this.callbacks.onHoverLinkChange?.(null);
     this.readScrollBox.scrollBy(delta);
   }
 
   scrollByPage(direction: "up" | "down"): void {
     if (!this.readScrollBox.visible) return;
+    this.callbacks.onHoverLinkChange?.(null);
     const step = Math.max(3, Math.floor(this.readScrollBox.height * 0.8));
     this.readScrollBox.scrollBy(direction === "up" ? -step : step);
   }
 
   scrollToEdge(edge: "top" | "bottom"): void {
     if (!this.readScrollBox.visible) return;
+    this.callbacks.onHoverLinkChange?.(null);
     if (edge === "top") {
       this.readScrollBox.scrollTo(0);
     } else {

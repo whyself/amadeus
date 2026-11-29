@@ -252,6 +252,124 @@ function extractUsageSubcommands(usage?: string): readonly SlashArgOption[] {
   }
   return out;
 }
+
+function isCtrlModifierKeyName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower === "control" ||
+    lower === "ctrl" ||
+    lower === "leftctrl" ||
+    lower === "rightctrl" ||
+    lower === "leftcontrol" ||
+    lower === "rightcontrol"
+  );
+}
+
+function isStandaloneCtrlPress(key: KeyEvent): boolean {
+  if (isCtrlModifierKeyName(key.name)) return true;
+  return key.ctrl && key.name.trim().length === 0;
+}
+
+const RECENT_AUTO_COPY_GUARD_MS = 2_500;
+const EMPTY_SELECTION_CLEAR_DELAY_MS = 550;
+
+function isCtrlLeftMouseButtonCode(buttonCode: number): boolean {
+  return (buttonCode & (3 | 32 | 64 | 128)) === 0 && (buttonCode & 16) !== 0;
+}
+
+function scanChunkForCtrlLeftMouseDown(
+  carry: string,
+  chunkText: string,
+): { readonly matched: boolean; readonly nextCarry: string } {
+  const combined = carry.length > 0 ? `${carry}${chunkText}` : chunkText;
+  let matched = false;
+  let i = 0;
+  let trailingStart = combined.length;
+
+  while (i < combined.length) {
+    if (combined.charCodeAt(i) !== 0x1b) {
+      i += 1;
+      continue;
+    }
+    if (i + 1 >= combined.length) {
+      trailingStart = i;
+      break;
+    }
+    if (combined.charCodeAt(i + 1) !== 0x5b) {
+      i += 1;
+      continue;
+    }
+    if (i + 2 >= combined.length) {
+      trailingStart = i;
+      break;
+    }
+    const kindCode = combined.charCodeAt(i + 2);
+    if (kindCode === 0x3c) {
+      let j = i + 3;
+      let valid = true;
+      let complete = false;
+      while (j < combined.length) {
+        const ch = combined.charCodeAt(j);
+        if (ch === 0x4d || ch === 0x6d) {
+          complete = true;
+          break;
+        }
+        if ((ch >= 0x30 && ch <= 0x39) || ch === 0x3b) {
+          j += 1;
+          continue;
+        }
+        valid = false;
+        break;
+      }
+      if (!valid) {
+        i += 2;
+        continue;
+      }
+      if (!complete) {
+        trailingStart = i;
+        break;
+      }
+      if (combined.charCodeAt(j) === 0x4d) {
+        const body = combined.slice(i + 3, j);
+        const parts = body.split(";");
+        if (parts.length === 3) {
+          const cb = Number(parts[0]);
+          const cx = Number(parts[1]);
+          const cy = Number(parts[2]);
+          if (
+            Number.isInteger(cb) &&
+            Number.isInteger(cx) &&
+            Number.isInteger(cy) &&
+            cb >= 0 &&
+            isCtrlLeftMouseButtonCode(cb)
+          ) {
+            matched = true;
+          }
+        }
+      }
+      i = j + 1;
+      continue;
+    }
+    if (kindCode === 0x4d) {
+      if (i + 5 >= combined.length) {
+        trailingStart = i;
+        break;
+      }
+      const cb = combined.charCodeAt(i + 3) - 32;
+      if (cb >= 0 && isCtrlLeftMouseButtonCode(cb)) {
+        matched = true;
+      }
+      i += 6;
+      continue;
+    }
+    i += 2;
+  }
+
+  const rawCarry = trailingStart < combined.length ? combined.slice(trailingStart) : "";
+  const nextCarry = rawCarry.length <= 24 ? rawCarry : "";
+  return { matched, nextCarry };
+}
+
 export class TuiController {
   private readonly renderer: CliRenderer;
   private readonly host: SessionHost;
@@ -282,6 +400,10 @@ export class TuiController {
   private stopAnimTimer: (() => void) | null = null;
   private stopBootTimer: (() => void) | null = null;
   private stopExitAnimTimer: (() => void) | null = null;
+  private stopDeferredSelectionClearTimer: (() => void) | null = null;
+  private recentAutoCopiedText: string | null = null;
+  private recentAutoCopiedUntilMs: number | null = null;
+  private stdinMouseCarry = "";
   private resolveExitAnim: (() => void) | null = null;
   private exitInProgress = false;
   private lastAttentionKey = "";
@@ -289,6 +411,7 @@ export class TuiController {
   private drainingQueue = false;
   private mindSyncEventCount = 0;
   private mindOverlayRefreshSeq = 0;
+  private readonly stdinDataPreHandler: (chunk: string | Buffer) => void;
   private readonly keyHandler: (key: KeyEvent) => void;
   private readonly keyReleaseHandler: (key: KeyEvent) => void;
   private readonly selectionHandler: (selection: Selection) => void;
@@ -324,6 +447,7 @@ export class TuiController {
 
     this.view = new TuiMainView(this.renderer, this.state.themeId, {
       onEditorContentChange: () => {
+        this.clearRecentAutoCopyGuard();
         void this.handleEditorContentChange();
       },
       onEditorCursorChange: () => {
@@ -332,6 +456,7 @@ export class TuiController {
         }
       },
       onEditorPaste: (event) => {
+        this.clearRecentAutoCopyGuard();
         this.handleEditorPaste(event);
       },
       onCtrlClickLink: (displayText, url) => {
@@ -400,6 +525,7 @@ export class TuiController {
         }
       },
       onMindDocEditorContentChange: () => {
+        this.clearRecentAutoCopyGuard();
         this.mindDocController.handleEditorContentChange();
       },
       onSyncTerminalThemeColors: (fgHex, bgHex) => {
@@ -456,22 +582,23 @@ export class TuiController {
       isDisposed: () => this.disposed,
     });
 
+    this.stdinDataPreHandler = (chunk: string | Buffer) => {
+      if (this.disposed) return;
+      const text = typeof chunk === "string" ? chunk : chunk.toString("latin1");
+      const scanned = scanChunkForCtrlLeftMouseDown(this.stdinMouseCarry, text);
+      this.stdinMouseCarry = scanned.nextCarry;
+      if (scanned.matched && this.renderer.hasSelection) {
+        this.cancelDeferredSelectionClear();
+        this.renderer.clearSelection();
+      }
+    };
     this.keyHandler = (key: KeyEvent) => {
       this.handleGlobalKeyPress(key);
     };
     this.keyReleaseHandler = (key: KeyEvent) => {
       if (this.disposed) return;
-      const name = key.name.toLowerCase();
-      if (
-        name === "control" ||
-        name === "ctrl" ||
-        name === "leftctrl" ||
-        name === "rightctrl" ||
-        name === "leftcontrol" ||
-        name === "rightcontrol" ||
-        !key.ctrl
-      ) {
-        this.view.clearHoveredLink();
+      if (isCtrlModifierKeyName(key.name) || !key.ctrl) {
+        this.view.setCtrlPressed(false);
       }
     };
     this.selectionHandler = (selection: Selection) => {
@@ -525,6 +652,7 @@ export class TuiController {
     const resolvedTheme = getTuiTheme(resolvedThemeId);
     this.platform.syncTerminalThemeColors?.(resolvedTheme.ink, resolvedTheme.canvas);
 
+    this.renderer.stdin?.prependListener?.("data", this.stdinDataPreHandler);
     this.renderer.keyInput.on("keypress", this.keyHandler);
     this.renderer.keyInput.on("keyrelease", this.keyReleaseHandler);
     this.renderer.on("selection", this.selectionHandler);
@@ -611,8 +739,12 @@ export class TuiController {
     } catch (error) {
       this.stopBootTimer?.();
       this.stopBootTimer = null;
+      this.cancelDeferredSelectionClear();
+      this.clearRecentAutoCopyGuard();
       this.stopAnimTimer?.();
       this.stopAnimTimer = null;
+      this.renderer.stdin?.off?.("data", this.stdinDataPreHandler);
+      this.stdinMouseCarry = "";
       this.renderer.keyInput.off("keypress", this.keyHandler);
       this.renderer.keyInput.off("keyrelease", this.keyReleaseHandler);
       this.renderer.off("selection", this.selectionHandler);
@@ -652,6 +784,10 @@ export class TuiController {
     this.skipExitAnimation();
     this.stopBootTimer?.();
     this.stopBootTimer = null;
+    this.cancelDeferredSelectionClear();
+    this.clearRecentAutoCopyGuard();
+    this.renderer.stdin?.off?.("data", this.stdinDataPreHandler);
+    this.stdinMouseCarry = "";
     this.renderer.keyInput.off("keypress", this.keyHandler);
     this.renderer.keyInput.off("keyrelease", this.keyReleaseHandler);
     this.renderer.off("selection", this.selectionHandler);
@@ -1019,7 +1155,42 @@ export class TuiController {
     return "";
   }
 
+  private clearRecentAutoCopyGuard(): void {
+    this.recentAutoCopiedText = null;
+    this.recentAutoCopiedUntilMs = null;
+  }
+
+  private getRecentAutoCopiedText(nowMs: number): string {
+    if (
+      this.recentAutoCopiedText !== null &&
+      this.recentAutoCopiedUntilMs !== null &&
+      nowMs < this.recentAutoCopiedUntilMs
+    ) {
+      return this.recentAutoCopiedText;
+    }
+    this.clearRecentAutoCopyGuard();
+    return "";
+  }
+
+  private cancelDeferredSelectionClear(): void {
+    this.stopDeferredSelectionClearTimer?.();
+    this.stopDeferredSelectionClearTimer = null;
+  }
+
+  private scheduleDeferredSelectionClear(targetSelection: Selection): void {
+    this.cancelDeferredSelectionClear();
+    this.stopDeferredSelectionClearTimer = this.clock.setTimeout(() => {
+      this.stopDeferredSelectionClearTimer = null;
+      if (this.disposed) return;
+      if (this.renderer.getSelection() === targetSelection && !targetSelection.isDragging) {
+        this.renderer.clearSelection();
+        this.renderer.requestRender();
+      }
+    }, EMPTY_SELECTION_CLEAR_DELAY_MS);
+  }
+
   private clearAllSelections(): void {
+    this.cancelDeferredSelectionClear();
     if (this.renderer.hasSelection) {
       this.renderer.clearSelection();
     }
@@ -1043,8 +1214,26 @@ export class TuiController {
 
   private async handleMouseSelectionFinished(selection: Selection): Promise<void> {
     if (this.disposed) return;
+    this.cancelDeferredSelectionClear();
     const text = selection?.getSelectedText() ?? "";
-    if (text.length === 0) return;
+    if (text.length === 0) {
+      this.clearRecentAutoCopyGuard();
+      this.scheduleDeferredSelectionClear(selection);
+      return;
+    }
+    this.view.clearHoveredLink();
+    const shouldDeferClearForTripleClick =
+      selection.behavior === "word" &&
+      selection.anchor.x === selection.focus.x &&
+      selection.anchor.y === selection.focus.y;
+    if (shouldDeferClearForTripleClick) {
+      this.scheduleDeferredSelectionClear(selection);
+    } else if (this.renderer.hasSelection) {
+      this.renderer.clearSelection();
+      this.renderer.requestRender();
+    }
+    this.recentAutoCopiedText = text;
+    this.recentAutoCopiedUntilMs = this.clock.now() + RECENT_AUTO_COPY_GUARD_MS;
     const copied = await this.copyTextToClipboard(text);
     if (copied && !this.disposed) {
       this.setTransientNote("已复制", 1800);
@@ -1070,14 +1259,28 @@ export class TuiController {
 
   private handleGlobalKeyPress(key: KeyEvent): void {
     if (this.disposed) return;
+    if (isStandaloneCtrlPress(key)) {
+      key.preventDefault();
+      key.stopPropagation();
+      this.view.setCtrlPressed(true);
+      return;
+    }
     if (!key.ctrl) {
-      this.view.clearHoveredLink();
+      this.view.setCtrlPressed(false);
+    }
+    const nowMs = this.clock.now();
+    const isCtrlC = key.ctrl && key.name.toLowerCase() === "c";
+    const activeSelectionText = this.getActiveSelectionText();
+    const recentCopiedText =
+      isCtrlC && activeSelectionText.length === 0 ? this.getRecentAutoCopiedText(nowMs) : "";
+    if (!isCtrlC) {
+      this.clearRecentAutoCopyGuard();
     }
     const editor = this.view.editor;
     const cursor = editor.logicalCursor;
     const lineCount = Math.max(1, editor.lineCount);
     const plainText = editor.plainText;
-    const hasSelection = this.getActiveSelectionText().length > 0;
+    const hasSelection = activeSelectionText.length > 0 || recentCopiedText.length > 0;
     const hasFoldedPasteBeforeCursor =
       this.state.foldedPastes.length > 0 &&
       findFoldedPasteAtBackspace(
@@ -1103,7 +1306,7 @@ export class TuiController {
         cursorAtStart: cursor.row === 0 && cursor.col === 0,
         cursorAtFirstLine: cursor.row === 0,
         cursorAtLastLine: cursor.row >= lineCount - 1,
-        nowMs: this.clock.now(),
+        nowMs,
         hasSelection,
         hasFoldedPasteBeforeCursor,
         herdrUploadingHead,
@@ -1126,7 +1329,8 @@ export class TuiController {
         return;
 
       case "copy_selection": {
-        const text = this.getActiveSelectionText();
+        const text = activeSelectionText.length > 0 ? activeSelectionText : recentCopiedText;
+        this.clearRecentAutoCopyGuard();
         this.clearAllSelections();
         this.renderNow();
         if (text.length > 0) {
@@ -1140,6 +1344,7 @@ export class TuiController {
       }
 
       case "clear_selection":
+        this.clearRecentAutoCopyGuard();
         this.clearAllSelections();
         this.renderNow();
         return;
@@ -2595,6 +2800,17 @@ export class TuiController {
   }
 
   private async handleCtrlClickLink(displayText: string, rawUrl: string): Promise<void> {
+    this.clearRecentAutoCopyGuard();
+    const currentSelection = this.renderer.getSelection();
+    if (
+      currentSelection &&
+      !currentSelection.isDragging &&
+      currentSelection.getSelectedText().length === 0
+    ) {
+      this.cancelDeferredSelectionClear();
+      this.renderer.clearSelection();
+      this.renderer.requestRender();
+    }
     const validated = validateOpenableUrl(rawUrl);
     if (!validated.ok || !validated.normalizedUrl) {
       this.setTransientNote(`拒绝打开链接：${validated.reason ?? "不安全链接"}`, 3000);

@@ -45,7 +45,7 @@ import type { RenderableMessageBlock, TuiHoveredLink } from "../ui/primitives.ts
 
 export interface HerdrSessionViewCallbacks {
   readonly onCtrlClickLink: (displayText: string, url: string) => void;
-  readonly onHoverLinkChange?: (link: TuiHoveredLink | null) => void;
+  readonly onHoverLinkChange?: (link: TuiHoveredLink | null, ctrlActive?: boolean) => void;
   readonly onScrollPinnedChange: (pinned: boolean) => void;
   readonly onRequestLoadOlder: () => void;
   readonly onRequestFocusWindow: () => void;
@@ -594,6 +594,8 @@ export class HerdrSessionView {
     if (switchedTarget) {
       this.clearAllNodes();
       this.activeAddress = session.queueKey;
+    } else if (toggledToolDetails) {
+      this.callbacks.onHoverLinkChange?.(null);
     }
 
     if (maxWidth !== this.lastProseWidth) {

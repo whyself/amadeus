@@ -26,8 +26,10 @@ import { renderModelPanelBody } from "./panels/model-panel.ts";
 
 export interface OverlayViewCallbacks {
   readonly onCtrlClickLink: (displayText: string, url: string) => void;
-  readonly onHoverLinkChange?: (link: TuiHoveredLink | null) => void;
-  readonly onBackdropMouseMove?: () => void;
+  readonly onHoverLinkChange?: (link: TuiHoveredLink | null, ctrlActive?: boolean) => void;
+  readonly onBackdropMouseMove?: (ctrlActive?: boolean) => void;
+  readonly onBackdropMouseDown?: (ctrlActive: boolean) => void;
+  readonly onBackdropMouseScroll?: (ctrlActive: boolean) => void;
 }
 
 const OVERLAY_TITLES: Readonly<Record<TuiOverlayKind, string>> = {
@@ -770,12 +772,20 @@ export function buildOverlayRenderable(params: {
 
   backdrop.onMouseDown = (event: MouseEvent) => {
     event.stopPropagation();
+    callbacks.onBackdropMouseDown?.(event.modifiers.ctrl);
   };
-  backdrop.onMouseMove = () => {
+  backdrop.onMouseOver = () => {
     callbacks.onBackdropMouseMove?.();
+  };
+  backdrop.onMouseMove = (event: MouseEvent) => {
+    callbacks.onBackdropMouseMove?.(event.modifiers.ctrl);
   };
   backdrop.onMouseOut = () => {
     callbacks.onHoverLinkChange?.(null);
+  };
+  backdrop.onMouseScroll = (event: MouseEvent) => {
+    event.stopPropagation();
+    callbacks.onBackdropMouseScroll?.(event.modifiers.ctrl);
   };
 
   return backdrop;

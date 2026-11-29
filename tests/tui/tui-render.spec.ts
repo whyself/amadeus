@@ -1241,31 +1241,36 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       expect(targetRow).toBeGreaterThanOrEqual(0);
       const startCol = lines[targetRow]?.indexOf("COPY_TARGET") ?? 2;
 
+      await testSetup.mockInput.typeText("keep-draft");
+      await flushMicrotasks();
+
       await testSetup.mockMouse.drag(startCol, targetRow, startCol + 16, targetRow);
       await flushMicrotasks(30);
       await testSetup.renderOnce();
       expect(mockPlat.copiedTexts.length).toBeGreaterThanOrEqual(1);
       expect(mockPlat.copiedTexts.at(-1)).toContain("COPY_TARGET");
       expect(testSetup.captureCharFrame()).toContain("已复制");
-      expect(testSetup.renderer.hasSelection).toBe(true);
+      expect(testSetup.renderer.hasSelection).toBe(false);
 
-      await testSetup.mockInput.typeText("keep-draft");
-      await flushMicrotasks();
+      const copiedCountBeforeCtrlC = mockPlat.copiedTexts.length;
       testSetup.mockInput.pressKey("c", { ctrl: true });
       await flushMicrotasks(30);
       await testSetup.renderOnce();
       expect(testSetup.renderer.hasSelection).toBe(false);
+      expect(mockPlat.copiedTexts.length).toBe(copiedCountBeforeCtrlC + 1);
       expect(testSetup.captureCharFrame()).toContain("keep-draft");
 
       await testSetup.mockMouse.drag(startCol, targetRow, startCol + 10, targetRow);
       await flushMicrotasks(20);
-      expect(testSetup.renderer.hasSelection).toBe(true);
+      expect(testSetup.renderer.hasSelection).toBe(false);
       testSetup.mockInput.pressEscape();
       await flushMicrotasks(80);
       expect(testSetup.renderer.hasSelection).toBe(false);
 
       testSetup.mockInput.pressKey("c", { ctrl: true });
       await flushMicrotasks();
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).not.toContain("keep-draft");
       await testSetup.mockInput.typeText("/copy");
       testSetup.mockInput.pressEnter();
       await flushMicrotasks(30);
@@ -4412,6 +4417,405 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
     } finally {
       await appNoChannel.dispose();
       setupNoChannel.renderer.destroy();
+    }
+  });
+
+  test("选区与 Ctrl+Click 零冲突且先停鼠标再按 Ctrl 立即激活预览与指针（覆盖网页链接、本机文件链接、MCP 弹窗与无 keyrelease 兜底）", async () => {
+    const testSetup = await createTestRenderer({ width: 110, height: 26, exitOnCtrlC: false });
+    const pointerCalls: string[] = [];
+    const origSetMousePointer = testSetup.renderer.setMousePointer.bind(testSetup.renderer);
+    testSetup.renderer.setMousePointer = (style) => {
+      pointerCalls.push(style);
+      origSetMousePointer(style);
+    };
+
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    host.history = [
+      {
+        id: "m-ctrl-link-regression",
+        seq: 1,
+        parentId: null,
+        ts: "2026-11-29T00:00:00.000Z",
+        type: "assistant_message",
+        content:
+          "SELECTED_SNIPPET_ALPHA 与 普通尾段\n\n查阅网页 [官方文档](https://docs.example.dev/guide) 与截图 ![本地预览图](C:\\Users\\11588\\Desktop\\report_preview.png)",
+        stopReason: "stop",
+      },
+    ];
+    const { preferencesStore, historyStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    const findTextCoord = (frame: string, needle: string): { readonly x: number; readonly y: number } => {
+      const lines = frame.split("\n");
+      for (let y = 0; y < lines.length; y++) {
+        const line = lines[y] ?? "";
+        const idx = line.indexOf(needle);
+        if (idx >= 0) {
+          let x = 0;
+          for (const ch of line.slice(0, idx)) {
+            x += (ch.codePointAt(0) ?? 0) > 0xff ? 2 : 1;
+          }
+          return { x, y };
+        }
+      }
+      throw new Error(`Text not found in frame: ${needle}`);
+    };
+
+    const makeCtrlKeyEvent = (
+      name: string,
+      eventType: "press" | "release",
+      ctrl: boolean,
+    ): KeyEvent =>
+      ({
+        name,
+        ctrl,
+        meta: false,
+        shift: false,
+        option: false,
+        sequence: "",
+        raw: "",
+        eventType,
+        source: "kitty",
+        number: false,
+        defaultPrevented: false,
+        propagationStopped: false,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      }) as KeyEvent;
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+      const frame = testSetup.captureCharFrame();
+      const snippetCoord = findTextCoord(frame, "SELECTED_SNIPPET_ALPHA");
+      const webLinkCoord = findTextCoord(frame, "官方文档");
+      const localLinkCoord = findTextCoord(frame, "本地预览图");
+      const tailCoord = findTextCoord(frame, "普通尾段");
+
+      await testSetup.mockMouse.drag(
+        snippetCoord.x,
+        snippetCoord.y,
+        snippetCoord.x + 16,
+        snippetCoord.y,
+      );
+      await flushMicrotasks(25);
+      await testSetup.renderOnce();
+      expect(testSetup.renderer.hasSelection).toBe(false);
+      expect(mockPlat.copiedTexts.length).toBe(1);
+      const copiedAfterFirstDrag = mockPlat.copiedTexts[0] ?? "";
+      expect(copiedAfterFirstDrag).toContain("SELECTED_SNIPPET");
+
+      await testSetup.mockMouse.click(webLinkCoord.x + 1, webLinkCoord.y, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(25);
+      expect(mockPlat.openedUrls).toEqual(["https://docs.example.dev/guide"]);
+      expect(testSetup.renderer.hasSelection).toBe(false);
+      expect(mockPlat.copiedTexts.length).toBe(1);
+      expect(mockPlat.copiedTexts[0]).toBe(copiedAfterFirstDrag);
+
+      await testSetup.mockMouse.drag(
+        snippetCoord.x,
+        snippetCoord.y,
+        snippetCoord.x + 16,
+        snippetCoord.y,
+      );
+      await flushMicrotasks(25);
+      expect(testSetup.renderer.hasSelection).toBe(false);
+      const copiedCountBeforeDirectLocal = mockPlat.copiedTexts.length;
+      const copiedSnapshotBeforeDirectLocal = mockPlat.copiedTexts.at(-1);
+
+      await testSetup.mockMouse.click(localLinkCoord.x + 1, localLinkCoord.y, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(25);
+      expect(mockPlat.openedUrls).toEqual([
+        "https://docs.example.dev/guide",
+        "file:///C:/Users/11588/Desktop/report_preview.png",
+      ]);
+      expect(testSetup.renderer.hasSelection).toBe(false);
+      expect(mockPlat.copiedTexts.length).toBe(copiedCountBeforeDirectLocal);
+      expect(mockPlat.copiedTexts.at(-1)).toBe(copiedSnapshotBeforeDirectLocal);
+
+      await testSetup.mockInput.typeText("draft-safe");
+      await flushMicrotasks(20);
+      await testSetup.mockMouse.drag(
+        snippetCoord.x,
+        snippetCoord.y,
+        snippetCoord.x + 16,
+        snippetCoord.y,
+      );
+      await flushMicrotasks(25);
+      await testSetup.renderOnce();
+      expect(testSetup.renderer.hasSelection).toBe(false);
+      const copiedCountBeforeHoverCtrlC = mockPlat.copiedTexts.length;
+      const copiedSnapshotBeforeHoverCtrlC = mockPlat.copiedTexts.at(-1);
+
+      await testSetup.mockMouse.moveTo(webLinkCoord.x + 1, webLinkCoord.y);
+      testSetup.renderer.keyInput.emit("keypress", makeCtrlKeyEvent("leftctrl", "press", true));
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+      testSetup.mockInput.pressKey("c", { ctrl: true });
+      await flushMicrotasks(25);
+      await testSetup.renderOnce();
+      expect(app.getState().exitArmedUntilMs).toBeNull();
+      expect(mockPlat.copiedTexts.length).toBe(copiedCountBeforeHoverCtrlC + 1);
+      expect(mockPlat.copiedTexts.at(-1)).toBe(copiedSnapshotBeforeHoverCtrlC);
+      expect(testSetup.captureCharFrame()).toContain("draft-safe");
+      testSetup.renderer.keyInput.emit(
+        "keyrelease",
+        makeCtrlKeyEvent("leftctrl", "release", false),
+      );
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+      testSetup.mockInput.pressKey("c", { ctrl: true });
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).not.toContain("draft-safe");
+
+      await testSetup.mockMouse.click(tailCoord.x, tailCoord.y, MouseButtons.LEFT);
+      await flushMicrotasks(25);
+      expect(testSetup.renderer.hasSelection).toBe(true);
+      expect(testSetup.renderer.getSelection()?.getSelectedText() ?? "").toBe("");
+
+      clock.advance(600);
+      await flushMicrotasks(20);
+      expect(testSetup.renderer.hasSelection).toBe(false);
+
+      const copiedCountBeforeDirectSingleClick = mockPlat.copiedTexts.length;
+      const openedCountBeforeDirectSingleClick = mockPlat.openedUrls.length;
+      await testSetup.mockMouse.click(tailCoord.x, tailCoord.y, MouseButtons.LEFT);
+      await flushMicrotasks(20);
+      expect(testSetup.renderer.hasSelection).toBe(true);
+      await testSetup.mockMouse.click(webLinkCoord.x + 1, webLinkCoord.y, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(25);
+      expect(mockPlat.openedUrls.length).toBe(openedCountBeforeDirectSingleClick + 1);
+      expect(mockPlat.openedUrls.at(-1)).toBe("https://docs.example.dev/guide");
+      expect(testSetup.renderer.hasSelection).toBe(false);
+      expect(mockPlat.copiedTexts.length).toBe(copiedCountBeforeDirectSingleClick);
+
+      const copiedCountBeforeMultiClick = mockPlat.copiedTexts.length;
+      await testSetup.mockMouse.click(snippetCoord.x + 2, snippetCoord.y, MouseButtons.LEFT);
+      await testSetup.mockMouse.click(snippetCoord.x + 2, snippetCoord.y, MouseButtons.LEFT);
+      await flushMicrotasks(25);
+      expect(mockPlat.copiedTexts.length).toBe(copiedCountBeforeMultiClick + 1);
+      expect(mockPlat.copiedTexts.at(-1)).toBe("SELECTED_SNIPPET_ALPHA");
+
+      await testSetup.mockMouse.click(snippetCoord.x + 2, snippetCoord.y, MouseButtons.LEFT);
+      await flushMicrotasks(25);
+      expect(mockPlat.copiedTexts.length).toBe(copiedCountBeforeMultiClick + 2);
+      expect(mockPlat.copiedTexts.at(-1)).toContain("SELECTED_SNIPPET_ALPHA");
+      expect(mockPlat.copiedTexts.at(-1)).toContain("普通尾段");
+      expect(testSetup.renderer.hasSelection).toBe(false);
+
+      await testSetup.mockMouse.click(snippetCoord.x + 2, snippetCoord.y, MouseButtons.LEFT);
+      await testSetup.mockMouse.click(snippetCoord.x + 2, snippetCoord.y, MouseButtons.LEFT);
+      await flushMicrotasks(25);
+      expect(testSetup.renderer.hasSelection).toBe(true);
+      const copiedCountAfterWordSelect = mockPlat.copiedTexts.length;
+      const copiedWordSnapshot = mockPlat.copiedTexts.at(-1);
+      const openedCountBeforeWordCtrlClick = mockPlat.openedUrls.length;
+      await testSetup.mockMouse.click(localLinkCoord.x + 1, localLinkCoord.y, MouseButtons.LEFT, {
+        modifiers: { ctrl: true },
+      });
+      await flushMicrotasks(25);
+      expect(mockPlat.openedUrls.length).toBe(openedCountBeforeWordCtrlClick + 1);
+      expect(mockPlat.openedUrls.at(-1)).toBe("file:///C:/Users/11588/Desktop/report_preview.png");
+      expect(testSetup.renderer.hasSelection).toBe(false);
+      expect(mockPlat.copiedTexts.length).toBe(copiedCountAfterWordSelect);
+      expect(mockPlat.copiedTexts.at(-1)).toBe(copiedWordSnapshot);
+
+      await testSetup.mockMouse.click(tailCoord.x, tailCoord.y, MouseButtons.LEFT);
+      await flushMicrotasks(20);
+      expect(testSetup.renderer.hasSelection).toBe(true);
+      const openedCountBeforeSplitChunk = mockPlat.openedUrls.length;
+      const splitDownSeq = `\x1b[<16;${webLinkCoord.x + 2};${webLinkCoord.y + 1}M`;
+      const splitUpSeq = `\x1b[<16;${webLinkCoord.x + 2};${webLinkCoord.y + 1}m`;
+      testSetup.renderer.stdin.emit("data", Buffer.from(splitDownSeq.slice(0, 5)));
+      testSetup.renderer.stdin.emit("data", Buffer.from(splitDownSeq.slice(5) + splitUpSeq));
+      await flushMicrotasks(25);
+      expect(mockPlat.openedUrls.length).toBe(openedCountBeforeSplitChunk + 1);
+      expect(mockPlat.openedUrls.at(-1)).toBe("https://docs.example.dev/guide");
+      expect(testSetup.renderer.hasSelection).toBe(false);
+
+      await testSetup.mockMouse.moveTo(localLinkCoord.x + 1, localLinkCoord.y);
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+
+      testSetup.renderer.keyInput.emit("keypress", makeCtrlKeyEvent("leftctrl", "press", true));
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+      expect(testSetup.captureCharFrame()).toContain(
+        "↗ Ctrl+点击打开 C:\\Users\\11588\\Desktop\\report_preview.png",
+      );
+
+      testSetup.renderer.keyInput.emit(
+        "keyrelease",
+        makeCtrlKeyEvent("leftctrl", "release", false),
+      );
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+      clock.advance(2_600);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("amadeus · claude-sonnet-4");
+
+      testSetup.renderer.keyInput.emit("keypress", makeCtrlKeyEvent("rightctrl", "press", false));
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+      expect(testSetup.captureCharFrame()).toContain(
+        "↗ Ctrl+点击打开 C:\\Users\\11588\\Desktop\\report_preview.png",
+      );
+
+      await testSetup.mockInput.typeText("a");
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+      expect(testSetup.captureCharFrame()).toContain("amadeus · claude-sonnet-4");
+      testSetup.mockInput.pressKey("c", { ctrl: true });
+      await flushMicrotasks(20);
+
+      await testSetup.mockMouse.moveTo(webLinkCoord.x + 1, webLinkCoord.y);
+      testSetup.renderer.keyInput.emit("keypress", makeCtrlKeyEvent("control", "press", true));
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+      expect(testSetup.captureCharFrame()).toContain(
+        "↗ Ctrl+点击打开 https://docs.example.dev/guide",
+      );
+
+      await testSetup.mockMouse.moveTo(tailCoord.x, tailCoord.y);
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+      expect(testSetup.captureCharFrame()).toContain("amadeus · claude-sonnet-4");
+
+      await app.openOverlay("mcp");
+      app.pushMcpAuthPrompt({
+        serverId: "github",
+        verificationUrl: "https://github.com/login/device",
+        userCode: "WXYZ-5678",
+        expiresAtMs: clock.now() + 30_000,
+      });
+      await testSetup.renderOnce();
+      const mcpFrame = testSetup.captureCharFrame();
+      const mcpLinkCoord = findTextCoord(mcpFrame, "https://github.com/login/device");
+      const mcpTitleCoord = findTextCoord(mcpFrame, "授权引导");
+
+      await testSetup.mockMouse.moveTo(mcpLinkCoord.x + 2, mcpLinkCoord.y);
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+
+      testSetup.renderer.keyInput.emit("keypress", makeCtrlKeyEvent("leftctrl", "press", true));
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+      expect(testSetup.captureCharFrame()).toContain(
+        "↗ Ctrl+点击打开 https://github.com/login/device",
+      );
+
+      await testSetup.mockMouse.click(mcpTitleCoord.x, mcpTitleCoord.y, MouseButtons.LEFT);
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+      expect(testSetup.captureCharFrame()).toContain("amadeus · claude-sonnet-4");
+
+      await testSetup.mockMouse.moveTo(mcpLinkCoord.x + 2, mcpLinkCoord.y);
+      testSetup.renderer.keyInput.emit("keypress", makeCtrlKeyEvent("leftctrl", "press", true));
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+
+      await testSetup.mockMouse.scroll(mcpLinkCoord.x + 2, mcpLinkCoord.y, "down");
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+      expect(testSetup.captureCharFrame()).toContain("amadeus · claude-sonnet-4");
+
+      await testSetup.mockMouse.moveTo(mcpLinkCoord.x + 2, mcpLinkCoord.y);
+      testSetup.renderer.keyInput.emit("keypress", makeCtrlKeyEvent("leftctrl", "press", true));
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+      expect(testSetup.captureCharFrame()).toContain(
+        "↗ Ctrl+点击打开 https://github.com/login/device",
+      );
+
+      app.pushMcpAuthPrompt({
+        serverId: "github",
+        verificationUrl: "https://github.com/login/device",
+        userCode: "WXYZ-5678",
+        expiresAtMs: clock.now() + 29_000,
+      });
+      await testSetup.renderOnce();
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+      expect(testSetup.captureCharFrame()).toContain(
+        "↗ Ctrl+点击打开 https://github.com/login/device",
+      );
+
+      testSetup.renderer.keyInput.emit(
+        "keyrelease",
+        makeCtrlKeyEvent("leftctrl", "release", false),
+      );
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+
+      await testSetup.mockMouse.moveTo(mcpLinkCoord.x + 2, mcpLinkCoord.y, {
+        modifiers: { ctrl: true },
+      });
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+
+      testSetup.renderer.keyInput.emit(
+        "keyrelease",
+        makeCtrlKeyEvent("leftctrl", "release", false),
+      );
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+
+      app.pushMcpAuthPrompt({
+        serverId: "github",
+        verificationUrl: "https://github.com/login/device",
+        userCode: "WXYZ-5678",
+        expiresAtMs: clock.now() + 28_000,
+      });
+      await testSetup.renderOnce();
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("default");
+      expect(testSetup.captureCharFrame()).toContain("amadeus · claude-sonnet-4");
+
+      await testSetup.mockMouse.moveTo(mcpLinkCoord.x + 2, mcpLinkCoord.y, {
+        modifiers: { ctrl: true },
+      });
+      await testSetup.renderOnce();
+      expect(pointerCalls.at(-1)).toBe("pointer");
+
+      app.pushMcpAuthPrompt({
+        serverId: "github",
+        verificationUrl: "https://github.com/login/device",
+        userCode:
+          "WXYZ 5678 ALPHA BETA GAMMA DELTA EPSILON ZETA ETA THETA IOTA KAPPA LAMBDA MU NU XI OMICRON PI RHO SIGMA TAU UPSILON PHI CHI PSI OMEGA WRAP1 WRAP2 WRAP3 WRAP4",
+        expiresAtMs: clock.now() + 27_000,
+      });
+      await testSetup.renderOnce();
+      const shiftedMcpLinkCoord = findTextCoord(
+        testSetup.captureCharFrame(),
+        "https://github.com/login/device",
+      );
+      expect(shiftedMcpLinkCoord.y).not.toBe(mcpLinkCoord.y);
+      expect(pointerCalls.at(-1)).toBe("default");
+      expect(testSetup.captureCharFrame()).toContain("amadeus · claude-sonnet-4");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
     }
   });
 });

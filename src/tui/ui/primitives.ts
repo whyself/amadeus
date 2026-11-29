@@ -365,7 +365,7 @@ export function createClickableLinkText(params: {
   readonly label: string;
   readonly url: string;
   readonly onCtrlClick: (displayText: string, url: string) => void;
-  readonly onHoverChange?: (link: TuiHoveredLink | null) => void;
+  readonly onHoverChange?: (link: TuiHoveredLink | null, ctrlActive?: boolean) => void;
 }): TextRenderable {
   return new TextRenderable(params.ctx, {
     id: params.id,
@@ -377,12 +377,11 @@ export function createClickableLinkText(params: {
         params.onCtrlClick(params.label, params.url);
       }
     },
+    onMouseOver() {
+      params.onHoverChange?.({ displayText: params.label, url: params.url });
+    },
     onMouseMove(event: MouseEvent) {
-      if (event.modifiers.ctrl) {
-        params.onHoverChange?.({ displayText: params.label, url: params.url });
-      } else {
-        params.onHoverChange?.(null);
-      }
+      params.onHoverChange?.({ displayText: params.label, url: params.url }, event.modifiers.ctrl);
     },
     onMouseOut() {
       params.onHoverChange?.(null);
@@ -399,7 +398,7 @@ export function createStreamMarkdownNode(params: {
   readonly streaming: boolean;
   readonly maxWidth: number;
   readonly onCtrlClickLink: (displayText: string, url: string) => void;
-  readonly onHoverLinkChange?: (link: TuiHoveredLink | null) => void;
+  readonly onHoverLinkChange?: (link: TuiHoveredLink | null, ctrlActive?: boolean) => void;
 }): MarkdownRenderable {
   const md = new MarkdownRenderable(params.ctx, {
     id: params.id,
@@ -434,16 +433,15 @@ export function createStreamMarkdownNode(params: {
         }
       }
     },
+    onMouseOver: (event: MouseEvent) => {
+      const rawTarget = md.targetAt(event.x, event.y);
+      const parsed = rawTarget ? parseMarkdownLinkTarget(rawTarget) : null;
+      params.onHoverLinkChange?.(parsed);
+    },
     onMouseMove: (event: MouseEvent) => {
-      if (event.modifiers.ctrl) {
-        const rawTarget = md.targetAt(event.x, event.y);
-        const parsed = rawTarget ? parseMarkdownLinkTarget(rawTarget) : null;
-        if (parsed) {
-          params.onHoverLinkChange?.(parsed);
-          return;
-        }
-      }
-      params.onHoverLinkChange?.(null);
+      const rawTarget = md.targetAt(event.x, event.y);
+      const parsed = rawTarget ? parseMarkdownLinkTarget(rawTarget) : null;
+      params.onHoverLinkChange?.(parsed, event.modifiers.ctrl);
     },
     onMouseOut: () => {
       params.onHoverLinkChange?.(null);
@@ -654,7 +652,7 @@ export function createToolGroupBlock(params: {
   readonly spinnerGlyph: string;
   readonly maxWidth: number;
   readonly onCtrlClickLink?: (displayText: string, url: string) => void;
-  readonly onHoverLinkChange?: (link: TuiHoveredLink | null) => void;
+  readonly onHoverLinkChange?: (link: TuiHoveredLink | null, ctrlActive?: boolean) => void;
 }): BoxRenderable {
   const box = new BoxRenderable(params.ctx, {
     id: params.id,
@@ -677,7 +675,7 @@ export function updateToolGroupBlock(
     readonly maxWidth: number;
     readonly spinnerOnly?: boolean;
     readonly onCtrlClickLink?: (displayText: string, url: string) => void;
-    readonly onHoverLinkChange?: (link: TuiHoveredLink | null) => void;
+    readonly onHoverLinkChange?: (link: TuiHoveredLink | null, ctrlActive?: boolean) => void;
   },
 ): void {
   if (box.maxWidth !== params.maxWidth) {
@@ -911,6 +909,18 @@ export function updateToolGroupBlock(
       });
     }
     const { cleanUrl, clickUrl, urlStartCol } = spec;
+    const reportSourceHover = (event: MouseEvent, includeCtrlModifier: boolean): void => {
+      if (!params.onHoverLinkChange) return;
+      const relY = event.y - srcNode.y;
+      const relX = event.x - srcNode.x;
+      const hitLink =
+        relY > 0 || relX >= urlStartCol ? { displayText: cleanUrl, url: clickUrl } : null;
+      if (includeCtrlModifier) {
+        params.onHoverLinkChange(hitLink, event.modifiers.ctrl);
+      } else {
+        params.onHoverLinkChange(hitLink);
+      }
+    };
     const srcNode = new TextRenderable(params.ctx, {
       id: spec.id,
       content: styledLine(spec.chunks),
@@ -927,16 +937,11 @@ export function updateToolGroupBlock(
           params.onCtrlClickLink(cleanUrl, clickUrl);
         }
       },
+      onMouseOver(event: MouseEvent) {
+        reportSourceHover(event, false);
+      },
       onMouseMove(event: MouseEvent) {
-        if (event.modifiers.ctrl && params.onHoverLinkChange) {
-          const relY = event.y - srcNode.y;
-          const relX = event.x - srcNode.x;
-          if (relY > 0 || relX >= urlStartCol) {
-            params.onHoverLinkChange({ displayText: cleanUrl, url: clickUrl });
-            return;
-          }
-        }
-        params.onHoverLinkChange?.(null);
+        reportSourceHover(event, true);
       },
       onMouseOut() {
         params.onHoverLinkChange?.(null);
