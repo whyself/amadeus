@@ -1,5 +1,6 @@
 import type { CliRenderer } from "@opentui/core";
 import type { ImageInput } from "../../core/types.ts";
+import type { PermissionMode } from "../../runtime/types.ts";
 import type { TuiThemeId } from "../design/tokens.ts";
 
 export interface MindOverviewSnapshot {
@@ -288,6 +289,14 @@ export interface ClipboardReadResult {
   readonly error?: string;
 }
 
+export interface DesktopNotificationTestResult {
+  readonly ok: boolean;
+  readonly terminalBellSent: boolean;
+  readonly summary: string;
+  readonly detail: string;
+  readonly reason?: string;
+}
+
 export interface TuiPlatform {
   openUrl(url: string): Promise<boolean>;
   listWindowsRecentFiles(query: string, limit: number): Promise<readonly string[]>;
@@ -298,7 +307,15 @@ export interface TuiPlatform {
   syncTerminalThemeColors?(fgHex: string, bgHex: string): void;
   resetTerminalThemeColors?(): void;
   detectTerminalColorScheme?(renderer: CliRenderer): Promise<"dark" | "light" | null>;
-  notifyTerminalAttention?(params: { readonly title: string; readonly body?: string }): void;
+  notifyTerminalAttention?(params: {
+    readonly title: string;
+    readonly body?: string;
+  }): Promise<void> | void;
+  testDesktopNotification?(params: {
+    readonly title: string;
+    readonly body?: string;
+  }): Promise<DesktopNotificationTestResult>;
+  dispose?(): void;
 }
 
 export interface TuiPreferences {
@@ -307,6 +324,7 @@ export interface TuiPreferences {
   readonly desktopNotifications?: boolean;
   readonly lastModelProfileId?: string;
   readonly lastReasoningEffort?: string;
+  readonly permissionMode?: PermissionMode;
 }
 
 export interface TuiPreferencesPatch {
@@ -315,6 +333,7 @@ export interface TuiPreferencesPatch {
   readonly desktopNotifications?: boolean;
   readonly lastModelProfileId?: string | null;
   readonly lastReasoningEffort?: string | null;
+  readonly permissionMode?: PermissionMode;
 }
 
 export interface TuiPreferencesStore {

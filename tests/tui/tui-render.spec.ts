@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { TextAttributes } from "@opentui/core";
 import type { KeyEvent } from "@opentui/core";
 import { createTestRenderer, KeyCodes, MouseButtons } from "@opentui/core/testing";
@@ -34,6 +37,7 @@ import type { SessionEvent, SessionMetrics } from "../../src/session/types.ts";
 import { createTuiApp, createTuiPortRegistry } from "../../src/tui/app.ts";
 import { TUI_THEME_IDS } from "../../src/tui/design/tokens.ts";
 import type { TuiThemeId } from "../../src/tui/design/tokens.ts";
+import { createFilePreferencesStore } from "../../src/tui/platform/storage.ts";
 import type {
   HerdrBlockedPromptSnapshot,
   HerdrPort,
@@ -4057,6 +4061,357 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
     } finally {
       await app.dispose();
       testSetup.renderer.destroy();
+    }
+  });
+
+  test("/mode 切换权限模式并持久化到 preferences.json，非法参数与宿主报错不落盘且保留其他偏好字段", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-tui-mode-ctrl-"));
+    const testSetup = await createTestRenderer({ width: 100, height: 28, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    const fileStore = createFilePreferencesStore(tmpDir);
+    await fileStore.save({
+      themeId: "cobalt",
+      hasSavedTheme: true,
+      desktopNotifications: false,
+      lastModelProfileId: "claude-main",
+      lastReasoningEffort: "high",
+    });
+
+    let writeCount = 0;
+    const preferencesStore: TuiPreferencesStore = {
+      load: () => fileStore.load(),
+      save: async (prefs) => {
+        writeCount += 1;
+        await fileStore.save(prefs);
+      },
+      update: async (patch) => {
+        writeCount += 1;
+        return fileStore.update!(patch);
+      },
+      flush: () => fileStore.flush!(),
+    };
+    const { historyStore } = createMemoryStores("cobalt");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: tmpDir,
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+      expect(writeCount).toBe(0);
+      expect(app.getState().permissionMode).toBe("default");
+
+      await testSetup.mockInput.typeText("/mode");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      expect(app.getState().permissionMode).toBe("full_access");
+      expect(writeCount).toBe(1);
+      expect(await createFilePreferencesStore(tmpDir).load()).toEqual({
+        themeId: "cobalt",
+        hasSavedTheme: true,
+        desktopNotifications: false,
+        lastModelProfileId: "claude-main",
+        lastReasoningEffort: "high",
+        permissionMode: "full_access",
+      });
+
+      await testSetup.mockInput.typeText("/mode default");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      expect(app.getState().permissionMode).toBe("default");
+      expect(writeCount).toBe(2);
+      expect((await createFilePreferencesStore(tmpDir).load()).permissionMode).toBe("default");
+
+      await testSetup.mockInput.typeText("/mode full_access");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      expect(app.getState().permissionMode).toBe("full_access");
+      expect(writeCount).toBe(3);
+      expect((await createFilePreferencesStore(tmpDir).load()).permissionMode).toBe("full_access");
+
+      await testSetup.mockInput.typeText("/mode invalid");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      expect(app.getState().permissionMode).toBe("full_access");
+      expect(writeCount).toBe(3);
+
+      host.setPermissionMode = () => {
+        throw new Error("mode switch denied");
+      };
+      await testSetup.mockInput.typeText("/mode default");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      expect(app.getState().permissionMode).toBe("full_access");
+      expect(writeCount).toBe(3);
+      expect(
+        app.getState().messages.some((m) => m.kind === "error" && m.summary.includes("mode switch denied")),
+      ).toBe(true);
+      expect((await createFilePreferencesStore(tmpDir).load()).permissionMode).toBe("full_access");
+
+      host.permissionMode = "default";
+      host.emit({
+        type: "command_result",
+        command: "mode",
+        channel: "cli",
+        result: { ok: true, output: "Permission mode switched to default." },
+      });
+      await flushMicrotasks(30);
+      expect(app.getState().permissionMode).toBe("default");
+      expect(writeCount).toBe(4);
+      expect((await createFilePreferencesStore(tmpDir).load()).permissionMode).toBe("default");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("/mode 在仅实现 load/save 的 fallback 偏好存储下合并保存 permissionMode 且不丢失已有字段", async () => {
+    const testSetup = await createTestRenderer({ width: 100, height: 28, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    let saved: TuiPreferences = {
+      themeId: "obsidian",
+      hasSavedTheme: true,
+      desktopNotifications: false,
+      lastModelProfileId: "deepseek-r",
+      lastReasoningEffort: "on",
+    };
+    let saveCalls = 0;
+    const preferencesStore: TuiPreferencesStore = {
+      load: async () => saved,
+      save: async (next) => {
+        saveCalls += 1;
+        saved = next;
+      },
+    };
+    const { historyStore } = createMemoryStores("obsidian");
+    const mockPlat = createMockPlatform();
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+      expect(saveCalls).toBe(0);
+
+      await testSetup.mockInput.typeText("/mode full_access");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      expect(saveCalls).toBe(1);
+      expect(saved).toEqual({
+        themeId: "obsidian",
+        hasSavedTheme: true,
+        desktopNotifications: false,
+        lastModelProfileId: "deepseek-r",
+        lastReasoningEffort: "on",
+        permissionMode: "full_access",
+      });
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("/notify test 补全、开启与关闭状态诊断回显及错误码透明展示", async () => {
+    const testSetup = await createTestRenderer({ width: 110, height: 30, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    const { preferencesStore, historyStore } = createMemoryStores("obsidian");
+    const mockPlat = createMockPlatform();
+    const testCalls: Array<{ readonly title: string; readonly body?: string }> = [];
+    let nextDiagOutcome = {
+      ok: true,
+      terminalBellSent: true,
+      summary: "已发送测试桌面通知",
+      detail: "已通过 Windows 原生 WinRT 通道投递测试通知（AUMID: Amadeus.PersonalAgent，系统通知权限: enabled）。",
+    };
+    let shouldRejectDiag = false;
+    const customPlatform: TuiPlatform = {
+      ...mockPlat.platform,
+      testDesktopNotification: async (params) => {
+        testCalls.push(params);
+        if (shouldRejectDiag) {
+          throw new Error("boom_diag_rejected");
+        }
+        return nextDiagOutcome;
+      },
+    };
+
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock,
+      platform: customPlatform,
+      preferencesStore,
+      historyStore,
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+
+      await testSetup.mockInput.typeText("/notify ");
+      await flushMicrotasks(20);
+      const suggestLabels = app.getState().suggestItems.map((item) => item.label);
+      expect(suggestLabels).toEqual(["on", "off", "test"]);
+
+      await testSetup.mockInput.typeText("test");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      await testSetup.renderOnce();
+      expect(testCalls).toHaveLength(1);
+      const okFrame = testSetup.captureCharFrame();
+      expect(okFrame).toContain("已发送测试桌面通知");
+      expect(okFrame.replace(/\s+/g, "")).toContain("Amadeus.PersonalAgent");
+
+      nextDiagOutcome = {
+        ok: false,
+        terminalBellSent: true,
+        summary: "桌面通知投递失败（0x80070005）",
+        detail: "WinRT 桌面通知在步骤 show_toast 返回错误码 0x80070005（原因: show_toast:0x80070005）。",
+      };
+      await testSetup.mockInput.typeText("/notify test");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      await testSetup.renderOnce();
+      expect(testCalls).toHaveLength(2);
+      const errFrame = testSetup.captureCharFrame();
+      expect(errFrame).toContain("桌面通知投递失败（0x80070005）");
+      expect(errFrame).toContain("show_toast");
+
+      shouldRejectDiag = true;
+      await testSetup.mockInput.typeText("/notify test");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      await testSetup.renderOnce();
+      expect(testCalls).toHaveLength(3);
+      const rejectedFrame = testSetup.captureCharFrame();
+      expect(rejectedFrame).toContain("桌面通知诊断异常");
+      expect(rejectedFrame).toContain("boom_diag_rejected");
+      shouldRejectDiag = false;
+
+      await testSetup.mockInput.typeText("/notify off");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(20);
+      expect(app.getState().desktopNotificationsEnabled).toBe(false);
+
+      await testSetup.mockInput.typeText("/notify test");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      await testSetup.renderOnce();
+      expect(testCalls).toHaveLength(3);
+      const offFrame = testSetup.captureCharFrame();
+      expect(offFrame).toContain("桌面通知当前已关闭");
+      expect(offFrame).toContain("/notify on");
+
+      await testSetup.mockInput.typeText("/notify invalid_sub");
+      testSetup.mockInput.pressEnter();
+      await flushMicrotasks(20);
+      await testSetup.renderOnce();
+      expect(testSetup.captureCharFrame()).toContain("/notify [on|off|test]");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+
+    const setupOnlyTerminal = await createTestRenderer({ width: 110, height: 24, exitOnCtrlC: false });
+    let rejectTerminalFallback = false;
+    const fallbackPlatform: TuiPlatform = {
+      ...mockPlat.platform,
+      notifyTerminalAttention: async (params) => {
+        mockPlat.attentionAlerts.push(params);
+        if (rejectTerminalFallback) {
+          throw new Error("async_terminal_attention_rejected");
+        }
+      },
+    };
+    const appOnlyTerminal = createTuiApp({
+      renderer: setupOnlyTerminal.renderer,
+      host: new MockSessionHost(),
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock: new ManualTuiClock(),
+      platform: fallbackPlatform,
+      preferencesStore: createMemoryStores("obsidian").preferencesStore,
+      historyStore: createMemoryStores("obsidian").historyStore,
+      reducedMotion: true,
+    });
+    try {
+      await appOnlyTerminal.start();
+      await setupOnlyTerminal.mockInput.typeText("/notify test");
+      setupOnlyTerminal.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      await setupOnlyTerminal.renderOnce();
+      expect(setupOnlyTerminal.captureCharFrame()).toContain("未获得桌面通知投递回执");
+
+      rejectTerminalFallback = true;
+      await setupOnlyTerminal.mockInput.typeText("/notify test");
+      setupOnlyTerminal.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      await setupOnlyTerminal.renderOnce();
+      const fallbackErrFrame = setupOnlyTerminal.captureCharFrame();
+      expect(fallbackErrFrame).toContain("桌面通知诊断异常");
+      expect(fallbackErrFrame).toContain("async_terminal_attention_rejected");
+    } finally {
+      await appOnlyTerminal.dispose();
+      setupOnlyTerminal.renderer.destroy();
+    }
+
+    const setupNoChannel = await createTestRenderer({ width: 110, height: 24, exitOnCtrlC: false });
+    const barePlatform: TuiPlatform = {
+      openUrl: async () => true,
+      listWindowsRecentFiles: async () => [],
+      listPathCompletions: async () => [],
+      extractDroppedPaths: async () => [],
+      readClipboard: async () => ({}),
+      writeClipboardText: async () => true,
+    };
+    const appNoChannel = createTuiApp({
+      renderer: setupNoChannel.renderer,
+      host: new MockSessionHost(),
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: "C:\\unused",
+      clock: new ManualTuiClock(),
+      platform: barePlatform,
+      preferencesStore: createMemoryStores("obsidian").preferencesStore,
+      historyStore: createMemoryStores("obsidian").historyStore,
+      reducedMotion: true,
+    });
+    try {
+      await appNoChannel.start();
+      await setupNoChannel.mockInput.typeText("/notify test");
+      setupNoChannel.mockInput.pressEnter();
+      await flushMicrotasks(30);
+      await setupNoChannel.renderOnce();
+      expect(setupNoChannel.captureCharFrame()).toContain("当前平台未接入通知通道");
+    } finally {
+      await appNoChannel.dispose();
+      setupNoChannel.renderer.destroy();
     }
   });
 });

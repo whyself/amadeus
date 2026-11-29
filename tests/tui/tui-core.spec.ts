@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { buildTuiPathPolicy, resolveTuiDataPaths } from "../../scripts/tui.ts";
+import {
+  buildTuiPathPolicy,
+  resolveInitialPermissionMode,
+  resolveTuiDataPaths,
+} from "../../scripts/tui.ts";
 import { emptyUsage, evaluatePathAccess } from "../../src/index.ts";
 import type { HostState } from "../../src/host/types.ts";
 import type { HerdrPluginHandle } from "../../src/plugins/herdr/types.ts";
@@ -708,9 +712,33 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
         return true;
       },
     };
-    expect(writeTerminalAttentionAlert(tty, { title: "hi" }, { AMADEUS_TUI_NOTIFICATIONS: "0" })).toBe(false);
-    expect(writeTerminalAttentionAlert({ isTTY: false, write: () => true }, { title: "hi" }, {})).toBe(false);
-    expect(writeTerminalAttentionAlert(tty, { title: "hi", body: "body" }, {})).toBe(true);
+    expect(
+      writeTerminalAttentionAlert(
+        tty,
+        { title: "hi" },
+        { AMADEUS_TUI_NOTIFICATIONS: "0" },
+        { isTestRunner: false },
+      ),
+    ).toBe(false);
+    expect(
+      writeTerminalAttentionAlert(
+        { isTTY: false, write: () => true },
+        { title: "hi" },
+        {},
+        { isTestRunner: false },
+      ),
+    ).toBe(false);
+    expect(writeTerminalAttentionAlert(tty, { title: "hi" }, { NODE_ENV: "production" })).toBe(
+      false,
+    );
+    expect(
+      writeTerminalAttentionAlert(
+        tty,
+        { title: "hi", body: "body" },
+        {},
+        { isTestRunner: false },
+      ),
+    ).toBe(true);
     expect(written).toHaveLength(1);
     expect(written[0]).toContain("\x1b]9;hi - body\x07");
   });
@@ -835,6 +863,89 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("preferences.json 读写 permissionMode、忽略非法值并与现有偏好字段共存互不覆盖", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-tui-mode-pref-"));
+    try {
+      const store = createFilePreferencesStore(tmpDir);
+      const initial = await store.load();
+      expect(initial.permissionMode).toBeUndefined();
+
+      await store.save({
+        themeId: "cobalt",
+        hasSavedTheme: true,
+        desktopNotifications: false,
+        lastModelProfileId: "claude-main",
+        lastReasoningEffort: "high",
+      });
+
+      const updatedFull = await store.update!({ permissionMode: "full_access" });
+      expect(updatedFull.permissionMode).toBe("full_access");
+      expect(updatedFull.themeId).toBe("cobalt");
+      expect(updatedFull.desktopNotifications).toBe(false);
+      expect(updatedFull.lastModelProfileId).toBe("claude-main");
+      expect(updatedFull.lastReasoningEffort).toBe("high");
+
+      const reloadedFull = await createFilePreferencesStore(tmpDir).load();
+      expect(reloadedFull).toEqual({
+        themeId: "cobalt",
+        hasSavedTheme: true,
+        desktopNotifications: false,
+        lastModelProfileId: "claude-main",
+        lastReasoningEffort: "high",
+        permissionMode: "full_access",
+      });
+
+      await store.update!({ permissionMode: "default" });
+      await store.update!({ themeId: "obsidian" });
+      const reloadedDefault = await createFilePreferencesStore(tmpDir).load();
+      expect(reloadedDefault).toEqual({
+        themeId: "obsidian",
+        hasSavedTheme: true,
+        desktopNotifications: false,
+        lastModelProfileId: "claude-main",
+        lastReasoningEffort: "high",
+        permissionMode: "default",
+      });
+
+      const prefsPath = path.join(tmpDir, "preferences.json");
+      for (const badMode of ["yolo", "FULL_ACCESS", "", 123, null, {}]) {
+        await writeFile(
+          prefsPath,
+          JSON.stringify({
+            themeId: "paper",
+            desktopNotifications: true,
+            permissionMode: badMode,
+          }),
+          "utf8",
+        );
+        const parsed = await createFilePreferencesStore(tmpDir).load();
+        expect(parsed.permissionMode).toBeUndefined();
+        expect(parsed.themeId).toBe("paper");
+        expect(parsed.desktopNotifications).toBe(true);
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("resolveInitialPermissionMode 按环境变量 > 持久化偏好 > default 优先级解析并拒绝非法环境变量", () => {
+    expect(resolveInitialPermissionMode("full_access", "default")).toBe("full_access");
+    expect(resolveInitialPermissionMode("default", "full_access")).toBe("default");
+    expect(resolveInitialPermissionMode("  full_access  ", undefined)).toBe("full_access");
+    expect(resolveInitialPermissionMode(undefined, "full_access")).toBe("full_access");
+    expect(resolveInitialPermissionMode("", "full_access")).toBe("full_access");
+    expect(resolveInitialPermissionMode("   ", "full_access")).toBe("full_access");
+    expect(resolveInitialPermissionMode(undefined, "default")).toBe("default");
+    expect(resolveInitialPermissionMode(undefined, undefined)).toBe("default");
+    expect(resolveInitialPermissionMode("", undefined)).toBe("default");
+    expect(() => resolveInitialPermissionMode("yolo", "full_access")).toThrow(
+      /AMADEUS_PERMISSION_MODE/,
+    );
+    expect(() => resolveInitialPermissionMode("DEFAULT", "default")).toThrow(
+      /AMADEUS_PERMISSION_MODE/,
+    );
   });
 
   test("bindHerdrPort 过滤已退出的 finished 历史终端，仅保留存活终端", () => {

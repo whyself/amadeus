@@ -2,10 +2,23 @@ import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { CliRenderer } from "@opentui/core";
-import type { ClipboardReadResult, TuiPlatform } from "../ports/types.ts";
+import type {
+  ClipboardReadResult,
+  DesktopNotificationTestResult,
+  TuiPlatform,
+} from "../ports/types.ts";
 import { sanitizeUntrustedText, validateOpenableUrl } from "../state/sanitize.ts";
 import type { ClipboardWorkerResponse } from "./clipboard-worker.ts";
 import { listWindowsRecentTargets } from "./lnk.ts";
+import {
+  createWindowsToastDispatcher,
+  evaluateWindowsDesktopToastGate,
+  formatWindowsToastDiagnostic,
+  isAutomatedTestEnvironment,
+  shouldSendWindowsDesktopToast,
+  type WindowsToastOutcome,
+  type WindowsToastParams,
+} from "./win-toast.ts";
 
 function openLocalFileViaWorker(
   filePath: string,
@@ -380,9 +393,11 @@ export function writeTerminalAttentionAlert(
     readonly protocol?: "osc9" | "osc99";
   },
   env: Readonly<Record<string, string | undefined>> = process.env,
+  options?: { readonly isTestRunner?: boolean },
 ): boolean {
   if (!stdout || stdout.isTTY !== true) return false;
   if (env["AMADEUS_TUI_NOTIFICATIONS"] === "0") return false;
+  if (isAutomatedTestEnvironment(env, options)) return false;
   const seq = buildTerminalAttentionSequence({
     ...params,
     protocol: params.protocol ?? detectTerminalNotificationProtocol(env),
@@ -432,9 +447,28 @@ function writeClipboardTextViaWorker(text: string, timeoutMs = 2000): Promise<bo
   });
 }
 
+export interface CreateWindowsTuiPlatformOptions {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly platform?: NodeJS.Platform;
+  readonly isTestRunner?: boolean;
+  readonly sendDesktopToast?: (params: WindowsToastParams) => Promise<WindowsToastOutcome> | void;
+}
+
 export function createWindowsTuiPlatform(
   stdout?: Pick<NodeJS.WriteStream, "isTTY" | "write">,
+  options?: CreateWindowsTuiPlatformOptions,
 ): TuiPlatform {
+  const getEnv = (): Readonly<Record<string, string | undefined>> => options?.env ?? process.env;
+  const targetPlatform = options?.platform ?? process.platform;
+  const testRunnerOpt =
+    options?.isTestRunner !== undefined ? { isTestRunner: options.isTestRunner } : undefined;
+  const toastDispatcher = options?.sendDesktopToast
+    ? null
+    : createWindowsToastDispatcher({
+        platform: targetPlatform,
+        ...(options?.isTestRunner !== undefined ? { isTestRunner: options.isTestRunner } : {}),
+      });
+
   return {
     openUrl: openSafeExternalUrl,
     listWindowsRecentFiles: (query, limit) => listWindowsRecentTargets(query, limit),
@@ -450,7 +484,101 @@ export function createWindowsTuiPlatform(
     },
     detectTerminalColorScheme: (renderer) => detectTerminalThemeScheme(renderer, stdout, 150),
     notifyTerminalAttention: (params) => {
-      writeTerminalAttentionAlert(stdout, params);
+      const env = getEnv();
+      writeTerminalAttentionAlert(stdout, params, env, testRunnerOpt);
+      if (!shouldSendWindowsDesktopToast(stdout, env, targetPlatform, testRunnerOpt)) {
+        return;
+      }
+      try {
+        const result = options?.sendDesktopToast
+          ? options.sendDesktopToast(params)
+          : toastDispatcher?.notify(params);
+        if (result && typeof result.catch === "function") {
+          void result.catch(() => {
+            void 0;
+          });
+        }
+      } catch {
+        void 0;
+      }
+    },
+    testDesktopNotification: async (params): Promise<DesktopNotificationTestResult> => {
+      const env = getEnv();
+      const gate = evaluateWindowsDesktopToastGate(stdout, env, targetPlatform, testRunnerOpt);
+      if (!gate.allowed) {
+        const reason = gate.reason ?? "unsupported_platform";
+        const terminalBellSent =
+          reason === "unsupported_platform"
+            ? writeTerminalAttentionAlert(stdout, params, env, testRunnerOpt)
+            : false;
+        const diag = formatWindowsToastDiagnostic({ ok: false, reason });
+        return {
+          ok: false,
+          terminalBellSent,
+          summary: diag.summary,
+          detail: diag.detail,
+          reason,
+        };
+      }
+
+      try {
+        if (options?.sendDesktopToast) {
+          const customOutcome = await options.sendDesktopToast(params);
+          if (!customOutcome) {
+            return {
+              ok: false,
+              terminalBellSent: false,
+              summary: "未获得桌面通知投递回执",
+              detail:
+                "自定义桌面通知发送器未返回结构化投递结果（WindowsToastOutcome），无法确认系统弹窗是否送达。",
+              reason: "missing_toast_outcome",
+            };
+          }
+          const terminalBellSent = customOutcome.ok
+            ? writeTerminalAttentionAlert(stdout, params, env, testRunnerOpt)
+            : false;
+          const diag = formatWindowsToastDiagnostic(customOutcome);
+          return {
+            ok: diag.ok,
+            terminalBellSent,
+            summary: diag.summary,
+            detail: diag.detail,
+            ...(customOutcome.reason ? { reason: customOutcome.reason } : {}),
+          };
+        }
+
+        const outcome = toastDispatcher
+          ? await toastDispatcher.notify(params)
+          : { ok: false, reason: "dispatcher_unavailable" };
+        const terminalBellSent = outcome.ok
+          ? writeTerminalAttentionAlert(stdout, params, env, testRunnerOpt)
+          : false;
+        const diag = formatWindowsToastDiagnostic(outcome);
+        return {
+          ok: diag.ok,
+          terminalBellSent,
+          summary: diag.summary,
+          detail: diag.detail,
+          ...(outcome.reason ? { reason: outcome.reason } : {}),
+        };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const diag = formatWindowsToastDiagnostic({
+          ok: false,
+          step: options?.sendDesktopToast ? "custom_sender" : "notify_dispatch",
+          reason,
+        });
+        return {
+          ok: false,
+          terminalBellSent: false,
+          summary: diag.summary,
+          detail: diag.detail,
+          reason,
+        };
+      }
+    },
+    dispose: () => {
+      toastDispatcher?.dispose();
     },
   };
 }

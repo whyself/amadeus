@@ -15,6 +15,7 @@ import type {
   TuiHistoryStore,
   TuiPlatform,
   TuiPortRegistry,
+  TuiPreferencesPatch,
   TuiPreferencesStore,
 } from "../ports/types.ts";
 import {
@@ -105,8 +106,8 @@ const TUI_SLASH_COMMANDS: readonly TuiSlashCommandSpec[] = [
   },
   {
     name: "notify",
-    usage: "[on|off]",
-    description: "开关定时与审批终端桌面通知（无参轮换）",
+    usage: "[on|off|test]",
+    description: "开关或测试定时与审批终端桌面通知（无参轮换）",
     group: "core",
   },
   { name: "compact", description: "手动压缩当前上下文", group: "core" },
@@ -151,6 +152,7 @@ const STATIC_SLASH_SUBCOMMANDS = new Map<string, readonly SlashArgOption[]>([
     [
       { value: "on", detail: "开启终端响铃与桌面通知" },
       { value: "off", detail: "关闭终端响铃与桌面通知" },
+      { value: "test", detail: "立即发送测试通知并诊断桌面弹窗状态" },
     ],
   ],
   [
@@ -669,6 +671,7 @@ export class TuiController {
     }
     this.subscription?.unsubscribe();
     this.subscription = null;
+    this.platform.dispose?.();
     await this.preferencesStore.flush?.().catch(() => undefined);
     this.view.destroy();
   }
@@ -873,6 +876,9 @@ export class TuiController {
         this.setTransientNote(`已切换模型：${event.next.label}${effortSuffix}`, 2_500);
       }
     }
+    if (event.type === "command_result" && event.command === "mode" && event.result.ok) {
+      void this.persistPreferences({ permissionMode: this.state.permissionMode });
+    }
     if (event.type === "plugin_event") {
       this.handlePluginSignal(event.source, event.topic);
     }
@@ -945,10 +951,17 @@ export class TuiController {
     }
     this.lastAttentionKey = dedupeKey;
     this.lastAttentionAtMs = now;
-    this.platform.notifyTerminalAttention?.({
-      title,
-      ...(body ? { body } : {}),
-    });
+    try {
+      const maybeAsync = this.platform.notifyTerminalAttention?.({
+        title,
+        ...(body ? { body } : {}),
+      });
+      if (maybeAsync && typeof maybeAsync.catch === "function") {
+        void maybeAsync.catch(() => undefined);
+      }
+    } catch {
+      void 0;
+    }
   }
 
   private refreshHerdrAlerts(notifyOnIncrease = false): void {
@@ -1862,8 +1875,10 @@ export class TuiController {
             : "default";
       try {
         this.host.setPermissionMode(nextMode, "cli");
-        this.state = { ...this.state, permissionMode: this.host.getState().permissionMode };
+        const actualMode = this.host.getState().permissionMode;
+        this.state = { ...this.state, permissionMode: actualMode };
         this.renderNow();
+        await this.persistPreferences({ permissionMode: actualMode });
       } catch (error) {
         this.dispatchLocal({
           type: "append_error",
@@ -1876,12 +1891,97 @@ export class TuiController {
 
     if (rawName === "notify") {
       const target = rawArgs.toLowerCase();
-      if (target.length > 0 && target !== "on" && target !== "off") {
+      if (target.length > 0 && target !== "on" && target !== "off" && target !== "test") {
         this.dispatchLocal({
           type: "append_error",
-          summary: `未知通知选项 "${rawArgs}"，用法：/notify [on|off]`,
+          summary: `未知通知选项 "${rawArgs}"，用法：/notify [on|off|test]`,
           nowMs: this.clock.now(),
         });
+        return;
+      }
+      if (target === "test") {
+        if (!this.state.desktopNotificationsEnabled) {
+          this.dispatchLocal({
+            type: "append_note",
+            source: "notify",
+            level: "warning",
+            title: "桌面通知当前已关闭",
+            body: "当前处于 /notify off 状态，未发送测试通知。请先执行 /notify on 开启后再运行 /notify test。",
+            nowMs: this.clock.now(),
+          });
+          this.setTransientNote("桌面通知已关闭，请先执行 /notify on", 2500);
+          return;
+        }
+        const testPayload = {
+          title: "Amadeus 通知测试",
+          body: "正在验证桌面通知通道连通性。",
+        };
+        if (!this.platform.testDesktopNotification) {
+          if (!this.platform.notifyTerminalAttention) {
+            this.dispatchLocal({
+              type: "append_note",
+              source: "notify",
+              level: "warning",
+              title: "当前平台未接入通知通道",
+              body: "当前平台适配器既未实现 testDesktopNotification，也未实现 notifyTerminalAttention，未发送任何通知。",
+              nowMs: this.clock.now(),
+            });
+            this.setTransientNote("当前平台未接入通知通道", 3000);
+            return;
+          }
+          try {
+            await this.platform.notifyTerminalAttention(testPayload);
+            if (this.disposed) return;
+            this.dispatchLocal({
+              type: "append_note",
+              source: "notify",
+              level: "warning",
+              title: "未获得桌面通知投递回执",
+              body: "当前平台适配器未实现原生桌面通知诊断接口，仅触发终端提醒序列，无法确认系统桌面弹窗状态。",
+              nowMs: this.clock.now(),
+            });
+            this.setTransientNote("未获得桌面通知投递回执", 3000);
+          } catch (error) {
+            if (this.disposed) return;
+            const msg = error instanceof Error ? error.message : String(error);
+            this.dispatchLocal({
+              type: "append_note",
+              source: "notify",
+              level: "warning",
+              title: "桌面通知诊断异常",
+              body: `触发终端提醒时抛出异常：${msg}`,
+              nowMs: this.clock.now(),
+            });
+            this.setTransientNote(`桌面通知诊断异常：${msg}`, 3500);
+          }
+          return;
+        }
+        this.setTransientNote("正在测试桌面通知投递…", 2000);
+        try {
+          const result = await this.platform.testDesktopNotification(testPayload);
+          if (this.disposed) return;
+          this.dispatchLocal({
+            type: "append_note",
+            source: "notify",
+            level: result.ok ? "info" : "warning",
+            title: result.summary,
+            body: result.detail,
+            nowMs: this.clock.now(),
+          });
+          this.setTransientNote(result.summary, result.ok ? 2500 : 3500);
+        } catch (error) {
+          if (this.disposed) return;
+          const msg = error instanceof Error ? error.message : String(error);
+          this.dispatchLocal({
+            type: "append_note",
+            source: "notify",
+            level: "warning",
+            title: "桌面通知诊断异常",
+            body: `执行桌面通知诊断时发生未预期异常：${msg}`,
+            nowMs: this.clock.now(),
+          });
+          this.setTransientNote(`桌面通知诊断异常：${msg}`, 3500);
+        }
         return;
       }
       const nextEnabled =
@@ -2008,13 +2108,7 @@ export class TuiController {
     });
   }
 
-  private async persistPreferences(patch: {
-    readonly themeId?: TuiThemeId;
-    readonly hasSavedTheme?: boolean;
-    readonly desktopNotifications?: boolean;
-    readonly lastModelProfileId?: string | null;
-    readonly lastReasoningEffort?: string | null;
-  }): Promise<void> {
+  private async persistPreferences(patch: TuiPreferencesPatch): Promise<void> {
     try {
       if (this.preferencesStore.update) {
         await this.preferencesStore.update(patch);
@@ -2037,6 +2131,7 @@ export class TuiController {
         patch.lastReasoningEffort === null
           ? undefined
           : (patch.lastReasoningEffort ?? prev.lastReasoningEffort);
+      const nextPermissionMode = patch.permissionMode ?? prev.permissionMode;
       await this.preferencesStore.save({
         themeId: nextTheme,
         ...(nextHasSavedTheme !== undefined ? { hasSavedTheme: nextHasSavedTheme } : {}),
@@ -2045,6 +2140,7 @@ export class TuiController {
           : {}),
         ...(nextProfile !== undefined ? { lastModelProfileId: nextProfile } : {}),
         ...(nextEffort !== undefined ? { lastReasoningEffort: nextEffort } : {}),
+        ...(nextPermissionMode !== undefined ? { permissionMode: nextPermissionMode } : {}),
       });
     } catch {
       void 0;

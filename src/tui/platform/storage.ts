@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { PermissionMode } from "../../runtime/types.ts";
 import { DEFAULT_TUI_THEME_ID, isTuiThemeId, TUI_LAYOUT } from "../design/tokens.ts";
 import type {
   TuiClock,
@@ -8,6 +9,10 @@ import type {
   TuiPreferencesPatch,
   TuiPreferencesStore,
 } from "../ports/types.ts";
+
+function isPermissionMode(value: unknown): value is PermissionMode {
+  return value === "default" || value === "full_access";
+}
 
 async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void> {
   const dir = path.dirname(filePath);
@@ -34,12 +39,16 @@ function parsePreferencesRecord(parsed: unknown): TuiPreferences {
       typeof rec["lastReasoningEffort"] === "string" && rec["lastReasoningEffort"].trim().length > 0
         ? rec["lastReasoningEffort"].trim()
         : undefined;
+    const permissionMode = isPermissionMode(rec["permissionMode"])
+      ? rec["permissionMode"]
+      : undefined;
     return {
       themeId,
       hasSavedTheme: hasValidTheme,
       ...(desktopNotifications !== undefined ? { desktopNotifications } : {}),
       ...(lastModelProfileId !== undefined ? { lastModelProfileId } : {}),
       ...(lastReasoningEffort !== undefined ? { lastReasoningEffort } : {}),
+      ...(permissionMode !== undefined ? { permissionMode } : {}),
     };
   }
   return { themeId: DEFAULT_TUI_THEME_ID, hasSavedTheme: false };
@@ -58,6 +67,9 @@ function serializePreferences(prefs: TuiPreferences): Record<string, unknown> {
   }
   if (prefs.lastReasoningEffort !== undefined) {
     payload["lastReasoningEffort"] = prefs.lastReasoningEffort;
+  }
+  if (prefs.permissionMode !== undefined) {
+    payload["permissionMode"] = prefs.permissionMode;
   }
   return payload;
 }
@@ -79,12 +91,14 @@ function mergePreferences(base: TuiPreferences, patch: TuiPreferencesPatch): Tui
     patch.lastReasoningEffort === null
       ? undefined
       : (patch.lastReasoningEffort ?? base.lastReasoningEffort);
+  const permissionMode = patch.permissionMode ?? base.permissionMode;
   return {
     themeId,
     ...(hasSavedTheme !== undefined ? { hasSavedTheme } : {}),
     ...(desktopNotifications !== undefined ? { desktopNotifications } : {}),
     ...(lastModelProfileId !== undefined ? { lastModelProfileId } : {}),
     ...(lastReasoningEffort !== undefined ? { lastReasoningEffort } : {}),
+    ...(permissionMode !== undefined ? { permissionMode } : {}),
   };
 }
 

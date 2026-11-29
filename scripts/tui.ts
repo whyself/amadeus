@@ -68,10 +68,19 @@ function parseBool(key: string, fallback: boolean): boolean {
   throw new Error(`Invalid boolean for ${key}: "${raw}".`);
 }
 
-function parsePermissionMode(raw: string | undefined): PermissionMode {
-  const val = raw?.trim() || "default";
-  if (val === "default" || val === "full_access") return val;
-  throw new Error(`Invalid AMADEUS_PERMISSION_MODE "${val}".`);
+export function resolveInitialPermissionMode(
+  envRaw: string | undefined,
+  savedMode?: PermissionMode,
+): PermissionMode {
+  const trimmed = envRaw?.trim();
+  if (trimmed && trimmed.length > 0) {
+    if (trimmed === "default" || trimmed === "full_access") return trimmed;
+    throw new Error(`Invalid AMADEUS_PERMISSION_MODE "${trimmed}".`);
+  }
+  if (savedMode === "default" || savedMode === "full_access") {
+    return savedMode;
+  }
+  return "default";
 }
 
 function parseDsWebConflictPolicy(raw: string | undefined): DsWebToolsConflictPolicy {
@@ -425,7 +434,10 @@ async function main(): Promise<void> {
     disabledPlugins.push("ds-web-tools");
   }
 
-  const permissionMode = parsePermissionMode(process.env["AMADEUS_PERMISSION_MODE"]);
+  const permissionMode = resolveInitialPermissionMode(
+    process.env["AMADEUS_PERMISSION_MODE"],
+    savedPrefs.permissionMode,
+  );
 
   const host = createDefaultSessionHost({
     sessionId,
