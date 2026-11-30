@@ -1,0 +1,62 @@
+# Amadeus 多模型配置示例（脱敏版）
+# 复制到 ~/.amadeus/models.yaml，或在启动时通过 AMADEUS_MODELS_CONFIG / --models-config 指定。
+# 所有 API Key 均通过 ${env:VAR_NAME} 从环境变量按需读取，禁止在此文件写入明文密钥。
+
+default: claude-sonnet
+
+profiles:
+  - id: claude-sonnet
+    label: Claude Sonnet
+    protocol: anthropic-messages
+    baseUrl: https://api.anthropic.com
+    apiKey: ${env:ANTHROPIC_API_KEY}
+    modelId: claude-sonnet-4-5
+    contextWindow: 200000
+    maxOutputTokens: 16384
+    anthropicThinkingMode: budget
+    supportedEfforts:
+      - off
+      - low
+      - medium
+      - high
+    defaultEffort: medium
+    thinkingBudgets:
+      low: 2048
+      medium: 4096
+      high: 8192
+    nativeWebSearch: true
+    nativeWebFetch: true
+
+  - id: gpt-5
+    label: GPT-5
+    protocol: openai-responses
+    baseUrl: https://api.openai.com/v1
+    apiKey: ${env:OPENAI_API_KEY}
+    modelId: gpt-5
+    contextWindow: 256000
+    maxOutputTokens: 16384
+    supportedEfforts:
+      - low
+      - medium
+      - high
+      - xhigh
+    defaultEffort: medium
+    reasoningSummary: auto
+    nativeWebSearch: true
+
+  - id: deepseek-chat
+    label: DeepSeek Chat
+    protocol: openai-completions
+    baseUrl: https://api.deepseek.com/v1
+    apiKey: ${env:DEEPSEEK_API_KEY}
+    modelId: deepseek-chat
+    contextWindow: 128000
+    maxOutputTokens: 8192
+    reasoningDialect: deepseek
+    sendReasoningContent: true
+    includeUsage: true
+    supportedEfforts:
+      - off
+      - on
+    defaultEffort: on
+    nativeWebSearch: false

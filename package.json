@@ -1,6 +1,33 @@
 {
   "name": "amadeus",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
+  "description": "Windows-native single-session personal AI agent with long-term memory, MCP connectors, external coding-agent orchestration, and a native TUI",
+  "license": "MIT",
+  "author": "whyself",
+  "homepage": "https://github.com/whyself/amadeus#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/whyself/amadeus.git"
+  },
+  "bugs": {
+    "url": "https://github.com/whyself/amadeus/issues"
+  },
+  "os": [
+    "win32"
+  ],
+  "engines": {
+    "bun": ">=1.4.0"
+  },
+  "keywords": [
+    "amadeus",
+    "personal-agent",
+    "ai-agent",
+    "windows",
+    "tui",
+    "mcp",
+    "bun",
+    "typescript"
+  ],
   "private": true,
   "type": "module",
   "scripts": {

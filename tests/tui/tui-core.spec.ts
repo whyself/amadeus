@@ -212,11 +212,11 @@ describe("TUI 文本清洗、URL 安全判定与粘贴折叠", () => {
   });
 
   test("本机安全图片与文档放行，严格拒绝可执行脚本、UNC 共享、远程 file:// 与不存在文件", async () => {
-    const winPng = validateOpenableUrl("C:\\Users\\11588\\Desktop\\blog_local_moment.png");
+    const winPng = validateOpenableUrl("C:\\Users\\alice\\Desktop\\blog_local_moment.png");
     expect(winPng.ok).toBe(true);
     expect(winPng.kind).toBe("local_file");
-    expect(winPng.localFilePath).toBe("C:\\Users\\11588\\Desktop\\blog_local_moment.png");
-    expect(winPng.normalizedUrl).toBe("file:///C:/Users/11588/Desktop/blog_local_moment.png");
+    expect(winPng.localFilePath).toBe("C:\\Users\\alice\\Desktop\\blog_local_moment.png");
+    expect(winPng.normalizedUrl).toBe("file:///C:/Users/alice/Desktop/blog_local_moment.png");
     expect(hasLinkHostMismatch("https://example.com", winPng.normalizedUrl!).mismatch).toBe(false);
 
     const winCnSpace = validateOpenableUrl("D:/资料 目录/产品 说明.pdf");
@@ -224,10 +224,10 @@ describe("TUI 文本清洗、URL 安全判定与粘贴折叠", () => {
     expect(winCnSpace.kind).toBe("local_file");
     expect(winCnSpace.localFilePath).toBe("D:\\资料 目录\\产品 说明.pdf");
 
-    const fileUri = validateOpenableUrl("file:///C:/Users/11588/Desktop/%E6%88%AA%E5%9B%BE%201.png");
+    const fileUri = validateOpenableUrl("file:///C:/Users/alice/Desktop/%E6%88%AA%E5%9B%BE%201.png");
     expect(fileUri.ok).toBe(true);
     expect(fileUri.kind).toBe("local_file");
-    expect(fileUri.localFilePath).toBe("C:\\Users\\11588\\Desktop\\截图 1.png");
+    expect(fileUri.localFilePath).toBe("C:\\Users\\alice\\Desktop\\截图 1.png");
 
     const posixMd = validateOpenableUrl("/tmp/notes/readme.md");
     expect(posixMd.ok).toBe(true);
@@ -235,25 +235,25 @@ describe("TUI 文本清洗、URL 安全判定与粘贴折叠", () => {
     expect(posixMd.localFilePath).toBe("/tmp/notes/readme.md");
 
     for (const bad of [
-      "C:\\Users\\11588\\Desktop\\evil.exe",
-      "C:\\Users\\11588\\Desktop\\run.ps1",
-      "C:\\Users\\11588\\Desktop\\run.bat",
-      "C:\\Users\\11588\\Desktop\\run.cmd",
-      "C:\\Users\\11588\\Desktop\\run.lnk",
-      "C:\\Users\\11588\\Desktop\\script.js",
-      "C:\\Users\\11588\\Desktop\\pic.png:evil.exe",
-      "C:\\Users\\11588\\Desktop\\pic.png.",
-      "C:\\Users\\11588\\Desktop\\pic.png ",
-      "C:\\Users\\11588\\Desktop\\pic.png\n",
-      "C:\\Users\\11588\\Desktop\\pic_\uD800.png",
+      "C:\\Users\\alice\\Desktop\\evil.exe",
+      "C:\\Users\\alice\\Desktop\\run.ps1",
+      "C:\\Users\\alice\\Desktop\\run.bat",
+      "C:\\Users\\alice\\Desktop\\run.cmd",
+      "C:\\Users\\alice\\Desktop\\run.lnk",
+      "C:\\Users\\alice\\Desktop\\script.js",
+      "C:\\Users\\alice\\Desktop\\pic.png:evil.exe",
+      "C:\\Users\\alice\\Desktop\\pic.png.",
+      "C:\\Users\\alice\\Desktop\\pic.png ",
+      "C:\\Users\\alice\\Desktop\\pic.png\n",
+      "C:\\Users\\alice\\Desktop\\pic_\uD800.png",
       "\\\\evil-server\\share\\shot.png",
       "//evil-server/share/shot.png",
       "\\/evil-server\\share\\shot.png",
       "/\\evil-server\\share\\shot.png",
       "file://evil-server/share/shot.png",
       "file:////evil-server/share/shot.png",
-      "file:///C:/Users/11588/Desktop/pic.png?",
-      "file:///C:/Users/11588/Desktop/pic.png?foo=bar",
+      "file:///C:/Users/alice/Desktop/pic.png?",
+      "file:///C:/Users/alice/Desktop/pic.png?foo=bar",
       "relative/path/shot.png",
     ]) {
       expect(validateOpenableUrl(bad).ok).toBe(false);
@@ -265,7 +265,7 @@ describe("TUI 文本清洗、URL 安全判定与粘贴折叠", () => {
         {
           text: "截图",
           code: false,
-          link: { url: "C:\\Users\\11588\\Desktop\\blog_local_moment.png" },
+          link: { url: "C:\\Users\\alice\\Desktop\\blog_local_moment.png" },
         },
       ],
       paperTheme,
@@ -273,7 +273,7 @@ describe("TUI 文本清洗、URL 安全判定与粘贴折叠", () => {
     expect(localSpans).toHaveLength(1);
     expect(localSpans[0]?.link).toBeUndefined();
     expect(localSpans[0]?.target).toBe(
-      JSON.stringify({ text: "截图", url: "C:\\Users\\11588\\Desktop\\blog_local_moment.png" }),
+      JSON.stringify({ text: "截图", url: "C:\\Users\\alice\\Desktop\\blog_local_moment.png" }),
     );
     expect(((localSpans[0]?.attributes ?? 0) & TextAttributes.UNDERLINE) !== 0).toBe(true);
 
@@ -1050,7 +1050,7 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
             machine: "local",
             name: "t5v",
             agent: "antigravity",
-            cwd: "C:\\Users\\11588",
+            cwd: "C:\\Users\\alice",
             state: "live",
             status: "idle",
             turn: 0,
@@ -1752,11 +1752,11 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     );
 
     const emailText =
-      "联系 whyselfx@gmail.com、alice.ai@gmail.com 与 dev.io@company.org，访问 docs.amadeus.dev";
+      "联系 alice@example.com、alice.ai@example.net 与 dev.io@example.org，访问 docs.amadeus.dev";
     expect(extractBareUrlMatches(emailText).map((m) => ({ text: m.text, url: m.url }))).toEqual([
       { text: "docs.amadeus.dev", url: "https://docs.amadeus.dev" },
     ]);
-    expect(hasLinkHostMismatch("联系 alice.ai@gmail.com", "https://example.com").mismatch).toBe(
+    expect(hasLinkHostMismatch("联系 alice.ai@example.net", "https://example.com").mismatch).toBe(
       false,
     );
 
@@ -1765,15 +1765,15 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     const spans = linkifyMarkdownInlineSpans(
       [
         {
-          text: "①汪翰元<br>②工作方式",
+          text: "①林知远<br>②工作方式",
           code: false,
         },
         {
-          text: "whyselfx@gmail.com",
+          text: "alice@example.com",
           code: false,
           fg: fakeAccent,
           attributes: TextAttributes.UNDERLINE | TextAttributes.BOLD,
-          link: { url: "mailto:whyselfx@gmail.com" },
+          link: { url: "mailto:alice@example.com" },
         },
         {
           text: "foo<br>① bar",
@@ -1795,9 +1795,9 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
       paper,
     );
 
-    expect(spans[0]?.text).toBe("(1)汪翰元\n(2)工作方式");
+    expect(spans[0]?.text).toBe("(1)林知远\n(2)工作方式");
     const emailSpan = spans[1];
-    expect(emailSpan?.text).toBe("whyselfx@gmail.com");
+    expect(emailSpan?.text).toBe("alice@example.com");
     expect(emailSpan?.link).toBeUndefined();
     expect(emailSpan?.target).toBeUndefined();
     expect(emailSpan?.fg).toBeUndefined();

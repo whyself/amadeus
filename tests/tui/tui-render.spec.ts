@@ -3104,7 +3104,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
         ts: "2026-11-27T00:00:00.000Z",
         type: "assistant_message",
         content:
-          "请看截图：![blog 本地生产环境截图](C:\\Users\\11588\\Desktop\\blog_local_moment.png) 以及危险程序 [安装器](C:\\Users\\11588\\Desktop\\setup.exe)",
+          "请看截图：![blog 本地生产环境截图](C:\\Users\\alice\\Desktop\\blog_local_moment.png) 以及危险程序 [安装器](C:\\Users\\alice\\Desktop\\setup.exe)",
         stopReason: "stop",
       },
     ];
@@ -3148,17 +3148,17 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       await testSetup.renderOnce();
       expect(pointerCalls).toEqual(["pointer"]);
       expect(testSetup.captureCharFrame()).toContain(
-        "Ctrl+点击打开 C:\\Users\\11588\\Desktop\\blog_local_moment.png",
+        "Ctrl+点击打开 C:\\Users\\alice\\Desktop\\blog_local_moment.png",
       );
 
       await testSetup.mockMouse.click(imgCoord.x, imgCoord.y, 0, { modifiers: { ctrl: true } });
       await flushMicrotasks(25);
-      expect(mockPlat.openedUrls).toEqual(["file:///C:/Users/11588/Desktop/blog_local_moment.png"]);
+      expect(mockPlat.openedUrls).toEqual(["file:///C:/Users/alice/Desktop/blog_local_moment.png"]);
 
       const exeCoord = findTextCoord(frame, "安装器");
       await testSetup.mockMouse.click(exeCoord.x, exeCoord.y, 0, { modifiers: { ctrl: true } });
       await flushMicrotasks(25);
-      expect(mockPlat.openedUrls).toEqual(["file:///C:/Users/11588/Desktop/blog_local_moment.png"]);
+      expect(mockPlat.openedUrls).toEqual(["file:///C:/Users/alice/Desktop/blog_local_moment.png"]);
       await testSetup.renderOnce();
       expect(testSetup.captureCharFrame()).toContain("拒绝打开链接");
     } finally {
@@ -3450,15 +3450,15 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
         content: [
           "| 分类 | 内容 |",
           "| --- | --- |",
-          "| 档案 | ①汪翰元，邮箱 whyselfx@gmail.com，Google AI Ultra<br>②工作方式：派给 agent<br/>③模型取向：codex |",
+          "| 档案 | ①林知远，邮箱 alice@example.com，Google AI Ultra<br>②工作方式：派给 agent<br/>③模型取向：codex |",
           "| 环境 | ①技术环境：Windows<br />②主要项目：Amadeus |",
           "",
-          "正文第一行<br>正文第二行，联系 alice.ai@gmail.com，查看 example.com/docs，行内代码 `code<br>①`。",
+          "正文第一行<br>正文第二行，联系 alice.ai@example.net，查看 example.com/docs，行内代码 `code<br>①`。",
           "",
           "<br>",
           "",
           "```html",
-          "<p>①保留<br>whyselfx@gmail.com</p>",
+          "<p>①保留<br>alice@example.com</p>",
           "```",
         ].join("\n"),
         stopReason: "stop",
@@ -3501,7 +3501,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       const frame = testSetup.captureCharFrame();
       const lines = frame.split("\n");
 
-      const item1Row = lines.findIndex((l) => l.includes("(1)汪翰元"));
+      const item1Row = lines.findIndex((l) => l.includes("(1)林知远"));
       const item2Row = lines.findIndex((l) => l.includes("(2)工作方式：派给 agent"));
       const item3Row = lines.findIndex((l) => l.includes("(3)模型取向：codex"));
       expect(item1Row).toBeGreaterThanOrEqual(0);
@@ -3519,7 +3519,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       expect(prose2Row).toBeGreaterThan(prose1Row);
 
       const nonCodeLines = lines.filter(
-        (l) => !l.includes("code<br>①") && !l.includes("<p>①保留<br>whyselfx@gmail.com</p>"),
+        (l) => !l.includes("code<br>①") && !l.includes("<p>①保留<br>alice@example.com</p>"),
       );
       expect(nonCodeLines.join("\n")).not.toContain("<br");
       expect(nonCodeLines.join("\n")).not.toContain("①");
@@ -3527,24 +3527,24 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       expect(nonCodeLines.join("\n")).not.toContain("③");
 
       expect(frame).toContain("code<br>①");
-      expect(frame).toContain("<p>①保留<br>whyselfx@gmail.com</p>");
+      expect(frame).toContain("<p>①保留<br>alice@example.com</p>");
 
       const captured = testSetup.captureSpans();
       const tableEmailSpan = captured.lines[item1Row]?.spans.find((s) =>
-        s.text.includes("whyselfx@gmail.com"),
+        s.text.includes("alice@example.com"),
       );
       expect(tableEmailSpan).toBeDefined();
       expect(tableEmailSpan!.attributes & TextAttributes.UNDERLINE).toBe(0);
       expect(tableEmailSpan!.fg.b).toBeLessThan(tableEmailSpan!.fg.r + 0.15);
 
       const proseEmailSpan = captured.lines[prose2Row]?.spans.find((s) =>
-        s.text.includes("alice.ai@gmail.com"),
+        s.text.includes("alice.ai@example.net"),
       );
       expect(proseEmailSpan).toBeDefined();
       expect(proseEmailSpan!.attributes & TextAttributes.UNDERLINE).toBe(0);
       expect(proseEmailSpan!.fg.b).toBeLessThan(proseEmailSpan!.fg.r + 0.15);
 
-      const emailCoord = findTextCoord(frame, "whyselfx@gmail.com");
+      const emailCoord = findTextCoord(frame, "alice@example.com");
       await testSetup.mockMouse.moveTo(emailCoord.x + 2, emailCoord.y, {
         modifiers: { ctrl: true },
       });
@@ -4513,7 +4513,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
         ts: "2026-11-29T00:00:00.000Z",
         type: "assistant_message",
         content:
-          "SELECTED_SNIPPET_ALPHA 与 普通尾段\n\n查阅网页 [官方文档](https://docs.example.dev/guide) 与截图 ![本地预览图](C:\\Users\\11588\\Desktop\\report_preview.png)",
+          "SELECTED_SNIPPET_ALPHA 与 普通尾段\n\n查阅网页 [官方文档](https://docs.example.dev/guide) 与截图 ![本地预览图](C:\\Users\\alice\\Desktop\\report_preview.png)",
         stopReason: "stop",
       },
     ];
@@ -4618,7 +4618,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       await flushMicrotasks(25);
       expect(mockPlat.openedUrls).toEqual([
         "https://docs.example.dev/guide",
-        "file:///C:/Users/11588/Desktop/report_preview.png",
+        "file:///C:/Users/alice/Desktop/report_preview.png",
       ]);
       expect(testSetup.renderer.hasSelection).toBe(false);
       expect(mockPlat.copiedTexts.length).toBe(copiedCountBeforeDirectLocal);
@@ -4709,7 +4709,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       });
       await flushMicrotasks(25);
       expect(mockPlat.openedUrls.length).toBe(openedCountBeforeWordCtrlClick + 1);
-      expect(mockPlat.openedUrls.at(-1)).toBe("file:///C:/Users/11588/Desktop/report_preview.png");
+      expect(mockPlat.openedUrls.at(-1)).toBe("file:///C:/Users/alice/Desktop/report_preview.png");
       expect(testSetup.renderer.hasSelection).toBe(false);
       expect(mockPlat.copiedTexts.length).toBe(copiedCountAfterWordSelect);
       expect(mockPlat.copiedTexts.at(-1)).toBe(copiedWordSnapshot);
@@ -4735,7 +4735,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       await testSetup.renderOnce();
       expect(pointerCalls.at(-1)).toBe("pointer");
       expect(testSetup.captureCharFrame()).toContain(
-        "↗ Ctrl+点击打开 C:\\Users\\11588\\Desktop\\report_preview.png",
+        "↗ Ctrl+点击打开 C:\\Users\\alice\\Desktop\\report_preview.png",
       );
 
       testSetup.renderer.keyInput.emit(
@@ -4752,7 +4752,7 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       await testSetup.renderOnce();
       expect(pointerCalls.at(-1)).toBe("pointer");
       expect(testSetup.captureCharFrame()).toContain(
-        "↗ Ctrl+点击打开 C:\\Users\\11588\\Desktop\\report_preview.png",
+        "↗ Ctrl+点击打开 C:\\Users\\alice\\Desktop\\report_preview.png",
       );
 
       await testSetup.mockInput.typeText("a");
