@@ -257,7 +257,12 @@ export type {
   RunCompactionSummaryParams,
   ToolClearingPlan,
 } from "./context/compaction.ts";
-export { assemblePrompt, formatIsoDate, freezePrefix } from "./context/prefix.ts";
+export {
+  assemblePrompt,
+  formatIsoDate,
+  formatLocalDateTime,
+  freezePrefix,
+} from "./context/prefix.ts";
 export type {
   AssemblePromptOptions,
   FreezePrefixInput,

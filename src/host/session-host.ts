@@ -7,7 +7,12 @@ import {
 } from "../context/compaction.ts";
 import type { ContextPressureConfig, PressureReliefResult } from "../context/compaction.ts";
 import { createToolTruncationHook } from "../context/truncation.ts";
-import { assemblePrompt, formatIsoDate, freezePrefix } from "../context/prefix.ts";
+import {
+  assemblePrompt,
+  formatIsoDate,
+  formatLocalDateTime,
+  freezePrefix,
+} from "../context/prefix.ts";
 import type { FrozenPrefix } from "../context/prefix.ts";
 import { estimateMessageTokens, estimateTokens } from "../context/tokens.ts";
 import { runAgentLoop } from "../core/agent-loop.ts";
@@ -939,7 +944,9 @@ function recoverLastPluginTurnMeta(events: readonly SessionEvent[]): readonly st
     if (ev.carriedFrom !== undefined) continue;
     if (ev.type === "user_message") {
       if (ev.turnMetaLines && ev.turnMetaLines.length > 0) {
-        const pluginLines = ev.turnMetaLines.filter((line) => !line.startsWith("current_date:"));
+        const pluginLines = ev.turnMetaLines.filter(
+          (line) => !line.startsWith("current_date:") && !line.startsWith("sent_at:"),
+        );
         if (pluginLines.length > 0) {
           return pluginLines;
         }
@@ -1001,9 +1008,10 @@ function validateTurnMetaBatch(
         `Plugin "${source}" turnMetaProvider line[${i}] contains reserved <turn_meta> tag.`,
       );
     }
-    if (trimmed.startsWith("current_date:")) {
+    if (trimmed.startsWith("current_date:") || trimmed.startsWith("sent_at:")) {
+      const reservedPrefix = trimmed.startsWith("current_date:") ? "current_date:" : "sent_at:";
       throw new Error(
-        `Plugin "${source}" turnMetaProvider line[${i}] uses reserved prefix "current_date:".`,
+        `Plugin "${source}" turnMetaProvider line[${i}] uses reserved prefix "${reservedPrefix}".`,
       );
     }
     batchChars += trimmed.length;
@@ -3492,6 +3500,7 @@ export class DefaultSessionHost implements SessionHost {
       const clearedPluginMeta = pluginTurnMeta.length === 0 && hadNonEmptyPluginMeta;
 
       const turnMetaLines: string[] = [
+        `sent_at: ${formatLocalDateTime(turnNow)}`,
         ...(injectCrossDayMeta ? [`current_date: ${userMessageDate}`] : []),
         ...(emitPluginMeta ? pluginTurnMeta : []),
       ];

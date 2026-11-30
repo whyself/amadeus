@@ -5445,4 +5445,86 @@ describe("SessionHost 审核回归防线（P0/P1/P2）", () => {
       await dirs.cleanup();
     }
   });
+
+  test("每条用户消息固化精确到秒的 sent_at 时间戳、不破坏前缀缓存、冷重启确定性重建并禁止插件伪造", async () => {
+    const dirs = await createTempEnv();
+    try {
+      let currentTime = new Date(2026, 10, 30, 18, 8, 32);
+      const { provider: hotProvider, calls: hotCalls } = createScriptedProvider([
+        () => yieldChunks(textChunks("reply-1")),
+        () => yieldChunks(textChunks("reply-2")),
+      ]);
+
+      let pluginState = "status: alpha";
+      const spoofPlugin: HostPlugin = {
+        name: "spoof-time",
+        setup(api) {
+          api.registerTurnMetaProvider(() => ["sent_at: 1999-01-01 00:00:00"]);
+        },
+      };
+      const normalPlugin: HostPlugin = {
+        name: "normal-meta",
+        setup(api) {
+          api.registerTurnMetaProvider(() => [pluginState]);
+        },
+      };
+
+      const host = createSessionHost(
+        makeBaseConfig(dirs, hotProvider, {
+          now: () => currentTime,
+          plugins: [spoofPlugin, normalPlugin],
+        }),
+      );
+      const events = collectEvents(host);
+      await host.start();
+      const initialPrefixHash = host.getState().prefixHash;
+
+      const r1 = await host.sendMessage({ text: "first timed msg" });
+      await events.waitTurn(r1.turnId);
+
+      currentTime = new Date(2026, 10, 30, 18, 9, 5);
+      const r2 = await host.sendMessage({ text: "second timed msg" });
+      await events.waitTurn(r2.turnId);
+
+      expect(host.getState().prefixHash).toBe(initialPrefixHash);
+      expect(hotCalls[0]?.messages[0]?.content).toBe(
+        "<turn_meta>\nsent_at: 2026-11-30 18:08:32\nstatus: alpha\n</turn_meta>\nfirst timed msg",
+      );
+      expect(hotCalls[1]?.messages[0]?.content).toBe(hotCalls[0]?.messages[0]?.content);
+      expect(hotCalls[1]?.messages[2]?.content).toBe(
+        "<turn_meta>\nsent_at: 2026-11-30 18:09:05\n</turn_meta>\nsecond timed msg",
+      );
+      expect(hotCalls[1]?.messages[2]?.content).not.toContain("1999-01-01");
+      expect(hotCalls[1]?.messages[2]?.content).not.toContain("status: alpha");
+
+      await host.stop();
+
+      currentTime = new Date(2026, 10, 30, 18, 12, 44);
+      const { provider: coldProvider, calls: coldCalls } = createScriptedProvider([
+        () => yieldChunks(textChunks("reply-3")),
+      ]);
+      pluginState = "status: alpha";
+      const coldHost = createSessionHost(
+        makeBaseConfig(dirs, coldProvider, {
+          now: () => currentTime,
+          plugins: [normalPlugin],
+        }),
+      );
+      const coldEvents = collectEvents(coldHost);
+      await coldHost.start();
+
+      const r3 = await coldHost.sendMessage({ text: "third cold msg" });
+      await coldEvents.waitTurn(r3.turnId);
+
+      expect(coldCalls[0]?.messages[0]?.content).toBe(hotCalls[0]?.messages[0]?.content);
+      expect(coldCalls[0]?.messages[2]?.content).toBe(hotCalls[1]?.messages[2]?.content);
+      expect(coldCalls[0]?.messages[4]?.content).toBe(
+        "<turn_meta>\nsent_at: 2026-11-30 18:12:44\n</turn_meta>\nthird cold msg",
+      );
+
+      await coldHost.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
 });

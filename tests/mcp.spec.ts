@@ -920,11 +920,14 @@ describe("MCP HostPlugin + SessionHost 端到端闭环（零缓存击穿 / 权�
 
       const userMessages = (await host.getHistory()).filter((e) => e.type === "user_message");
       expect(userMessages).toHaveLength(3);
-      expect(userMessages[0]?.turnMetaLines).toEqual([
+      for (const msg of userMessages) {
+        expect(msg.turnMetaLines?.[0]).toMatch(/^sent_at: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+      }
+      expect(userMessages[0]?.turnMetaLines?.slice(1)).toEqual([
         "mcp_servers: github (connected, 3 tools, resources)",
       ]);
-      expect(userMessages[1]?.turnMetaLines).toBeUndefined();
-      expect(userMessages[2]?.turnMetaLines).toEqual(["mcp_servers: github (disabled)"]);
+      expect(userMessages[1]?.turnMetaLines?.slice(1)).toEqual([]);
+      expect(userMessages[2]?.turnMetaLines?.slice(1)).toEqual(["mcp_servers: github (disabled)"]);
 
       expect(calls[0]?.system.some((b) => b.text.includes("<mcp_client>"))).toBe(true);
       expect(calls[0]?.system.every((b) => !b.text.includes("github"))).toBe(true);

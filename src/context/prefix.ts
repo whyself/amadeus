@@ -23,6 +23,13 @@ export function formatIsoDate(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
+export function formatLocalDateTime(date: Date): string {
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  const seconds = String(date.getSeconds()).padStart(2, "0");
+  return `${formatIsoDate(date)} ${hours}:${minutes}:${seconds}`;
+}
+
 function deepFreeze<T>(value: T): T {
   if (typeof value !== "object" || value === null) return value;
   for (const prop of Object.values(value as Record<string, unknown>)) {
