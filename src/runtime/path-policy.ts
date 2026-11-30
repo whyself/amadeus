@@ -107,7 +107,7 @@ function resolveRealTarget(filePath: string): string | null {
   let cursor = resolved;
   while (true) {
     try {
-      const realBase = realpathSync(cursor);
+      const realBase = realpathSync.native(cursor);
       const realFull = trailing.length > 0 ? path.join(realBase, ...trailing.reverse()) : realBase;
       return normalizeForComparison(realFull);
     } catch {

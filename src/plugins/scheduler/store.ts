@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { appendFile, lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { validateScheduleSpec } from "./cron.ts";
@@ -29,6 +29,28 @@ function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function assertNoSymlinkAncestors(targetDir: string): Promise<void> {
+  const resolved = path.resolve(targetDir);
+  const parsed = path.parse(resolved);
+  const tail = resolved.slice(parsed.root.length);
+  const segments = tail.split(path.sep).filter((seg) => seg.length > 0 && seg !== ".");
+  let current = parsed.root;
+  for (const seg of segments) {
+    current = path.join(current, seg);
+    try {
+      const st = await lstat(current);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Scheduler dataDir "${targetDir}" resolves through a symlink.`);
+      }
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== "ENOENT") {
+        throw error;
+      }
+      break;
+    }
+  }
 }
 
 async function assertNoSymlinkPath(targetPath: string, rootDir: string): Promise<void> {
@@ -336,13 +358,9 @@ export class SchedulerStore {
   }
 
   async ensureLayout(): Promise<void> {
-    await assertNoSymlinkPath(this.dataDir, this.dataDir);
+    await assertNoSymlinkAncestors(this.dataDir);
     await mkdir(this.dataDir, { recursive: true });
-    const realData = await realpath(this.dataDir);
-    const resolvedData = path.resolve(this.dataDir);
-    if (process.platform === "win32" ? realData.toLowerCase() !== resolvedData.toLowerCase() : realData !== resolvedData) {
-      throw new Error(`Scheduler dataDir "${this.dataDir}" resolves through a symlink.`);
-    }
+    await assertNoSymlinkAncestors(this.dataDir);
   }
 
   async loadRules(): Promise<SchedulerRule[]> {

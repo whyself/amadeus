@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -1051,7 +1051,10 @@ describe("SessionHost 斜杠指令、近期文件与有界附件管线", () => {
       expect(fOutside.outcome).toBe("completed");
       expect(calls[0]?.messages[0]?.content).toContain("outside-root");
       const recentOutside = await host.listRecentFiles("outside", 10, "cli");
-      expect(recentOutside.some((r) => path.resolve(r.path) === path.resolve(outsideFile))).toBe(true);
+      const canonicalOutside = await realpath(outsideFile);
+      expect(
+        recentOutside.some((r) => path.resolve(r.path).toLowerCase() === canonicalOutside.toLowerCase()),
+      ).toBe(true);
 
       const rOversizedImg = await host.sendMessage({
         text: "oversized b64",
@@ -3020,7 +3023,10 @@ describe("SessionHost 审核回归防线（P0/P1/P2）", () => {
       expect(calls[0]?.messages[0]?.content).toContain("EXTERNAL_DOC_BODY");
 
       const recent = await host.listRecentFiles("external_note", 10, "cli");
-      expect(recent.map((r) => r.path)).toContain(path.resolve(extDoc));
+      const canonicalExtDoc = await realpath(extDoc);
+      expect(recent.map((r) => path.resolve(r.path).toLowerCase())).toContain(
+        canonicalExtDoc.toLowerCase(),
+      );
 
       const t2 = await host.sendMessage({
         text: "不能读 .env",
