@@ -39,7 +39,7 @@ code:
 
 ## 是什么
 
-Amadeus 的全屏终端交互界面：基于 OpenTUI 原生渲染，作为 [Session Host](session-host.md) 的本地可信通道消费宿主事件流与各插件窄端口，将单会话对话、原位审批、附件管理与按需浮层面板收纳为一块聚焦对话的纯净屏幕。功能范围清单见 [tui-features.md](../tui-features.md)，具体色值、快捷键与视图组件见 `src/tui/` 源码。
+Amadeus 的全屏终端交互界面：基于 OpenTUI 原生渲染，作为 [Session Host](session-host.md) 的本地可信通道消费宿主事件流与各插件窄端口，将单会话对话、原位审批、附件管理与按需浮层面板收纳为一块聚焦对话的纯净屏幕。具体色值、快捷键与视图组件见 `src/tui/` 源码。
 
 ### 设计宪法
 
