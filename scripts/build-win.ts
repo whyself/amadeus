@@ -5,6 +5,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -220,7 +221,7 @@ async function runIsolatedPortableSmokeTest(params: {
   readonly expectedVersion: string;
   readonly sourceOpenTuiDllPath: string;
 }): Promise<void> {
-  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "amadeus-portable-smoke-"));
+  const tempRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), "amadeus-portable-smoke-")));
   const extractDir = path.join(tempRoot, "app");
   const untrustedCwd = path.join(tempRoot, "untrusted-cwd");
   try {
