@@ -5,6 +5,7 @@ import path from "node:path";
 import { TextAttributes } from "@opentui/core";
 import type { KeyEvent } from "@opentui/core";
 import { createTestRenderer, KeyCodes, MouseButtons } from "@opentui/core/testing";
+import { resolveInitialPermissionMode } from "../../scripts/tui.ts";
 import type { PressureReliefResult } from "../../src/context/compaction.ts";
 import { emptyUsage } from "../../src/core/types.ts";
 import type {
@@ -4236,6 +4237,79 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
     } finally {
       await app.dispose();
       testSetup.renderer.destroy();
+    }
+  });
+
+  test("/mode 持久化 full_access 后在 AMADEUS_PERMISSION_MODE=default 环境下重启仍保留 full_access", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-tui-mode-restart-"));
+    try {
+      const store1 = createFilePreferencesStore(tmpDir);
+      const setup1 = await createTestRenderer({ width: 100, height: 28, exitOnCtrlC: false });
+      const clock1 = new ManualTuiClock();
+      const host1 = new MockSessionHost();
+      const { historyStore: history1 } = createMemoryStores("obsidian");
+      const mockPlat1 = createMockPlatform();
+      const app1 = createTuiApp({
+        renderer: setup1.renderer,
+        host: host1,
+        ports: createTuiPortRegistry({}),
+        tuiDataDir: tmpDir,
+        clock: clock1,
+        platform: mockPlat1.platform,
+        preferencesStore: store1,
+        historyStore: history1,
+        reducedMotion: true,
+      });
+
+      try {
+        await app1.start();
+        await setup1.renderOnce();
+        expect(app1.getState().permissionMode).toBe("default");
+
+        await setup1.mockInput.typeText("/mode full_access");
+        setup1.mockInput.pressEnter();
+        await flushMicrotasks(30);
+        expect(app1.getState().permissionMode).toBe("full_access");
+      } finally {
+        await app1.dispose();
+        setup1.renderer.destroy();
+      }
+
+      const store2 = createFilePreferencesStore(tmpDir);
+      const savedPrefs = await store2.load();
+      expect(savedPrefs.permissionMode).toBe("full_access");
+      const restoredMode = resolveInitialPermissionMode("default", savedPrefs.permissionMode);
+      expect(restoredMode).toBe("full_access");
+
+      const setup2 = await createTestRenderer({ width: 100, height: 28, exitOnCtrlC: false });
+      const clock2 = new ManualTuiClock();
+      const host2 = new MockSessionHost();
+      host2.permissionMode = restoredMode;
+      const { historyStore: history2 } = createMemoryStores("obsidian");
+      const mockPlat2 = createMockPlatform();
+      const app2 = createTuiApp({
+        renderer: setup2.renderer,
+        host: host2,
+        ports: createTuiPortRegistry({}),
+        tuiDataDir: tmpDir,
+        clock: clock2,
+        platform: mockPlat2.platform,
+        preferencesStore: store2,
+        historyStore: history2,
+        reducedMotion: true,
+      });
+
+      try {
+        await app2.start();
+        await setup2.renderOnce();
+        expect(app2.getState().permissionMode).toBe("full_access");
+        expect(host2.permissionMode).toBe("full_access");
+      } finally {
+        await app2.dispose();
+        setup2.renderer.destroy();
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
     }
   });
 

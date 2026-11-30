@@ -930,20 +930,28 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
     }
   });
 
-  test("resolveInitialPermissionMode 按环境变量 > 持久化偏好 > default 优先级解析并拒绝非法环境变量", () => {
-    expect(resolveInitialPermissionMode("full_access", "default")).toBe("full_access");
-    expect(resolveInitialPermissionMode("default", "full_access")).toBe("default");
+  test("resolveInitialPermissionMode 按持久化偏好 > 环境变量 > default 优先级解析并拒绝非法环境变量", () => {
+    expect(resolveInitialPermissionMode("default", "full_access")).toBe("full_access");
+    expect(resolveInitialPermissionMode("full_access", "default")).toBe("default");
+    expect(resolveInitialPermissionMode("full_access", undefined)).toBe("full_access");
     expect(resolveInitialPermissionMode("  full_access  ", undefined)).toBe("full_access");
+    expect(resolveInitialPermissionMode("default", undefined)).toBe("default");
     expect(resolveInitialPermissionMode(undefined, "full_access")).toBe("full_access");
     expect(resolveInitialPermissionMode("", "full_access")).toBe("full_access");
     expect(resolveInitialPermissionMode("   ", "full_access")).toBe("full_access");
     expect(resolveInitialPermissionMode(undefined, "default")).toBe("default");
     expect(resolveInitialPermissionMode(undefined, undefined)).toBe("default");
     expect(resolveInitialPermissionMode("", undefined)).toBe("default");
+    expect(() => resolveInitialPermissionMode("invalid", "full_access")).toThrow(
+      /AMADEUS_PERMISSION_MODE/,
+    );
     expect(() => resolveInitialPermissionMode("yolo", "full_access")).toThrow(
       /AMADEUS_PERMISSION_MODE/,
     );
     expect(() => resolveInitialPermissionMode("DEFAULT", "default")).toThrow(
+      /AMADEUS_PERMISSION_MODE/,
+    );
+    expect(() => resolveInitialPermissionMode("invalid", undefined)).toThrow(
       /AMADEUS_PERMISSION_MODE/,
     );
   });

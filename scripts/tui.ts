@@ -73,14 +73,17 @@ export function resolveInitialPermissionMode(
   savedMode?: PermissionMode,
 ): PermissionMode {
   const trimmed = envRaw?.trim();
+  let envMode: PermissionMode | undefined;
   if (trimmed && trimmed.length > 0) {
-    if (trimmed === "default" || trimmed === "full_access") return trimmed;
-    throw new Error(`Invalid AMADEUS_PERMISSION_MODE "${trimmed}".`);
+    if (trimmed !== "default" && trimmed !== "full_access") {
+      throw new Error(`Invalid AMADEUS_PERMISSION_MODE "${trimmed}".`);
+    }
+    envMode = trimmed;
   }
   if (savedMode === "default" || savedMode === "full_access") {
     return savedMode;
   }
-  return "default";
+  return envMode ?? "default";
 }
 
 function parseDsWebConflictPolicy(raw: string | undefined): DsWebToolsConflictPolicy {
