@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { RGBA, TextareaRenderable } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
 import type { PressureReliefResult } from "../../src/context/compaction.ts";
 import { emptyUsage } from "../../src/core/types.ts";
@@ -29,6 +30,7 @@ import type { ReasoningEffort } from "../../src/providers/types.ts";
 import type { PermissionMode } from "../../src/runtime/types.ts";
 import type { SessionEvent, SessionMetrics } from "../../src/session/types.ts";
 import { createTuiApp, createTuiPortRegistry } from "../../src/tui/app.ts";
+import { getTuiTheme } from "../../src/tui/design/tokens.ts";
 import type { TuiThemeId } from "../../src/tui/design/tokens.ts";
 import type {
   HerdrOverviewSnapshot,
@@ -689,6 +691,31 @@ describe("Mind 记忆与人格文档全屏阅读与原地轻编辑 (#18)", () =>
       const editStartFrame = testSetup.captureCharFrame();
       expect(editStartFrame).toContain("Ctrl+S 保存");
       expect(editStartFrame).toContain("Esc 返回阅读");
+
+      const mindEditorNode = testSetup.renderer.root.findDescendantById("tui-mind-doc-editor");
+      expect(mindEditorNode).toBeInstanceOf(TextareaRenderable);
+      if (mindEditorNode instanceof TextareaRenderable) {
+        const paperInk = RGBA.fromHex(getTuiTheme("paper").ink);
+        const captured = testSetup.captureSpans();
+        const sampleLine = captured.lines[Math.trunc(mindEditorNode.y) + 1];
+        expect(sampleLine).toBeDefined();
+        const editorStartX = Math.trunc(mindEditorNode.x);
+        const editorEndX = editorStartX + Math.floor(mindEditorNode.width);
+        let col = 0;
+        let editorBlankSpan: (typeof captured.lines)[number]["spans"][number] | undefined;
+        for (const span of sampleLine?.spans ?? []) {
+          const spanEnd = col + span.width;
+          if (col >= editorStartX && spanEnd <= editorEndX && span.text.trim().length === 0 && span.width > 0) {
+            editorBlankSpan = span;
+            break;
+          }
+          col = spanEnd;
+        }
+        expect(editorBlankSpan).toBeDefined();
+        expect(Math.abs((editorBlankSpan?.fg.r ?? 0) - paperInk.r)).toBeLessThanOrEqual(0.02);
+        expect(Math.abs((editorBlankSpan?.fg.g ?? 0) - paperInk.g)).toBeLessThanOrEqual(0.02);
+        expect(Math.abs((editorBlankSpan?.fg.b ?? 0) - paperInk.b)).toBeLessThanOrEqual(0.02);
+      }
 
       await testSetup.mockInput.typeText("EDITED_HEADER_");
       await flush(25);

@@ -1278,7 +1278,11 @@ export class TuiController {
     }
     const editor = this.view.editor;
     const cursor = editor.logicalCursor;
-    const lineCount = Math.max(1, editor.lineCount);
+    const visualCursor = editor.visualCursor;
+    const totalVisualLines = Math.max(
+      1,
+      editor.editorView?.getTotalVirtualLineCount?.() ?? editor.lineCount,
+    );
     const plainText = editor.plainText;
     const hasSelection = activeSelectionText.length > 0 || recentCopiedText.length > 0;
     const hasFoldedPasteBeforeCursor =
@@ -1304,8 +1308,8 @@ export class TuiController {
         state: this.state,
         composerText: plainText,
         cursorAtStart: cursor.row === 0 && cursor.col === 0,
-        cursorAtFirstLine: cursor.row === 0,
-        cursorAtLastLine: cursor.row >= lineCount - 1,
+        cursorAtFirstLine: visualCursor.visualRow === 0,
+        cursorAtLastLine: visualCursor.visualRow >= totalVisualLines - 1,
         nowMs,
         hasSelection,
         hasFoldedPasteBeforeCursor,

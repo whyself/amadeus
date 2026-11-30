@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { TextAttributes } from "@opentui/core";
+import { TextareaRenderable, TextAttributes } from "@opentui/core";
 import type { KeyEvent } from "@opentui/core";
 import { createTestRenderer, KeyCodes, MouseButtons } from "@opentui/core/testing";
 import { resolveInitialPermissionMode } from "../../scripts/tui.ts";
@@ -4887,6 +4887,87 @@ describe("TUI 离线五态渲染与交互闭环 (@opentui/core/testing)", () => 
       expect(shiftedMcpLinkCoord.y).not.toBe(mcpLinkCoord.y);
       expect(pointerCalls.at(-1)).toBe("default");
       expect(testSetup.captureCharFrame()).toContain("amadeus · claude-sonnet-4");
+    } finally {
+      await app.dispose();
+      testSetup.renderer.destroy();
+    }
+  });
+
+  test("输入框自动折行与显式换行按视觉行数自动伸缩不吞首行，且折行内上方向键不误触历史记录", async () => {
+    const testSetup = await createTestRenderer({ width: 46, height: 18, exitOnCtrlC: false });
+    const clock = new ManualTuiClock();
+    const host = new MockSessionHost();
+    const { preferencesStore } = createMemoryStores("paper");
+    const mockPlat = createMockPlatform();
+    const historyEntries = ["PREVIOUS_HISTORY_ENTRY"];
+    const app = createTuiApp({
+      renderer: testSetup.renderer,
+      host,
+      ports: createTuiPortRegistry({}),
+      tuiDataDir: os.tmpdir(),
+      clock,
+      platform: mockPlat.platform,
+      preferencesStore,
+      historyStore: {
+        load: async () => historyEntries,
+        save: async () => {},
+      },
+      reducedMotion: true,
+    });
+
+    try {
+      await app.start();
+      await testSetup.renderOnce();
+
+      const editorNode = testSetup.renderer.root.findDescendantById("tui-editor");
+      expect(editorNode).toBeInstanceOf(TextareaRenderable);
+      if (!(editorNode instanceof TextareaRenderable)) {
+        throw new Error("Expected tui-editor to be a TextareaRenderable");
+      }
+
+      await testSetup.mockInput.typeText("FIRST_SEG_1111111111 SECOND_SEG_2222222222 THIRD_SEG");
+      await testSetup.renderOnce();
+      const wrapFrame = testSetup.captureCharFrame();
+      expect(editorNode.height).toBe(2);
+      expect(editorNode.editorView.getViewport().offsetY).toBe(0);
+      expect(wrapFrame).toContain("FIRST_SEG_1111111111");
+      expect(wrapFrame).toContain("THIRD_SEG");
+
+      expect(editorNode.visualCursor.visualRow).toBe(1);
+      testSetup.mockInput.pressArrow("up");
+      await testSetup.renderOnce();
+      expect(editorNode.plainText).toContain("FIRST_SEG_1111111111");
+      expect(editorNode.visualCursor.visualRow).toBe(0);
+
+      testSetup.mockInput.pressArrow("down");
+      await testSetup.renderOnce();
+      testSetup.mockInput.pressKey("j", { ctrl: true });
+      await testSetup.renderOnce();
+      await testSetup.mockInput.typeText("EXPLICIT_NEXT_LINE");
+      await testSetup.renderOnce();
+      const hybridFrame = testSetup.captureCharFrame();
+      expect(editorNode.height).toBe(3);
+      expect(editorNode.editorView.getViewport().offsetY).toBe(0);
+      expect(hybridFrame).toContain("FIRST_SEG_1111111111");
+      expect(hybridFrame).toContain("THIRD_SEG");
+      expect(hybridFrame).toContain("EXPLICIT_NEXT_LINE");
+
+      editorNode.setText("L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8");
+      await testSetup.renderOnce();
+      expect(editorNode.height).toBe(6);
+
+      editorNode.setText("KEEP_TOP\nKEEP_SECOND");
+      await testSetup.renderOnce();
+      const shrunkFrame = testSetup.captureCharFrame();
+      expect(editorNode.height).toBe(2);
+      expect(editorNode.editorView.getViewport().offsetY).toBe(0);
+      expect(shrunkFrame).toContain("KEEP_TOP");
+      expect(shrunkFrame).toContain("KEEP_SECOND");
+
+      editorNode.setText("");
+      await testSetup.renderOnce();
+      expect(editorNode.height).toBe(1);
+      expect(editorNode.editorView.getViewport().offsetY).toBe(0);
     } finally {
       await app.dispose();
       testSetup.renderer.destroy();

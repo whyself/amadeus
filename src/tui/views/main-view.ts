@@ -499,7 +499,7 @@ export class TuiMainView {
     this.editor = new TextareaRenderable(this.ctx, {
       id: "tui-editor",
       flexGrow: 1,
-      height: 1,
+      height: "auto",
       minHeight: 1,
       maxHeight: 6,
       wrapMode: "word",
@@ -513,10 +513,6 @@ export class TuiMainView {
       placeholderColor: theme.inkMuted,
       cursorColor: theme.accent,
       onContentChange: () => {
-        const nextH = Math.max(1, Math.min(6, this.editor.lineCount));
-        if (this.editor.height !== nextH) {
-          this.editor.height = nextH;
-        }
         this.callbacks.onEditorContentChange();
       },
       onCursorChange: () => {
@@ -590,15 +586,20 @@ export class TuiMainView {
     this.scrollBox.visible = false;
     this.renderer.root.add(this.rootContainer);
     this.editorImePostProcess = (buffer: OptimizedBuffer) => {
-      if (
-        this.destroyed ||
-        !this.composerRow.visible ||
-        !this.editor.visible ||
-        this.overlayNode !== null
-      ) {
+      if (this.destroyed || this.overlayNode !== null) {
         return;
       }
-      paintEditorImeForeground(this.editor, buffer, this.editorFgRgba, this.editorBgRgba);
+      if (this.composerRow.visible && this.editor.visible) {
+        paintEditorImeForeground(this.editor, buffer, this.editorFgRgba, this.editorBgRgba);
+      }
+      if (this.mindDocView.container.visible && this.mindDocView.editEditor.visible) {
+        paintEditorImeForeground(
+          this.mindDocView.editEditor,
+          buffer,
+          this.editorFgRgba,
+          this.editorBgRgba,
+        );
+      }
     };
     this.renderer.addPostProcessFn(this.editorImePostProcess);
     this.editor.focus();
@@ -1438,11 +1439,6 @@ export class TuiMainView {
           this.scrollBox.scrollTo(Number.POSITIVE_INFINITY);
         }
       }
-    }
-
-    const nextEditorHeight = Math.max(1, Math.min(6, this.editor.lineCount));
-    if (this.editor.height !== nextEditorHeight) {
-      this.editor.height = nextEditorHeight;
     }
 
     this.unreadHintText.visible = inHerdr
