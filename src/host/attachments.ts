@@ -80,12 +80,29 @@ function unrefWorker(instance: Worker): void {
   }
 }
 
+export function resolveAttachmentWorkerUrl(moduleUrl: string = import.meta.url): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(moduleUrl);
+  } catch {
+    decoded = moduleUrl;
+  }
+  const winMatch = /^(file:\/\/\/B:\/~BUN\/root\/)/i.exec(decoded);
+  if (winMatch?.[1]) {
+    return new URL("src/host/win-attachment-worker.js", winMatch[1]).href;
+  }
+  const unixMatch = /^(file:\/\/\/\$bunfs\/root\/)/.exec(decoded);
+  if (unixMatch?.[1]) {
+    return new URL("src/host/win-attachment-worker.js", unixMatch[1]).href;
+  }
+  return new URL("./win-attachment-worker.ts", moduleUrl).href;
+}
+
 function createWindowsWorkerAttachmentOpener(
   options?: PlatformAttachmentOpenerOptions,
 ): AttachmentFileOpener {
   const shutdownTimeoutMs = options?.shutdownTimeoutMs ?? 2_000;
-  const workerScriptUrl =
-    options?.workerScriptUrl ?? new URL("./win-attachment-worker.ts", import.meta.url).href;
+  const workerScriptUrl = options?.workerScriptUrl ?? resolveAttachmentWorkerUrl();
   let worker: Worker | null = null;
   let workerErrorMessage: string | null = null;
   let nextId = 1;

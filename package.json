@@ -38,6 +38,7 @@
     "check:arch-docs": "bun run scripts/verify-arch-docs.ts",
     "chat": "bun run scripts/chat.ts",
     "tui": "bun run scripts/tui.ts",
+    "build:win": "bun run scripts/build-win.ts",
     "test": "bun test"
   },
   "devDependencies": {

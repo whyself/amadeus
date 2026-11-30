@@ -290,6 +290,7 @@ export {
   extractRecentFiles,
   extractRecentFilesFromSegments,
   normalizeAttachments,
+  resolveAttachmentWorkerUrl,
 } from "./host/attachments.ts";
 export type {
   AttachmentFileOpener,

@@ -15,10 +15,19 @@ import {
   evaluateWindowsDesktopToastGate,
   formatWindowsToastDiagnostic,
   isAutomatedTestEnvironment,
+  resolvePlatformWorkerUrl,
   shouldSendWindowsDesktopToast,
   type WindowsToastOutcome,
   type WindowsToastParams,
 } from "./win-toast.ts";
+
+export function resolveClipboardWorkerUrl(moduleUrl: string = import.meta.url): string {
+  return resolvePlatformWorkerUrl(
+    "./clipboard-worker.ts",
+    "src/tui/platform/clipboard-worker.js",
+    moduleUrl,
+  );
+}
 
 function openLocalFileViaWorker(
   filePath: string,
@@ -28,7 +37,7 @@ function openLocalFileViaWorker(
     return Promise.resolve("failed");
   }
   return new Promise<"opened" | "failed" | "timeout">((resolve) => {
-    const workerUrl = new URL("./clipboard-worker.ts", import.meta.url);
+    const workerHref = resolveClipboardWorkerUrl();
     let worker: Worker | null = null;
     let settled = false;
 
@@ -46,7 +55,7 @@ function openLocalFileViaWorker(
     }, timeoutMs);
 
     try {
-      worker = new Worker(workerUrl.href);
+      worker = new Worker(workerHref);
       worker.onmessage = (event: MessageEvent<ClipboardWorkerResponse>) => {
         finish(event.data?.opened === true ? "opened" : "failed");
       };
@@ -207,7 +216,7 @@ function readClipboardViaWorker(timeoutMs = 2000): Promise<ClipboardReadResult> 
     return Promise.resolve({});
   }
   return new Promise<ClipboardReadResult>((resolve) => {
-    const workerUrl = new URL("./clipboard-worker.ts", import.meta.url);
+    const workerHref = resolveClipboardWorkerUrl();
     let worker: Worker | null = null;
     let settled = false;
 
@@ -225,7 +234,7 @@ function readClipboardViaWorker(timeoutMs = 2000): Promise<ClipboardReadResult> 
     }, timeoutMs);
 
     try {
-      worker = new Worker(workerUrl.href);
+      worker = new Worker(workerHref);
       worker.onmessage = (event: MessageEvent<ClipboardWorkerResponse>) => {
         const data = event.data;
         if (data.error) {
@@ -415,7 +424,7 @@ function writeClipboardTextViaWorker(text: string, timeoutMs = 2000): Promise<bo
     return Promise.resolve(false);
   }
   return new Promise<boolean>((resolve) => {
-    const workerUrl = new URL("./clipboard-worker.ts", import.meta.url);
+    const workerHref = resolveClipboardWorkerUrl();
     let worker: Worker | null = null;
     let settled = false;
 
@@ -433,7 +442,7 @@ function writeClipboardTextViaWorker(text: string, timeoutMs = 2000): Promise<bo
     }, timeoutMs);
 
     try {
-      worker = new Worker(workerUrl.href);
+      worker = new Worker(workerHref);
       worker.onmessage = (event: MessageEvent<ClipboardWorkerResponse>) => {
         finish(event.data?.written === true);
       };

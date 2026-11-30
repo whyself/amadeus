@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const AMADEUS_TOAST_AUMID = "Amadeus.PersonalAgent";
@@ -482,8 +484,67 @@ export function isValidToastAumid(aumid: string): boolean {
   return SAFE_AUMID_RE.test(aumid);
 }
 
-export function resolveDefaultAmadeusIconPath(moduleUrl: string = import.meta.url): string {
-  return fileURLToPath(new URL("../../../assets/icons/amadeus-icon-256.png", moduleUrl));
+export function resolveBundledRootUrl(moduleUrl: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(moduleUrl);
+  } catch {
+    decoded = moduleUrl;
+  }
+  const winMatch = /^(file:\/\/\/B:\/~BUN\/root\/)/i.exec(decoded);
+  if (winMatch?.[1]) {
+    return winMatch[1];
+  }
+  const unixMatch = /^(file:\/\/\/\$bunfs\/root\/)/.exec(decoded);
+  if (unixMatch?.[1]) {
+    return unixMatch[1];
+  }
+  return null;
+}
+
+export function resolvePlatformWorkerUrl(
+  relativeSourceSpec: string,
+  bundledEntryPath: string,
+  moduleUrl: string = import.meta.url,
+): string {
+  const bundledRoot = resolveBundledRootUrl(moduleUrl);
+  if (bundledRoot !== null) {
+    return new URL(bundledEntryPath, bundledRoot).href;
+  }
+  return new URL(relativeSourceSpec, moduleUrl).href;
+}
+
+export function resolveWinToastWorkerUrl(moduleUrl: string = import.meta.url): string {
+  return resolvePlatformWorkerUrl(
+    "./win-toast-worker.ts",
+    "src/tui/platform/win-toast-worker.js",
+    moduleUrl,
+  );
+}
+
+export function resolveDefaultAmadeusIconPath(
+  moduleUrl: string = import.meta.url,
+  execPath: string = process.execPath,
+): string {
+  if (resolveBundledRootUrl(moduleUrl) !== null) {
+    return path.join(path.dirname(execPath), "assets", "icons", "amadeus-icon-256.png");
+  }
+  const sourcePath = fileURLToPath(
+    new URL("../../../assets/icons/amadeus-icon-256.png", moduleUrl),
+  );
+  if (existsSync(sourcePath)) {
+    return sourcePath;
+  }
+  const portablePath = path.join(
+    path.dirname(execPath),
+    "assets",
+    "icons",
+    "amadeus-icon-256.png",
+  );
+  if (existsSync(portablePath)) {
+    return portablePath;
+  }
+  return sourcePath;
 }
 
 export function normalizeWindowsToastContent(
@@ -1021,7 +1082,7 @@ export function createWindowsToastDispatcher(
     options?.iconPath === null
       ? undefined
       : (options?.iconPath ?? resolveDefaultAmadeusIconPath());
-  const workerHref = options?.workerUrl ?? new URL("./win-toast-worker.ts", import.meta.url).href;
+  const workerHref = options?.workerUrl ?? resolveWinToastWorkerUrl();
 
   let nextId = 1;
   let disposed = false;

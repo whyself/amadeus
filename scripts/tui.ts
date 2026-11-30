@@ -1,4 +1,5 @@
-import { createCliRenderer } from "@opentui/core";
+import { createCliRenderer, EditBuffer, ResourceContext } from "@opentui/core";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import {
   createHerdrPluginWithHandle,
   createMcpPluginWithHandle,
   createMindPluginWithHandle,
+  createPlatformAttachmentOpener,
   createSchedulerPluginWithHandle,
   FileMcpTokenStore,
   getMemoryPath,
@@ -37,9 +39,23 @@ import {
   createTuiPortRegistry,
 } from "../src/tui/app.ts";
 import type { TuiController } from "../src/tui/control/controller.ts";
+import type { ClipboardWorkerResponse } from "../src/tui/platform/clipboard-worker.ts";
 import { createFilePreferencesStore } from "../src/tui/platform/storage.ts";
-import { openSafeExternalUrl } from "../src/tui/platform/windows.ts";
+import {
+  resolveDefaultAmadeusIconPath,
+  resolveWinToastWorkerUrl,
+  type WindowsToastWorkerResponse,
+} from "../src/tui/platform/win-toast.ts";
+import { openSafeExternalUrl, resolveClipboardWorkerUrl } from "../src/tui/platform/windows.ts";
 import { assembleModelRuntime } from "./model-assembly.ts";
+import {
+  AMADEUS_VERSION,
+  formatTuiHelpText,
+  parseTuiCliAction,
+  type TuiCliAction,
+} from "./tui-cli.ts";
+
+export { AMADEUS_VERSION, formatTuiHelpText, parseTuiCliAction, type TuiCliAction };
 
 const CORE_SYSTEM_PROMPT = [
   "你是 Amadeus，一个 Windows 原生个人助手。",
@@ -301,7 +317,165 @@ function parseModelsConfigArg(argv: readonly string[] = process.argv.slice(2)): 
   }
   return undefined;
 }
-async function main(): Promise<void> {
+
+export interface TuiRuntimeSelfCheckReport {
+  readonly ok: boolean;
+  readonly version: string;
+  readonly opentuiNative: boolean;
+  readonly opentuiLibPath: string | null;
+  readonly iconPath: string;
+  readonly iconExists: boolean;
+  readonly attachmentWorker: boolean;
+  readonly clipboardWorker: boolean;
+  readonly toastWorker: boolean;
+}
+
+function probeWorkerRoundtrip<Req, Res>(
+  workerUrl: string,
+  payload: Req,
+  predicate: (response: Res) => boolean,
+  timeoutMs = 4_000,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let worker: Worker | null = null;
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        worker?.terminate();
+      } catch {
+        void 0;
+      }
+      worker = null;
+      resolve(ok);
+    };
+    const timer = setTimeout(() => {
+      finish(false);
+    }, timeoutMs);
+    try {
+      worker = new Worker(workerUrl);
+      worker.onmessage = (event: MessageEvent<Res>) => {
+        finish(predicate(event.data));
+      };
+      worker.onerror = () => {
+        finish(false);
+      };
+      worker.postMessage(payload);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+export async function runTuiRuntimeSelfCheck(): Promise<TuiRuntimeSelfCheckReport> {
+  let opentuiNative = false;
+  const ctx = new ResourceContext({ objectCapacity: 16, renderCellsMax: 256 });
+  try {
+    const eb = EditBuffer.create("unicode", ctx);
+    try {
+      eb.setText("Amadeus");
+      opentuiNative = eb.getText() === "Amadeus";
+    } finally {
+      eb.destroy();
+    }
+  } finally {
+    ctx.destroy();
+  }
+
+  const iconPath = resolveDefaultAmadeusIconPath();
+  const iconExists = existsSync(iconPath);
+
+  let attachmentWorker = false;
+  if (iconExists) {
+    const opener = createPlatformAttachmentOpener();
+    try {
+      const handle = await opener.open(iconPath, { maxBytes: 128 * 1024 });
+      try {
+        const bytes = await handle.readWithLimit(128 * 1024);
+        attachmentWorker =
+          handle.isFile &&
+          bytes.byteLength > 8 &&
+          bytes[0] === 0x89 &&
+          bytes[1] === 0x50 &&
+          bytes[2] === 0x4e &&
+          bytes[3] === 0x47;
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      await opener.close?.();
+    }
+  }
+
+  const clipboardWorker =
+    process.platform !== "win32"
+      ? true
+      : await probeWorkerRoundtrip<
+          { readonly id: number; readonly action: "write"; readonly text: string },
+          ClipboardWorkerResponse
+        >(
+          resolveClipboardWorkerUrl(),
+          { id: 7, action: "write", text: "" },
+          (res) => res?.id === 7 && res.written === false,
+        );
+
+  const toastWorker =
+    process.platform !== "win32"
+      ? true
+      : await probeWorkerRoundtrip<
+          {
+            readonly id: number;
+            readonly aumid: string;
+            readonly displayName: string;
+            readonly xml: string;
+          },
+          WindowsToastWorkerResponse
+        >(
+          resolveWinToastWorkerUrl(),
+          { id: 8, aumid: "", displayName: "Amadeus", xml: "<toast/>" },
+          (res) =>
+            res?.id === 8 &&
+            res.ok === false &&
+            (res.reason === "invalid_aumid" || res.reason === "suppressed_in_test_env"),
+        );
+
+  const ok =
+    opentuiNative && iconExists && attachmentWorker && clipboardWorker && toastWorker;
+
+  return {
+    ok,
+    version: AMADEUS_VERSION,
+    opentuiNative,
+    opentuiLibPath: process.env["OPENTUI_LIB_PATH"]?.trim() || null,
+    iconPath,
+    iconExists,
+    attachmentWorker,
+    clipboardWorker,
+    toastWorker,
+  };
+}
+
+export async function runTuiMain(): Promise<void> {
+  const cliAction = parseTuiCliAction(process.argv.slice(2));
+  if (cliAction === "version") {
+    process.stdout.write(`${AMADEUS_VERSION}\n`);
+    return;
+  }
+  if (cliAction === "help") {
+    process.stdout.write(`${formatTuiHelpText(AMADEUS_VERSION)}\n`);
+    return;
+  }
+  if (cliAction === "self_check") {
+    const report = await runTuiRuntimeSelfCheck();
+    process.stdout.write(`${JSON.stringify(report)}\n`);
+    if (!report.ok) {
+      throw new Error(`Runtime self-check failed: ${JSON.stringify(report)}`);
+    }
+    return;
+  }
+
   const dsWebEnabled = parseBool("AMADEUS_DS_WEB_TOOLS_ENABLED", true);
   const dsWebApiKey = process.env["AMADEUS_DS_WEB_TOOLS_API_KEY"]?.trim() ?? "";
   const dsWebBaseUrl = process.env["AMADEUS_DS_WEB_TOOLS_BASE_URL"]?.trim() || undefined;
@@ -618,7 +792,7 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) {
-  main().catch((error) => {
+  runTuiMain().catch((error) => {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`[amadeus-tui] 启动失败: ${message}\n`);
     process.exit(1);
