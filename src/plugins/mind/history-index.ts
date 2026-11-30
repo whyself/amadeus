@@ -24,6 +24,7 @@ import type {
   HistoryReadDocResult,
   HistorySearchHit,
   HistorySearchOptions,
+  HistorySearchScopeSummary,
   HistorySourceType,
 } from "./types.ts";
 
@@ -36,6 +37,38 @@ const MAX_SEARCH_LIMIT = 20;
 const SNIPPET_WINDOW_CHARS = 320;
 const WHITESPACE_RE = /\s+/;
 const EXPLICIT_FTS_OPERATOR_RE = /"|(?<![A-Za-z0-9_])(?:OR|NOT)(?![A-Za-z0-9_])/;
+const LINE_TIMESTAMP_RE = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)\]/gm;
+
+function formatLocalMinute(ms: number): string | undefined {
+  if (!Number.isFinite(ms) || ms <= 0) return undefined;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return undefined;
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${year}-${month}-${day} ${hours}:${minutes}`;
+}
+
+export function extractDocumentIndexedTimeRange(
+  rawBody: string,
+  validFromMs: number,
+): string | undefined {
+  let first: string | undefined;
+  let last: string | undefined;
+  LINE_TIMESTAMP_RE.lastIndex = 0;
+  for (const match of rawBody.matchAll(LINE_TIMESTAMP_RE)) {
+    const label = match[1];
+    if (!label) continue;
+    if (first === undefined) first = label;
+    last = label;
+  }
+  if (first !== undefined && last !== undefined) {
+    return first === last ? first : `${first} ~ ${last}`;
+  }
+  return formatLocalMinute(validFromMs);
+}
 
 interface CandidateRow {
   readonly doc_id: string;
@@ -677,6 +710,8 @@ export class MindHistoryIndex {
       const decay = computeTimeDecay(row.valid_from_ms, nowMs);
       const score = relevance * decay;
       const { snippet, anchor } = extractWindowSnippet(row.raw_body, snippetTokens, sourceType);
+      const indexedTimeRange = extractDocumentIndexedTimeRange(row.raw_body, row.valid_from_ms);
+      const totalChars = Array.from(row.raw_body).length;
       hits.push({
         docId: row.doc_id,
         sourceType,
@@ -684,6 +719,8 @@ export class MindHistoryIndex {
         sourceRef: row.source_ref,
         title: row.title,
         validFromMs: row.valid_from_ms,
+        ...(indexedTimeRange ? { indexedTimeRange } : {}),
+        totalChars,
         snippet,
         ...(anchor ? { anchor } : {}),
         ...(row.agent ? { agent: row.agent } : {}),
@@ -741,6 +778,8 @@ export class MindHistoryIndex {
     const returnedChars = end - offsetChars;
     const nextOffset = end < totalChars ? end : null;
 
+    const indexedTimeRange = extractDocumentIndexedTimeRange(row.raw_body, row.valid_from_ms);
+
     return {
       docId: row.doc_id,
       sourceType: row.source_type === "external_harness" ? "external_harness" : "session",
@@ -748,6 +787,7 @@ export class MindHistoryIndex {
       sourceRef: row.source_ref,
       title: row.title,
       validFromMs: row.valid_from_ms,
+      ...(indexedTimeRange ? { indexedTimeRange } : {}),
       ...(row.agent ? { agent: row.agent } : {}),
       ...(row.project ? { project: row.project } : {}),
       offsetChars,
@@ -755,6 +795,148 @@ export class MindHistoryIndex {
       totalChars,
       nextOffset,
       content,
+    };
+  }
+
+  getSearchScopeSummary(
+    options: Omit<HistorySearchOptions, "query" | "limit" | "nowMs">,
+  ): HistorySearchScopeSummary {
+    const db = this.requireDb();
+    if (options.sourceTypes !== undefined && options.sourceTypes.length === 0) {
+      return {
+        totalDocuments: 0,
+        sessionDocuments: 0,
+        externalDocuments: 0,
+        earliestTimeMs: null,
+        latestTimeMs: null,
+      };
+    }
+
+    const filterTypes =
+      options.sourceTypes && options.sourceTypes.length > 0
+        ? [...new Set(options.sourceTypes)]
+        : null;
+
+    if (options.agent && filterTypes && !filterTypes.includes("external_harness")) {
+      return {
+        totalDocuments: 0,
+        sessionDocuments: 0,
+        externalDocuments: 0,
+        earliestTimeMs: null,
+        latestTimeMs: null,
+      };
+    }
+
+    if (
+      options.agent &&
+      options.allowedBuiltinExternalAgents !== undefined &&
+      !options.allowedBuiltinExternalAgents.includes(options.agent)
+    ) {
+      return {
+        totalDocuments: 0,
+        sessionDocuments: 0,
+        externalDocuments: 0,
+        earliestTimeMs: null,
+        latestTimeMs: null,
+      };
+    }
+
+    const whereClauses: string[] = [];
+    const params: (string | number)[] = [];
+    const pushParam = (val: string | number): string => {
+      params.push(val);
+      return `?${params.length}`;
+    };
+
+    if (filterTypes) {
+      const placeholders = filterTypes.map((item) => pushParam(item)).join(", ");
+      whereClauses.push(`d.source_type IN (${placeholders})`);
+    }
+
+    if (options.allowedBuiltinExternalAgents !== undefined) {
+      const prefixLike = `${escapeLikePattern(EXTERNAL_BUILTIN_SOURCE_PLUGIN_PREFIX)}%`;
+      const prefixParam = pushParam(prefixLike);
+      const docPrefixParam = pushParam("ext:%");
+      const isBuiltinExpr = `(d.doc_id LIKE ${docPrefixParam} AND d.source_plugin LIKE ${prefixParam} ESCAPE '\\')`;
+      if (options.allowedBuiltinExternalAgents.length === 0) {
+        whereClauses.push(`NOT ${isBuiltinExpr}`);
+      } else {
+        const pluginPlaceholders = options.allowedBuiltinExternalAgents
+          .map((agent) => pushParam(externalSourcePluginName(agent)))
+          .join(", ");
+        whereClauses.push(
+          `(NOT ${isBuiltinExpr} OR d.source_plugin IN (${pluginPlaceholders}))`,
+        );
+      }
+    }
+
+    if (options.agent) {
+      const agentParam = pushParam(options.agent);
+      whereClauses.push(`d.agent = ${agentParam}`);
+    }
+
+    const projectFilter = options.project?.trim();
+    if (projectFilter && projectFilter.length > 0) {
+      const projParam = pushParam(`%${escapeLikePattern(projectFilter.toLowerCase())}%`);
+      whereClauses.push(`LOWER(COALESCE(d.project, '')) LIKE ${projParam} ESCAPE '\\'`);
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+    const rows = db
+      .query<
+        {
+          readonly source_type: string;
+          readonly agent: string | null;
+          readonly cnt: number;
+          readonly min_ms: number | null;
+          readonly max_ms: number | null;
+        },
+        (string | number)[]
+      >(
+        `
+          SELECT
+            d.source_type,
+            d.agent,
+            COUNT(*) AS cnt,
+            MIN(d.valid_from_ms) AS min_ms,
+            MAX(d.valid_from_ms) AS max_ms
+          FROM history_docs d
+          ${whereSql}
+          GROUP BY d.source_type, d.agent
+        `,
+      )
+      .all(...params);
+
+    let sessionDocuments = 0;
+    let externalDocuments = 0;
+    const externalByAgent: Record<string, number> = {};
+    let earliestTimeMs: number | null = null;
+    let latestTimeMs: number | null = null;
+
+    for (const row of rows) {
+      if (row.source_type === "session") {
+        sessionDocuments += row.cnt;
+      } else if (row.source_type === "external_harness") {
+        externalDocuments += row.cnt;
+        const key = row.agent && row.agent.length > 0 ? row.agent : "plugin";
+        externalByAgent[key] = (externalByAgent[key] ?? 0) + row.cnt;
+      }
+      if (row.min_ms !== null && Number.isFinite(row.min_ms) && row.min_ms > 0) {
+        earliestTimeMs =
+          earliestTimeMs === null ? row.min_ms : Math.min(earliestTimeMs, row.min_ms);
+      }
+      if (row.max_ms !== null && Number.isFinite(row.max_ms) && row.max_ms > 0) {
+        latestTimeMs = latestTimeMs === null ? row.max_ms : Math.max(latestTimeMs, row.max_ms);
+      }
+    }
+
+    return {
+      totalDocuments: sessionDocuments + externalDocuments,
+      sessionDocuments,
+      externalDocuments,
+      ...(Object.keys(externalByAgent).length > 0 ? { externalByAgent } : {}),
+      earliestTimeMs,
+      latestTimeMs,
     };
   }
 

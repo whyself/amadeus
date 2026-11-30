@@ -667,7 +667,11 @@ describe("mind history-index migration and end-to-end external sessions", () => 
         agent: "claude-code",
         project: "amadeus",
       });
+      expect(searchOut).toContain("[index_scope]");
+      expect(searchOut).toContain("filters=agent=claude-code, project=amadeus");
       expect(searchOut).toContain(`docId: ${expectedDocId}`);
+      expect(searchOut).toContain("indexedRange:");
+      expect(searchOut).toContain("totalChars:");
       expect(searchOut).not.toContain("[fallback: or]");
       expect(searchOut).not.toContain("<untrusted_content");
 
@@ -676,6 +680,7 @@ describe("mind history-index migration and end-to-end external sessions", () => 
         agent: "claude-code",
         project: "amadeus",
       });
+      expect(fallbackSearchOut).toContain("[index_scope]");
       expect(fallbackSearchOut).toContain("[fallback: or]");
       expect(fallbackSearchOut).toContain(`docId: ${expectedDocId}`);
 
@@ -683,14 +688,18 @@ describe("mind history-index migration and end-to-end external sessions", () => 
         query: "量子路由 换掉",
         agent: "codex",
       });
+      expect(wrongAgentFallback).toContain("[index_scope]");
+      expect(wrongAgentFallback).toContain("filters=agent=codex");
       expect(wrongAgentFallback).toContain("未找到");
 
       const page1 = await invokeToolViaHost(MIND_READ_HISTORY_TOOL_NAME, {
         docId: expectedDocId,
         offsetChars: 0,
       });
+      expect(page1).toContain("indexedRange:");
       expect(page1).toContain("returned=2000");
       expect(page1).toContain("nextOffset=2000");
+      expect(page1).toContain("remaining=");
       expect(page1).not.toContain("<untrusted_content");
       expect(page1).not.toContain("offloaded");
 

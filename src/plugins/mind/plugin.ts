@@ -58,6 +58,7 @@ import type {
   DaydreamBatchOutcome,
   DaydreamProgressUpdate,
   HistoryDocumentInput,
+  HistorySearchScopeSummary,
   HistorySourceType,
   MindCursor,
   MindDocumentContent,
@@ -352,6 +353,57 @@ function formatStatusReply(status: MindStatusView): string {
     `Daydream 游标: ${cursorText}`,
     `历史会话索引 (FTS5): 共 ${status.historyStats.totalDocuments} 篇 (主会话分段=${status.historyStats.sessionDocuments}, 外部会话=${status.historyStats.externalDocuments}${externalDetail})`,
   ].join("\n");
+}
+
+function formatLocalMinuteForScope(ms: number): string {
+  const date = new Date(ms);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${year}-${month}-${day} ${hours}:${minutes}`;
+}
+
+function formatSearchScopeHeader(params: {
+  readonly scope: HistorySearchScopeSummary;
+  readonly sourceTypes?: readonly HistorySourceType[];
+  readonly agent?: ExternalAgentId;
+  readonly project?: string;
+  readonly externalEnabled: boolean;
+}): string {
+  const { scope } = params;
+  const externalAgents = scope.externalByAgent
+    ? Object.entries(scope.externalByAgent)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")
+    : "";
+  const externalPart = params.externalEnabled
+    ? externalAgents.length > 0
+      ? `external_harness=${scope.externalDocuments}[${externalAgents}]`
+      : `external_harness=${scope.externalDocuments}`
+    : "external_harness=off";
+  const rangePart =
+    scope.earliestTimeMs !== null && scope.latestTimeMs !== null
+      ? (() => {
+          const earliest = formatLocalMinuteForScope(scope.earliestTimeMs);
+          const latest = formatLocalMinuteForScope(scope.latestTimeMs);
+          return earliest === latest ? earliest : `${earliest} ~ ${latest}`;
+        })()
+      : "empty";
+  const filters: string[] = [];
+  if (params.sourceTypes && params.sourceTypes.length > 0) {
+    filters.push(`sourceTypes=${params.sourceTypes.join(",")}`);
+  }
+  if (params.agent) {
+    filters.push(`agent=${params.agent}`);
+  }
+  if (params.project) {
+    filters.push(`project=${params.project}`);
+  }
+  const filterSuffix = filters.length > 0 ? ` | filters=${filters.join(", ")}` : "";
+  return `[index_scope] totalDocs=${scope.totalDocuments} (session=${scope.sessionDocuments}, ${externalPart}) | indexedRange=${rangePart}${filterSuffix}`;
 }
 
 export function createMindPluginWithHandle(options: MindPluginOptions): MindPluginHandle {
@@ -1073,12 +1125,26 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
             const rawLimit = args["limit"];
             const limit =
               typeof rawLimit === "number" && Number.isInteger(rawLimit) ? rawLimit : 6;
+            const enabledExternalAgents = rt.externalSync.getEnabledAgents();
+            const searchScope = rt.historyIndex.getSearchScopeSummary({
+              ...(sourceTypes !== undefined ? { sourceTypes } : {}),
+              ...(agentFilter ? { agent: agentFilter } : {}),
+              ...(projectFilter ? { project: projectFilter } : {}),
+              allowedBuiltinExternalAgents: enabledExternalAgents,
+            });
+            const scopeHeader = formatSearchScopeHeader({
+              scope: searchScope,
+              ...(sourceTypes !== undefined ? { sourceTypes } : {}),
+              ...(agentFilter ? { agent: agentFilter } : {}),
+              ...(projectFilter ? { project: projectFilter } : {}),
+              externalEnabled: rt.toggles.indexExternalSessions,
+            });
             const hits = rt.historyIndex.search({
               query,
               ...(sourceTypes !== undefined ? { sourceTypes } : {}),
               ...(agentFilter ? { agent: agentFilter } : {}),
               ...(projectFilter ? { project: projectFilter } : {}),
-              allowedBuiltinExternalAgents: rt.externalSync.getEnabledAgents(),
+              allowedBuiltinExternalAgents: enabledExternalAgents,
               limit,
               nowMs: now().getTime(),
             });
@@ -1089,21 +1155,30 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
                 !rt.toggles.indexExternalSessions && includesExternal
                   ? "（提示：当前外部 Agent 会话索引开关为 off，如需检索 Claude Code / Codex / AGY 历史可执行 /mind toggle external 开启。）"
                   : "";
-              return `在历史会话索引中未找到与 "${query.trim()}" 匹配的记录。${offHint}`;
+              return `${scopeHeader}\n在历史会话索引中未找到与 "${query.trim()}" 匹配的记录。${offHint}`;
             }
             const usedOrFallback = hits.some((hit) => hit.fallback === "or");
             const formatted = hits
               .map((hit, idx) => {
                 const refLine = hit.anchor ? `${hit.sourceRef} (anchor: ${hit.anchor})` : hit.sourceRef;
-                const docLine =
-                  hit.sourceType === "external_harness" ? `\n   docId: ${hit.docId}` : "";
-                return `${idx + 1}. [${hit.sourceType}] ${hit.title}\n   ref: ${refLine}${docLine}\n   snippet: ${hit.snippet}`;
+                const metaParts: string[] = [];
+                if (hit.sourceType === "external_harness") {
+                  metaParts.push(`docId: ${hit.docId}`);
+                }
+                if (hit.indexedTimeRange) {
+                  metaParts.push(`indexedRange: ${hit.indexedTimeRange}`);
+                }
+                if (hit.totalChars !== undefined) {
+                  metaParts.push(`totalChars: ${hit.totalChars}`);
+                }
+                const metaLine = metaParts.length > 0 ? `\n   ${metaParts.join(" | ")}` : "";
+                return `${idx + 1}. [${hit.sourceType}] ${hit.title}\n   ref: ${refLine}${metaLine}\n   snippet: ${hit.snippet}`;
               })
               .join("\n\n");
             if (usedOrFallback) {
-              return `[fallback: or] 严格全词 AND 匹配未命中，已自动启用宽松 OR 匹配（已按相关度与时间排序）：\n\n${formatted}`;
+              return `${scopeHeader}\n[fallback: or] 严格全词 AND 匹配未命中，已自动启用宽松 OR 匹配（已按相关度与时间排序）：\n\n${formatted}`;
             }
-            return formatted;
+            return `${scopeHeader}\n\n${formatted}`;
           },
         },
         {
@@ -1174,17 +1249,20 @@ export function createMindPluginWithHandle(options: MindPluginOptions): MindPlug
               if (!page) {
                 return `未找到可读的历史文档 "${docIdRaw.trim()}"（可能不存在、已更新或对应外部源未开启），请重新调用 mind_search_history 检索。`;
               }
+              const remainingChars = Math.max(0, page.totalChars - (page.offsetChars + page.returnedChars));
               const nextLine =
                 page.nextOffset !== null
-                  ? `nextOffset=${page.nextOffset}`
+                  ? `nextOffset=${page.nextOffset}, remaining=${remainingChars}`
                   : "已读至末尾";
-              return [
+              const headerLines = [
                 `[${page.sourceType}] ${page.title}`,
                 `docId: ${page.docId} | ref: ${page.sourceRef}`,
+                ...(page.indexedTimeRange ? [`indexedRange: ${page.indexedTimeRange}`] : []),
                 `page: offset=${page.offsetChars}, returned=${page.returnedChars}, total=${page.totalChars} (${nextLine})`,
                 "",
                 page.content,
-              ].join("\n");
+              ];
+              return headerLines.join("\n");
             }
 
             let segment: number;

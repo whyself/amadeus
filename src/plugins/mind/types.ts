@@ -265,12 +265,23 @@ export interface HistorySearchHit {
   readonly sourceRef: string;
   readonly title: string;
   readonly validFromMs: number;
+  readonly indexedTimeRange?: string;
+  readonly totalChars?: number;
   readonly snippet: string;
   readonly anchor?: string;
   readonly agent?: string;
   readonly project?: string;
   readonly score: number;
   readonly fallback?: "or";
+}
+
+export interface HistorySearchScopeSummary {
+  readonly totalDocuments: number;
+  readonly sessionDocuments: number;
+  readonly externalDocuments: number;
+  readonly externalByAgent?: Readonly<Record<string, number>>;
+  readonly earliestTimeMs: number | null;
+  readonly latestTimeMs: number | null;
 }
 
 export interface HistoryReadDocOptions {
@@ -286,6 +297,7 @@ export interface HistoryReadDocResult {
   readonly sourceRef: string;
   readonly title: string;
   readonly validFromMs: number;
+  readonly indexedTimeRange?: string;
   readonly agent?: string;
   readonly project?: string;
   readonly offsetChars: number;
