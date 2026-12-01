@@ -614,11 +614,6 @@ export class McpClientManager {
     const seen = new Set<string>();
     for (const spec of options.servers) {
       validateServerId(spec.id);
-      if (spec.alwaysLoad === true) {
-        throw new Error(
-          `MCP server "${spec.id}" sets alwaysLoad: true, which is disabled until SessionHost supports versioned dynamic tool registration.`,
-        );
-      }
       if (seen.has(spec.id)) {
         throw new Error(`Duplicate MCP server id "${spec.id}".`);
       }
@@ -773,7 +768,7 @@ export class McpClientManager {
       id: entry.config.id,
       transport: entry.config.transport,
       enabled: entry.enabled,
-      alwaysLoad: false,
+      alwaysLoad: entry.config.alwaysLoad === true,
       defaultPolicy: entry.config.defaultPolicy ?? "ask",
       trustReadOnlyHint: entry.config.trustReadOnlyHint === true,
       status: entry.status,
@@ -1850,7 +1845,7 @@ export class McpClientManager {
     );
   }
 
-  formatTurnMetaSummary(): readonly string[] {
+  formatTurnMetaSummary(directServerIds?: ReadonlySet<string>): readonly string[] {
     const views = this.listServers();
     if (views.length === 0) return [];
     const parts = views.map((view) => {
@@ -1858,7 +1853,8 @@ export class McpClientManager {
         if (view.defaultPolicy === "deny") {
           return `${view.id} (connected, denied_by_policy)`;
         }
-        return `${view.id} (connected, ${view.toolCount} tools${view.resourceSupported ? ", resources" : ""})`;
+        const directPart = directServerIds?.has(view.id) ? ", direct" : "";
+        return `${view.id} (connected, ${view.toolCount} tools${directPart}${view.resourceSupported ? ", resources" : ""})`;
       }
       return `${view.id} (${view.status})`;
     });

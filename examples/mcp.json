@@ -4,12 +4,15 @@
       "id": "playwright",
       "transport": "stdio",
       "enabled": true,
+      "alwaysLoad": true,
       "command": "npx",
       "args": [
         "-y",
         "@playwright/mcp@latest",
-        "--extension",
-        "--background"
+        "--headless",
+        "--caps=vision",
+        "--timeout-action",
+        "15000"
       ],
       "env": {
         "NODE_OPTIONS": "--dns-result-order=ipv4first"
@@ -24,7 +27,7 @@
         "initialDelayMs": 1000,
         "maxDelayMs": 10000
       },
-      "instructions": "用于需要本机登录态、动态前端交互或截图检查的网页任务，默认通过 Playwright 官方扩展在后台标签组中操作；涉及提交表单、登录、发布或上传文件前必须先征得用户确认。"
+      "instructions": "用于需要动态前端交互、页面快照或截图检查的网页任务；默认以独立无头浏览器运行并开启原生工具直出，涉及提交表单、登录、发布或上传文件前必须先征得用户确认。"
     },
     {
       "id": "github",

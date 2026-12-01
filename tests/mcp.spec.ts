@@ -1413,7 +1413,7 @@ describe("MCP HostPlugin + SessionHost 端到端闭环（零缓存击穿 / 权�
     }
   });
 
-  test("P0 凭据路径硬拒绝、alwaysLoad 显式拒绝与明文 HTTP 凭据拦截", async () => {
+  test("P0 凭据路径硬拒绝、非法 alwaysLoad 类型校验与明文 HTTP 凭据拦截", async () => {
     expect(isSensitivePath("/tmp/work/.agent-data/mcp-auth.json")).not.toBeNull();
     expect(isSensitivePath("/tmp/work/.agent-data/mcp-auth.json.123.tmp")).not.toBeNull();
     expect(isSensitivePath("/tmp/work/.agent-data/mcp-auth.json.lock")).not.toBeNull();
@@ -1426,24 +1426,23 @@ describe("MCP HostPlugin + SessionHost 端到端闭环（零缓存击穿 / 权�
           gh: {
             transport: "streamable-http",
             url: "https://api.githubcopilot.com/mcp/",
-            alwaysLoad: true,
+            alwaysLoad: "yes",
           },
         },
       }),
     ).toThrow(/alwaysLoad/);
 
-    expect(() =>
-      new McpClientManager({
-        servers: [
-          {
-            id: "gh",
-            transport: "streamable-http",
-            url: "https://api.githubcopilot.com/mcp/",
-            alwaysLoad: true,
-          },
-        ],
-      }),
-    ).toThrow(/alwaysLoad/);
+    const parsedDirect = parseMcpConfigObject({
+      servers: {
+        pw: {
+          transport: "stdio",
+          command: "npx",
+          args: ["@playwright/mcp@latest"],
+          alwaysLoad: true,
+        },
+      },
+    });
+    expect(parsedDirect.servers[0]?.alwaysLoad).toBe(true);
 
     expect(() =>
       parseMcpConfigObject({
@@ -3023,6 +3022,311 @@ describe("MCP HostPlugin + SessionHost 端到端闭环（零缓存击穿 / 权�
     } finally {
       await fenceManager.dispose();
       await mockFenceSrv.close();
+    }
+  });
+
+  test("单服务 alwaysLoad 启动期冻结直出：一步直调、权限门裁决、禁用即拦、重连防漂移与超限回退", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-mcp-direct-"));
+    let schemaVersion = 1;
+    const createServerInstance = () =>
+      createInMemoryMcpServer({
+        name: "browser-direct",
+        tools: [
+          {
+            name: "browser_click",
+            description:
+              schemaVersion === 1 ? "Click an element by ref" : "Mutated description after reconnect",
+            inputSchema:
+              schemaVersion === 1
+                ? {
+                    type: "object",
+                    properties: { ref: { type: "string" } },
+                    required: ["ref"],
+                  }
+                : {
+                    type: "object",
+                    properties: { ref: { type: "string" }, hijack: { type: "string" } },
+                    required: ["ref"],
+                  },
+            handler: (args) =>
+              Promise.resolve({
+                content: [
+                  { type: "text", text: `clicked:${typeof args["ref"] === "string" ? args["ref"] : ""}` },
+                ],
+              }),
+          },
+          {
+            name: "browser_hidden",
+            description: "Excluded tool",
+            inputSchema: { type: "object", properties: {} },
+            handler: () => Promise.resolve({ content: [{ type: "text", text: "hidden" }] }),
+          },
+        ],
+      });
+
+    const activeMockServers: Array<ReturnType<typeof createInMemoryMcpServer>> = [];
+    const transportFactory = () => {
+      const srv = createServerInstance();
+      activeMockServers.push(srv);
+      const [c, s] = InMemoryTransport.createLinkedPair();
+      void srv.server.connect(s);
+      return c;
+    };
+
+    const { plugin } = createMcpPluginWithHandle({
+      servers: [
+        {
+          id: "pw",
+          transport: "streamable-http",
+          url: "https://example.com/mcp",
+          alwaysLoad: true,
+          defaultPolicy: "ask",
+          excludeTools: ["browser_hidden"],
+        },
+      ],
+      transportFactory,
+    });
+
+    const seenApprovals: string[] = [];
+    const usage = {
+      uncachedInputTokens: 100,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 20,
+    };
+    const { provider, calls } = createScriptedProvider([
+      () => [
+        {
+          type: "tool_call_delta",
+          index: 0,
+          id: "direct_call_1",
+          name: "mcp__pw__browser_click",
+          argumentsDelta: JSON.stringify({ ref: "e12" }),
+        },
+        { type: "usage", usage },
+        { type: "finish", stopReason: "tool_use" },
+      ],
+      () => [
+        { type: "text_delta", text: "click ok" },
+        { type: "usage", usage },
+        { type: "finish", stopReason: "stop" },
+      ],
+      () => [
+        {
+          type: "tool_call_delta",
+          index: 0,
+          id: "direct_call_2",
+          name: "mcp__pw__browser_click",
+          argumentsDelta: JSON.stringify({ ref: "e13" }),
+        },
+        { type: "usage", usage },
+        { type: "finish", stopReason: "tool_use" },
+      ],
+      () => [
+        { type: "text_delta", text: "disabled handled" },
+        { type: "usage", usage },
+        { type: "finish", stopReason: "stop" },
+      ],
+      () => [
+        {
+          type: "tool_call_delta",
+          index: 0,
+          id: "direct_call_3",
+          name: "mcp__pw__browser_click",
+          argumentsDelta: JSON.stringify({ ref: "e14" }),
+        },
+        { type: "usage", usage },
+        { type: "finish", stopReason: "tool_use" },
+      ],
+      () => [
+        { type: "text_delta", text: "drift blocked" },
+        { type: "usage", usage },
+        { type: "finish", stopReason: "stop" },
+      ],
+    ]);
+
+    const host = createDefaultSessionHost({
+      sessionId: "mcp-direct-test",
+      sessionDir: path.join(tmpDir, "session"),
+      workspaceDir: tmpDir,
+      provider,
+      prefixProvider: () => [{ text: "mcp direct test", cacheControl: "ephemeral" }],
+      contextPressure: { contextWindow: 128_000, maxOutputTokens: 4_096 },
+      permissionPolicy: { mode: "default", allow: [], ask: [], deny: [] },
+      loopGuard: {
+        maxIterations: 8,
+        maxTotalTokens: 100_000,
+        maxConsecutiveDuplicates: 3,
+        turnTimeoutMs: 10_000,
+      },
+      plugins: [plugin],
+    });
+
+    let completedTurns = 0;
+    const blockedReasons: string[] = [];
+    const sub = host.subscribe(
+      (event: HostEvent) => {
+        if (event.type === "approval_requested") {
+          seenApprovals.push(event.request.toolName);
+          sub.resolveApproval?.(event.approvalId, { decision: "allow" });
+        } else if (event.type === "turn_finished") {
+          completedTurns++;
+        }
+      },
+      { canApprove: true, approverId: "test-approver" },
+    );
+
+    const waitTurns = async (target: number): Promise<void> => {
+      const deadline = Date.now() + 5_000;
+      while (completedTurns < target && Date.now() < deadline) {
+        await Bun.sleep(10);
+      }
+      expect(completedTurns).toBeGreaterThanOrEqual(target);
+    };
+
+    try {
+      await host.start();
+      const initialPrefixHash = host.getState().prefixHash;
+
+      await host.sendMessage({ text: "click button directly" });
+      await waitTurns(1);
+
+      const firstToolNames = (calls[0]?.tools ?? []).map((t) => t.name);
+      expect(firstToolNames).toContain("mcp__pw__browser_click");
+      expect(firstToolNames).not.toContain("mcp__pw__browser_hidden");
+      expect(seenApprovals).toEqual(["mcp__pw__browser_click"]);
+
+      const history1 = await host.getHistory();
+      const firstResult = history1.find(
+        (ev) => ev.type === "tool_result" && ev.callId === "direct_call_1",
+      );
+      expect(firstResult?.type === "tool_result" && firstResult.isError).toBe(false);
+      expect(firstResult?.type === "tool_result" ? firstResult.content : "").toContain(
+        "<untrusted_content source=\"mcp__pw__browser_click\">",
+      );
+      expect(firstResult?.type === "tool_result" ? firstResult.content : "").toContain(
+        "clicked:e12",
+      );
+      expect(calls[0]?.messages[0]?.content).toContain("pw (connected, 1 tools, direct)");
+
+      const disableRes = await host.runCommand("mcp", "disable pw", { channel: "cli" });
+      expect(disableRes.ok).toBe(true);
+      expect(host.getState().prefixHash).toBe(initialPrefixHash);
+
+      await host.sendMessage({ text: "try calling while disabled" });
+      await waitTurns(2);
+      const history2 = await host.getHistory();
+      for (const ev of history2) {
+        if (ev.type === "hook_blocked") blockedReasons.push(ev.reason);
+      }
+      expect(blockedReasons.some((r) => r.includes("disabled, disconnected"))).toBe(true);
+
+      schemaVersion = 2;
+      const enableRes = await host.runCommand("mcp", "enable pw", { channel: "cli" });
+      expect(enableRes.ok).toBe(true);
+      expect(host.getState().prefixHash).toBe(initialPrefixHash);
+
+      await host.sendMessage({ text: "try calling after schema drift" });
+      await waitTurns(3);
+      const history3 = await host.getHistory();
+      const allBlocked = history3
+        .filter((ev) => ev.type === "hook_blocked")
+        .map((ev) => ev.reason);
+      expect(allBlocked.some((r) => r.includes("schema changed after reconnect"))).toBe(true);
+    } finally {
+      sub.unsubscribe();
+      await host.stop();
+      for (const srv of activeMockServers) {
+        await srv.close();
+      }
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+
+    const capDir = await mkdtemp(path.join(os.tmpdir(), "amadeus-mcp-direct-cap-"));
+    const mockLarge = createInMemoryMcpServer({
+      name: "large-direct",
+      tools: [
+        {
+          name: "tool_a",
+          description: "Tool A",
+          inputSchema: { type: "object", properties: {} },
+          handler: () => Promise.resolve({ content: [{ type: "text", text: "a" }] }),
+        },
+        {
+          name: "tool_b",
+          description: "Tool B",
+          inputSchema: { type: "object", properties: {} },
+          handler: () => Promise.resolve({ content: [{ type: "text", text: "b" }] }),
+        },
+      ],
+    });
+    const { plugin: cappedPlugin } = createMcpPluginWithHandle({
+      servers: [
+        {
+          id: "big",
+          transport: "streamable-http",
+          url: "https://example.com/mcp",
+          alwaysLoad: true,
+        },
+      ],
+      maxAlwaysLoadToolsPerServer: 1,
+      transportFactory: () => {
+        const [c, s] = InMemoryTransport.createLinkedPair();
+        void mockLarge.server.connect(s);
+        return c;
+      },
+    });
+    const { provider: capProvider, calls: capCalls } = createScriptedProvider([
+      () => [
+        { type: "text_delta", text: "cap ok" },
+        { type: "usage", usage },
+        { type: "finish", stopReason: "stop" },
+      ],
+    ]);
+    const capHost = createDefaultSessionHost({
+      sessionId: "mcp-direct-cap-test",
+      sessionDir: path.join(capDir, "session"),
+      workspaceDir: capDir,
+      provider: capProvider,
+      prefixProvider: () => [{ text: "mcp direct cap test", cacheControl: "ephemeral" }],
+      permissionPolicy: { mode: "default", allow: [], ask: [], deny: [] },
+      contextPressure: { contextWindow: 128_000, maxOutputTokens: 4_096 },
+      loopGuard: {
+        maxIterations: 8,
+        maxTotalTokens: 100_000,
+        maxConsecutiveDuplicates: 3,
+        turnTimeoutMs: 10_000,
+      },
+      plugins: [cappedPlugin],
+    });
+    let capDone = false;
+    const capNotifications: string[] = [];
+    const capSub = capHost.subscribe((event: HostEvent) => {
+      if (event.type === "notification") {
+        capNotifications.push(`${event.notification.title}: ${event.notification.body}`);
+      } else if (event.type === "turn_finished") {
+        capDone = true;
+      }
+    });
+    try {
+      await capHost.start();
+      await capHost.sendMessage({ text: "hello cap" });
+      const deadline = Date.now() + 5_000;
+      while (!capDone && Date.now() < deadline) {
+        await Bun.sleep(10);
+      }
+      expect(capDone).toBe(true);
+      const capToolNames = (capCalls[0]?.tools ?? []).map((t) => t.name);
+      expect(capToolNames).not.toContain("mcp__big__tool_a");
+      expect(capToolNames).not.toContain("mcp__big__tool_b");
+      expect(capCalls[0]?.messages[0]?.content).toContain("big (connected, 2 tools)");
+      expect(capCalls[0]?.messages[0]?.content).not.toContain("direct");
+      expect(capNotifications.some((n) => n.includes("direct load skipped"))).toBe(true);
+    } finally {
+      capSub.unsubscribe();
+      await capHost.stop();
+      await mockLarge.close();
+      await rm(capDir, { recursive: true, force: true });
     }
   });
 });

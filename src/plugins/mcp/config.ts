@@ -259,12 +259,11 @@ export function parseMcpConfigObject(
     validateServerId(id);
     const transport = item["transport"];
     const enabled = typeof item["enabled"] === "boolean" ? item["enabled"] : undefined;
-    const alwaysLoad = typeof item["alwaysLoad"] === "boolean" ? item["alwaysLoad"] : undefined;
-    if (alwaysLoad === true) {
-      throw new Error(
-        `Invalid "${entryPath}.alwaysLoad": alwaysLoad is disabled until versioned dynamic tool registration is supported by SessionHost.`,
-      );
+    const rawAlwaysLoad = item["alwaysLoad"];
+    if (rawAlwaysLoad !== undefined && typeof rawAlwaysLoad !== "boolean") {
+      throw new Error(`Expected boolean at "${entryPath}.alwaysLoad".`);
     }
+    const alwaysLoad = rawAlwaysLoad;
     const defaultPolicy = parseDefaultPolicy(item["defaultPolicy"], `${entryPath}.defaultPolicy`);
     const trustReadOnlyHint =
       typeof item["trustReadOnlyHint"] === "boolean" ? item["trustReadOnlyHint"] : undefined;

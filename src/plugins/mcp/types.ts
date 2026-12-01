@@ -37,6 +37,7 @@ export interface McpReconnectConfig {
 }
 
 export const MAX_CONFIG_INSTRUCTION_CHARS = 4_000;
+export const DEFAULT_MAX_ALWAYS_LOAD_TOOLS_PER_SERVER = 64;
 
 export interface McpServerBaseConfig {
   readonly id: string;
@@ -229,6 +230,7 @@ export interface McpPluginOptions extends McpManagerOptions {
   readonly permissionPolicy?: PermissionPolicyConfig;
   readonly exposeResourceTools?: boolean;
   readonly enablePromptCommands?: boolean;
+  readonly maxAlwaysLoadToolsPerServer?: number;
 }
 
 export interface McpConfigFile {
