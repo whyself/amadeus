@@ -110,6 +110,7 @@ const CORE_SYSTEM_PROMPT = [
   "注重与用户的交流感，保持对话轻快及时，不要为了硬扛复杂耗时任务让用户久等；遇到多步排查、批量处理或重型工程任务时，先简明说明思路并经用户同意后交由外部 Agent 异步负责，你继续留在主会话与用户沟通跟进。",
   "你每轮回复结束即进入休眠，不会后台自检或自动醒来；严禁在未成功建立有效触发器或定时任务前向用户承诺“我会继续盯着 / 好了马上通知你 / 一有结果转给你”等空头承诺；若未建立订阅，必须诚实说明不会自动醒来。",
   "你运行在纯文本终端界面中，无法直接向用户展示图片；需要用户查看截图、二维码或本地文件时，必须在回复中直接给出本地文件绝对路径。",
+  "临时草稿、中间转换文件、一次性脚本与非交付截图等中间产物一律写入环境声明的临时目录（scratch_dir），严禁散落在工作区根目录或源码目录；任务完成后主动用 trash_file 清理不再需要的临时文件；调用浏览器截图时若无指定交付路径，优先使用浏览器默认输出目录或写入 scratch_dir。",
 ].join("\n");
 
 export type CliPluginId = "mind" | "mcp" | "ds-web-tools";
@@ -183,6 +184,7 @@ interface EnvConfig {
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
   readonly workspaceDir: string;
+  readonly scratchDir: string;
   readonly dataDir: string;
   readonly pluginsConfigPath: string;
   readonly mcpConfigPath: string;
@@ -622,6 +624,11 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
   const permissionMode =
     cli.permissionMode ?? parsePermissionMode(process.env["AMADEUS_PERMISSION_MODE"]);
   const workspaceDir = process.cwd();
+  const customScratchDir = process.env["AMADEUS_SCRATCH_DIR"]?.trim();
+  const scratchDir =
+    customScratchDir && customScratchDir.length > 0
+      ? path.resolve(workspaceDir, customScratchDir)
+      : path.join(path.resolve(workspaceDir), ".tmp");
   const { dataDir, isCustomDataDir } = resolveCliDataDir(cli.dataDir, process.env);
   const pluginsConfigPath = path.resolve(
     cli.pluginsConfigPath ??
@@ -727,6 +734,7 @@ function readEnvConfig(cli: CliArgs): EnvConfig {
     contextWindow,
     maxOutputTokens,
     workspaceDir,
+    scratchDir,
     dataDir,
     pluginsConfigPath,
     mcpConfigPath,
@@ -1668,6 +1676,7 @@ async function buildSessionHost(
     sessionId: sessionName,
     sessionDir,
     workspaceDir: env.workspaceDir,
+    scratchDir: env.scratchDir,
     provider,
     prefixProvider: () => [
       { text: CORE_SYSTEM_PROMPT, cacheControl: "ephemeral" },

@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   buildTuiPathPolicy,
   resolveInitialPermissionMode,
+  resolveScratchDir,
   resolveTuiDataPaths,
 } from "../../scripts/tui.ts";
 import { emptyUsage, evaluatePathAccess } from "../../src/index.ts";
@@ -830,6 +831,36 @@ describe("TUI Windows 平台纯 TS 编解码与本地持久化", () => {
         customTokenPolicy,
       ).decision,
     ).toBe("allow");
+
+    const workDir = path.resolve("C:\\work");
+    expect(resolveScratchDir(workDir, {})).toBe(path.join(workDir, ".tmp"));
+    expect(resolveScratchDir(workDir, { AMADEUS_SCRATCH_DIR: "cache/tmp" })).toBe(
+      path.join(workDir, "cache", "tmp"),
+    );
+    const customScratch = path.resolve("C:\\scratch-area");
+    expect(resolveScratchDir(workDir, { AMADEUS_SCRATCH_DIR: customScratch })).toBe(customScratch);
+
+    const scratchPolicy = buildTuiPathPolicy(workDir, defaults, undefined, customScratch);
+    expect(
+      evaluatePathAccess(path.join(workDir, ".tmp", "draft.md"), "write", scratchPolicy).decision,
+    ).toBe("allow");
+    expect(
+      evaluatePathAccess(path.join(customScratch, "note.txt"), "write", scratchPolicy).decision,
+    ).toBe("allow");
+
+    const hostileScratchPolicy = buildTuiPathPolicy(
+      workDir,
+      defaults,
+      undefined,
+      path.join(defaults.dataDir, "sessions"),
+    );
+    expect(
+      evaluatePathAccess(
+        path.join(defaults.dataDir, "sessions", "main", "seg-0001.jsonl"),
+        "write",
+        hostileScratchPolicy,
+      ).decision,
+    ).toBe("deny");
   });
 
   test("expandFoldedPastesLiteral 单遍扫描展开，不误替换前段原文中的后续占位符", () => {

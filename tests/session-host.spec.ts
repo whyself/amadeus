@@ -5429,6 +5429,10 @@ describe("SessionHost 审核回归防线（P0/P1/P2）", () => {
       const systemText = (calls[0]?.system ?? []).map((b) => b.text).join("\n");
       expect(systemText).toContain("<workspace_environment>");
       expect(systemText).toContain(`workspace_dir: ${path.resolve(dirs.workspaceDir)}`);
+      expect(systemText).toContain(
+        `scratch_dir: ${path.join(path.resolve(dirs.workspaceDir), ".tmp")}`,
+      );
+      expect(systemText).toContain("trash_file");
 
       const createdFile = path.join(dirs.workspaceDir, "rel", "hello.txt");
       expect(await Bun.file(createdFile).text()).toBe("hello workspace");
@@ -5439,6 +5443,36 @@ describe("SessionHost 审核回归防线（P0/P1/P2）", () => {
       expect(searchResult?.type === "tool_result" ? searchResult.content : "").toContain(
         `${createdFile}:1: hello workspace`,
       );
+
+      await host.stop();
+    } finally {
+      await dirs.cleanup();
+    }
+  });
+
+  test("createDefaultSessionHost 支持自定义 scratchDir 并规范注入静态环境块", async () => {
+    const dirs = await createTempEnv();
+    try {
+      const customScratch = path.join(dirs.rootDir, "custom-scratch");
+      const { provider, calls } = createScriptedProvider([
+        () => yieldChunks(textChunks("scratch-ok")),
+      ]);
+
+      const host = createDefaultSessionHost({
+        ...makeBaseConfig(dirs, provider, {
+          permissionPolicy: { mode: "full_access", deny: [], ask: [], allow: [] },
+        }),
+        scratchDir: customScratch,
+      });
+      const { waitTurn } = collectEvents(host);
+      await host.start();
+
+      const receipt = await host.sendMessage({ text: "hello" });
+      const finished = await waitTurn(receipt.turnId);
+      expect(finished.outcome).toBe("completed");
+
+      const systemText = (calls[0]?.system ?? []).map((b) => b.text).join("\n");
+      expect(systemText).toContain(`scratch_dir: ${path.resolve(customScratch)}`);
 
       await host.stop();
     } finally {

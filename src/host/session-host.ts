@@ -5064,11 +5064,17 @@ export function createSessionHost(config: SessionHostConfig): SessionHost {
 }
 
 export interface DefaultSessionHostConfig extends SessionHostConfig {
+  readonly scratchDir?: string;
   readonly builtinTools?: Omit<BuiltinToolsOptions, "pathPolicy">;
 }
 
-function createBuiltinToolsHostPlugin(options: BuiltinToolsOptions): HostPlugin {
+interface BuiltinToolsHostPluginOptions extends BuiltinToolsOptions {
+  readonly scratchDir?: string;
+}
+
+function createBuiltinToolsHostPlugin(options: BuiltinToolsHostPluginOptions): HostPlugin {
   const workspaceDir = options.workspaceDir ? path.resolve(options.workspaceDir) : undefined;
+  const scratchDir = options.scratchDir ? path.resolve(options.scratchDir) : undefined;
   return {
     name: "builtin-tools",
     setup(api) {
@@ -5085,7 +5091,15 @@ function createBuiltinToolsHostPlugin(options: BuiltinToolsOptions): HostPlugin 
             text: [
               "<workspace_environment>",
               `workspace_dir: ${workspaceDir}`,
+              ...(scratchDir ? [`scratch_dir: ${scratchDir}`] : []),
               "Relative paths passed to built-in file tools resolve against workspace_dir.",
+              ...(scratchDir
+                ? [
+                    "Write all temporary artifacts (drafts, intermediate data, helper scripts, non-deliverable screenshots/exports) inside scratch_dir instead of workspace_dir root or project source directories.",
+                    "Clean up temporary artifacts in scratch_dir with trash_file once the task finishes unless the user asks to keep them.",
+                    "For browser screenshots or downloads without an explicit deliverable path, prefer the tool's default output directory or save inside scratch_dir rather than writing bare relative filenames to workspace_dir.",
+                  ]
+                : []),
               "</workspace_environment>",
             ].join("\n"),
           },
@@ -5116,10 +5130,14 @@ function createContextEngineHostPlugin(
 export function createDefaultSessionHost(config: DefaultSessionHostConfig): SessionHost {
   const sessionDir = path.resolve(config.sessionDir);
   const workspaceDir = path.resolve(config.workspaceDir);
+  const scratchDir = config.scratchDir
+    ? path.resolve(config.scratchDir)
+    : path.join(workspaceDir, ".tmp");
   const offloadDir = path.join(sessionDir, "offload");
   const mergedPlugins: HostPlugin[] = [
     createBuiltinToolsHostPlugin({
       workspaceDir,
+      scratchDir,
       ...(config.builtinTools ?? {}),
       ...(config.pathPolicy ? { pathPolicy: config.pathPolicy } : {}),
     }),
