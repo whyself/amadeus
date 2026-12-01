@@ -59,14 +59,17 @@ describe("Windows 图标容器、PNG 完整性与 PE 版本号", () => {
 
     const parsed = parseWindowsIcoContainer(committedIco);
     expect(parsed.type).toBe(1);
-    expect(parsed.count).toBe(5);
+    expect(parsed.count).toBe(8);
     expect(
       parsed.frames.map((f) => `${f.width}x${f.height}:${f.format}:${f.bitCount}`),
     ).toEqual([
       "16x16:dib:32",
+      "24x24:dib:32",
       "32x32:dib:32",
       "48x48:dib:32",
       "64x64:dib:32",
+      "96x96:dib:32",
+      "128x128:dib:32",
       "256x256:png:32",
     ]);
 
